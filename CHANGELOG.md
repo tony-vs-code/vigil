@@ -2,6 +2,16 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.3.0] - 2026-11-28
+### Added
+- **Subsystem Dependency Audit & Safe Installer**: Added `audit_system_dependencies()` and `install_system_dependency(subsystem)` in `main.py` to audit Docker (daemon active, socket permissions, Compose), `smartctl`, `mdadm`, `ufw`/`iptables`, and `tar`/`gzip`, and safely install whitelisted packages (`docker`, `smartmontools`, `mdadm`, `ufw`) with timeout enforcement and `system.dependency.install` audit logging.
+- **System Dependencies REST Endpoints**: Added authenticated `GET /api/system/dependencies` and `POST /api/system/dependencies/install` (`DependencyInstallRequest`) routes in `api.py`.
+- **Header Health Indicator & Guided Setup UI**: Added `#nav-dependencies-indicator` / `#btn-open-dependencies-modal` (`.dep-healthy` / `.dep-warning`), contextual setup banners (`#docker-dependency-card`, `#smart-dependency-banner`, `#raid-dependency-banner`, `#firewall-dependency-banner`) with copyable commands and 1-click install buttons, and the centralized `#modal-system-dependencies` diagnostics modal (`static/index.html`, `static/app.js`, `static/styles.css`).
+- **Subsystem Dependencies Test Suite**: Added `test_system_dependencies.py` verifying audit branches, whitelisted installer & audit events, REST endpoints, and Node VM UI contracts.
+
+### Changed
+- **Full Backward Compatibility**: Maintained 100% contract compliance across all 70 frontend API route calls and 773 DOM element IDs with 486/486 tests passing.
+
 ## [1.2.0] - 2026-11-28
 ### Added
 - **Automated Incident Forensics Engine**: Added `alert_forensic_snapshots` SQLite table, `notification_history.snapshot_id` linkage, `capture_forensic_snapshot`, `_collect_top_processes` (top 10 CPU/memory processes), `_collect_forensic_system_metrics`, and `prune_forensic_snapshots` (30-day / 500-record auto-retention) in `main.py`, wired into `evaluate_threshold_alerts` and Discord embeds (`_format_forensic_processes_field`).

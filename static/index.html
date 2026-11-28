@@ -510,6 +510,13 @@
 
             <span id="last-updated" class="last-updated">Never updated</span>
 
+            <div id="nav-dependencies-indicator" class="nav-dependencies-indicator hidden">
+              <button id="btn-open-dependencies-modal" class="btn-dependencies-pill" type="button" title="Subsystem Dependency Diagnostics">
+                <span class="dep-indicator-dot" aria-hidden="true"></span>
+                <span id="nav-dependencies-label">Dependencies</span>
+              </button>
+            </div>
+
             <button id="btn-topbar-notifications" class="btn-topbar-notif" type="button" title="View Notifications &amp; Alerts" aria-label="Open notifications and alerts drawer">
               <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
@@ -1030,6 +1037,24 @@
                   <span id="raid-card-badge" class="status-badge status-unknown">UNKNOWN</span>
                 </div>
 
+                <!-- Contextual Guided Setup: mdadm RAID Dependency Banner -->
+                <div id="raid-dependency-banner" class="dependency-banner hidden" role="region" aria-label="RAID mdadm dependency notice">
+                  <div class="dependency-banner-body">
+                    <div class="dependency-banner-title-row">
+                      <span class="dependency-banner-icon" aria-hidden="true">&#9888;&#65039;</span>
+                      <strong>RAID array monitoring requires mdadm</strong>
+                    </div>
+                    <p id="raid-dependency-desc" class="dependency-banner-desc">Install mdadm to inspect Linux software RAID arrays and sync status.</p>
+                    <div class="dependency-cmd-row">
+                      <code id="raid-dependency-cmd" class="dependency-cmd-code">apt-get install -y mdadm</code>
+                      <button id="btn-copy-raid-dep-cmd" type="button" class="btn-icon-subtle btn-copy-dep-cmd" title="Copy command" aria-label="Copy mdadm install command">Copy</button>
+                    </div>
+                  </div>
+                  <div class="dependency-banner-actions">
+                    <button id="btn-install-raid-dep" type="button" class="btn-primary btn-sm">1-Click Install</button>
+                  </div>
+                </div>
+
                 <!-- Live Sysfs RAID Rebuild & Sync Progress Bar -->
                 <div id="raid-sync-container" class="raid-sync-container hidden" role="region" aria-label="RAID Rebuild &amp; Sync Progress">
                   <div class="raid-sync-header">
@@ -1117,6 +1142,24 @@
                     <span id="disks-count-badge" class="pill-counter">0 disks</span>
                   </div>
 
+                  <!-- Contextual Guided Setup: smartmontools SMART Dependency Banner -->
+                  <div id="smart-dependency-banner" class="dependency-banner hidden" role="region" aria-label="SMART smartmontools dependency notice">
+                    <div class="dependency-banner-body">
+                      <div class="dependency-banner-title-row">
+                        <span class="dependency-banner-icon" aria-hidden="true">&#9888;&#65039;</span>
+                        <strong>Hardware SMART monitoring requires smartmontools</strong>
+                      </div>
+                      <p id="smart-dependency-desc" class="dependency-banner-desc">Install smartmontools (smartctl) to inspect drive temperature, wear level, and S.M.A.R.T. health attributes.</p>
+                      <div class="dependency-cmd-row">
+                        <code id="smart-dependency-cmd" class="dependency-cmd-code">apt-get install -y smartmontools</code>
+                        <button id="btn-copy-smart-dep-cmd" type="button" class="btn-icon-subtle btn-copy-dep-cmd" title="Copy command" aria-label="Copy smartmontools install command">Copy</button>
+                      </div>
+                    </div>
+                    <div class="dependency-banner-actions">
+                      <button id="btn-install-smart-dep" type="button" class="btn-primary btn-sm">1-Click Install</button>
+                    </div>
+                  </div>
+
                   <div class="table-container">
                     <table class="data-table" id="active-disks-table">
                       <thead>
@@ -1182,6 +1225,24 @@
             <div class="docker-banner-content">
               <h3 class="docker-banner-title">Docker Daemon is Stopped</h3>
               <p class="docker-banner-text">The Docker daemon is installed but not running. Start the service (<code>systemctl start docker</code>) to view containers and deploy stacks.</p>
+            </div>
+          </div>
+
+          <!-- Contextual Guided Setup: Docker Dependency Card -->
+          <div id="docker-dependency-card" class="dependency-banner dependency-card-elevated hidden" role="region" aria-label="Docker subsystem setup guide">
+            <div class="dependency-banner-body">
+              <div class="dependency-banner-title-row">
+                <span class="dependency-banner-icon" aria-hidden="true">&#9888;&#65039;</span>
+                <strong id="docker-dependency-title">Docker Subsystem Requires Attention</strong>
+              </div>
+              <p id="docker-dependency-desc" class="dependency-banner-desc">Docker Engine is missing, inactive, or socket permissions are restricted.</p>
+              <div class="dependency-cmd-row">
+                <code id="docker-dependency-cmd" class="dependency-cmd-code">curl -fsSL https://get.docker.com | sh</code>
+                <button id="btn-copy-docker-dep-cmd" type="button" class="btn-icon-subtle btn-copy-dep-cmd" title="Copy command" aria-label="Copy Docker setup command">Copy</button>
+              </div>
+            </div>
+            <div class="dependency-banner-actions">
+              <button id="btn-install-docker-dep" type="button" class="btn-primary">1-Click Install Docker</button>
             </div>
           </div>
 
@@ -2149,6 +2210,24 @@
                       </svg>
                       <span>+ Add Rule</span>
                     </button>
+                  </div>
+                </div>
+
+                <!-- Contextual Guided Setup: UFW Firewall Dependency Banner -->
+                <div id="firewall-dependency-banner" class="dependency-banner hidden" role="region" aria-label="UFW firewall dependency notice">
+                  <div class="dependency-banner-body">
+                    <div class="dependency-banner-title-row">
+                      <span class="dependency-banner-icon" aria-hidden="true">&#9888;&#65039;</span>
+                      <strong>UFW is not installed or inactive</strong>
+                    </div>
+                    <p id="firewall-dependency-desc" class="dependency-banner-desc">Install or enable UFW to manage host firewall rules from Vigil.</p>
+                    <div class="dependency-cmd-row">
+                      <code id="firewall-dependency-cmd" class="dependency-cmd-code">apt-get install -y ufw</code>
+                      <button id="btn-copy-firewall-dep-cmd" type="button" class="btn-icon-subtle btn-copy-dep-cmd" title="Copy command" aria-label="Copy UFW install command">Copy</button>
+                    </div>
+                  </div>
+                  <div class="dependency-banner-actions">
+                    <button id="btn-install-firewall-dep" type="button" class="btn-primary btn-sm">1-Click Install</button>
                   </div>
                 </div>
 
@@ -5561,6 +5640,49 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Centralized Subsystem Dependency Diagnostics Modal (#modal-system-dependencies) -->
+  <div id="modal-system-dependencies" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="dependencies-modal-title">
+    <div class="modal-card dependencies-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-with-icon">
+          <div class="modal-icon-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+              <path d="M2 17l10 5 10-5"></path>
+              <path d="M2 12l10 5 10-5"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="dependencies-title-row">
+              <h3 id="dependencies-modal-title" class="modal-title">Subsystem Dependency Diagnostics</h3>
+              <span id="dependencies-overall-badge" class="status-badge status-unknown">AUDITING...</span>
+            </div>
+            <p class="modal-subtitle">Host binaries, daemons, and permissions required across Vigil modules</p>
+          </div>
+        </div>
+        <div class="dependencies-header-actions">
+          <button id="btn-refresh-dependencies" type="button" class="btn-secondary btn-sm" title="Re-audit system dependencies">
+            Re-Audit
+          </button>
+          <button id="btn-close-dependencies-modal" type="button" class="btn-icon-close" aria-label="Close dependencies modal">&times;</button>
+        </div>
+      </div>
+
+      <div id="dependencies-modal-feedback" class="auth-alert hidden" role="status"></div>
+
+      <div id="dependencies-subsystems-list" class="dependencies-subsystems-list">
+        <div class="forensic-loading-state">
+          <span class="spinner"></span>
+          <span>Auditing host subsystem dependencies...</span>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button id="btn-dismiss-dependencies-modal" type="button" class="btn-secondary">Close</button>
+      </div>
     </div>
   </div>
 

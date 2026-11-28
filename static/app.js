@@ -5807,6 +5807,7 @@ function onAuthenticatedSuccess(username) {
   // Preload container updates, container registries, package updates, and installed packages in background
   fetchDockerUpdates({ background: true });
   fetchContainerRegistries();
+  fetchSystemDependencies({ silent: true });
   fetchPackageUpdates();
   fetchInstalledPackages("", 1);
   fetchSystemUsers();
@@ -6470,6 +6471,445 @@ async function runSystemDiagnostics() {
 if (typeof window !== "undefined") {
   window.runSystemDiagnostics = runSystemDiagnostics;
   window.switchSettingsSubtab = switchSettingsSubtab;
+}
+
+/* =========================================================================
+ * Subsystem Dependency Diagnostics & Guided 1-Click Setup
+ * ========================================================================= */
+let systemDependencies = null;
+let isAuditingDependencies = false;
+const installingDependencyKeys = new Set();
+
+function getDependencyStatusMeta(status) {
+  const norm = String(status || "missing").toLowerCase();
+  if (norm === "installed") {
+    return { label: "INSTALLED", badgeClass: "status-clean" };
+  }
+  if (norm === "inactive") {
+    return { label: "INACTIVE", badgeClass: "status-warn" };
+  }
+  if (norm === "permission_denied") {
+    return { label: "PERMISSION DENIED", badgeClass: "status-danger" };
+  }
+  return { label: "MISSING", badgeClass: "status-danger" };
+}
+
+function getSubsystemInstallAction(subKey, subObj) {
+  const fromRem = subObj?.remediation?.install_action || subObj?.install_action;
+  if (fromRem) return String(fromRem);
+  const defaults = {
+    docker: "docker",
+    smart: "smartmontools",
+    raid: "mdadm",
+    firewall: "ufw",
+  };
+  return defaults[subKey] || "";
+}
+
+function getSubsystemCommands(subObj) {
+  const rem = subObj && subObj.remediation ? subObj.remediation : {};
+  if (Array.isArray(rem.commands) && rem.commands.length > 0) {
+    return rem.commands.filter(Boolean).map(String);
+  }
+  if (rem.command) {
+    return [String(rem.command)];
+  }
+  return [];
+}
+
+function getSubsystemDescription(subObj) {
+  const rem = subObj && subObj.remediation ? subObj.remediation : {};
+  return String(rem.description || rem.summary || subObj?.details || "").trim();
+}
+
+async function copyDependencyCommand(cmdText, btnEl = null) {
+  const text = String(cmdText || "").trim();
+  if (!text) return;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+    } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body?.appendChild(ta);
+      ta.select?.();
+      document.execCommand?.("copy");
+      ta.remove?.();
+    }
+    if (btnEl) {
+      const prev = btnEl.textContent;
+      btnEl.textContent = "Copied!";
+      setTimeout(() => {
+        btnEl.textContent = prev || "Copy";
+      }, 1400);
+    }
+    if (typeof showToast === "function") {
+      showToast({ title: "Command Copied", message: text, type: "success" });
+    }
+  } catch (err) {
+    if (typeof showToast === "function") {
+      showToast({ title: "Copy Failed", message: err.message || "Clipboard unavailable", type: "error" });
+    }
+  }
+}
+
+function setDependencyModalFeedback(message, type = "info") {
+  const el = document.getElementById("dependencies-modal-feedback");
+  if (!el) return;
+  if (!message) {
+    el.className = "auth-alert hidden";
+    el.textContent = "";
+    return;
+  }
+  const typeClass = type === "success" ? "feedback-success" : "feedback-error";
+  el.className = `auth-alert ${typeClass}`;
+  el.textContent = message;
+  el.classList.remove("hidden");
+}
+
+function renderContextualDependencyBanner(cfg, subKey, subObj) {
+  const card = document.getElementById(cfg.cardId);
+  if (!card) return;
+
+  if (!subObj || subObj.status === "installed") {
+    card.classList.add("hidden");
+    return;
+  }
+
+  card.classList.remove("hidden");
+  const descEl = cfg.descId ? document.getElementById(cfg.descId) : null;
+  const cmdEl = cfg.cmdId ? document.getElementById(cfg.cmdId) : null;
+  const titleEl = cfg.titleId ? document.getElementById(cfg.titleId) : null;
+  const installBtn = cfg.installBtnId ? document.getElementById(cfg.installBtnId) : null;
+
+  if (titleEl && cfg.titleByStatus) {
+    titleEl.textContent = cfg.titleByStatus[subObj.status] || cfg.defaultTitle;
+  }
+
+  const desc = getSubsystemDescription(subObj);
+  if (descEl && desc) {
+    descEl.textContent = desc;
+  }
+
+  const cmds = getSubsystemCommands(subObj);
+  if (cmdEl && cmds.length > 0) {
+    cmdEl.textContent = cmds[0];
+  }
+
+  if (installBtn) {
+    const canInstall = Boolean(
+      subObj.remediation?.can_auto_install ?? subObj.can_auto_install ?? true
+    );
+    const installKey = getSubsystemInstallAction(subKey, subObj);
+    installBtn.classList.toggle("hidden", !canInstall || !installKey);
+    const isInstalling = Boolean(installKey && installingDependencyKeys.has(installKey));
+    installBtn.disabled = isInstalling;
+    installBtn.innerHTML = isInstalling
+      ? `<span class="spinner"></span> Installing...`
+      : cfg.installLabel;
+  }
+}
+
+function renderSystemDependencies() {
+  if (!systemDependencies || typeof systemDependencies !== "object") return;
+
+  const subs = systemDependencies.subsystems || {};
+  const summary = systemDependencies.summary || {};
+  const isHealthy = Boolean(systemDependencies.healthy);
+  const installedCount = Number(summary.installed) || 0;
+  const totalCount = Number(summary.total) || Object.keys(subs).length || 0;
+  const issueCount =
+    (Number(summary.missing) || 0) +
+    (Number(summary.inactive) || 0) +
+    (Number(summary.permission_denied) || 0);
+
+  // 1. Header / Navbar Indicator
+  const indicatorWrap = document.getElementById("nav-dependencies-indicator");
+  const indicatorBtn = document.getElementById("btn-open-dependencies-modal");
+  const indicatorLabel = document.getElementById("nav-dependencies-label");
+  if (indicatorWrap && indicatorBtn) {
+    indicatorWrap.classList.remove("hidden");
+    indicatorBtn.classList.remove("dep-healthy", "dep-warning");
+    if (isHealthy) {
+      indicatorBtn.classList.add("dep-healthy");
+      indicatorBtn.title = "All host subsystem dependencies are healthy";
+      if (indicatorLabel) indicatorLabel.textContent = "Subsystems OK";
+    } else {
+      indicatorBtn.classList.add("dep-warning");
+      indicatorBtn.title = `${issueCount || "Some"} subsystem dependency issue(s) detected`;
+      if (indicatorLabel) {
+        indicatorLabel.textContent = issueCount > 0 ? `⚠️ Dependencies (${issueCount})` : "⚠️ Dependencies";
+      }
+    }
+  }
+
+  // 2. Contextual Guided Setup Cards
+  renderContextualDependencyBanner(
+    {
+      cardId: "docker-dependency-card",
+      titleId: "docker-dependency-title",
+      descId: "docker-dependency-desc",
+      cmdId: "docker-dependency-cmd",
+      installBtnId: "btn-install-docker-dep",
+      defaultTitle: "Docker Subsystem Requires Attention",
+      titleByStatus: {
+        missing: "Docker Engine is Not Installed",
+        inactive: "Docker Daemon is Inactive",
+        permission_denied: "Docker Socket Permission Denied",
+      },
+      installLabel: "1-Click Install Docker",
+    },
+    "docker",
+    subs.docker
+  );
+
+  renderContextualDependencyBanner(
+    {
+      cardId: "smart-dependency-banner",
+      descId: "smart-dependency-desc",
+      cmdId: "smart-dependency-cmd",
+      installBtnId: "btn-install-smart-dep",
+      installLabel: "1-Click Install",
+    },
+    "smart",
+    subs.smart
+  );
+
+  renderContextualDependencyBanner(
+    {
+      cardId: "raid-dependency-banner",
+      descId: "raid-dependency-desc",
+      cmdId: "raid-dependency-cmd",
+      installBtnId: "btn-install-raid-dep",
+      installLabel: "1-Click Install",
+    },
+    "raid",
+    subs.raid
+  );
+
+  renderContextualDependencyBanner(
+    {
+      cardId: "firewall-dependency-banner",
+      descId: "firewall-dependency-desc",
+      cmdId: "firewall-dependency-cmd",
+      installBtnId: "btn-install-firewall-dep",
+      installLabel: "1-Click Install",
+    },
+    "firewall",
+    subs.firewall
+  );
+
+  // 3. Centralized Modal
+  const overallBadge = document.getElementById("dependencies-overall-badge");
+  if (overallBadge) {
+    overallBadge.className = `status-badge ${isHealthy ? "status-clean" : "status-warn"}`;
+    overallBadge.textContent = isHealthy
+      ? `ALL HEALTHY (${installedCount}/${totalCount})`
+      : `${installedCount}/${totalCount} READY`;
+  }
+
+  const listEl = document.getElementById("dependencies-subsystems-list");
+  if (!listEl) return;
+
+  const entries = Object.entries(subs);
+  if (entries.length === 0) {
+    listEl.innerHTML = `<div class="empty-state">No subsystem dependency telemetry available.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = entries
+    .map(([subKey, subObj]) => {
+      const safeKey = escapeHtml(subKey);
+      const name = escapeHtml(subObj?.name || subKey.toUpperCase());
+      const status = String(subObj?.status || "missing");
+      const meta = getDependencyStatusMeta(status);
+      const desc = escapeHtml(getSubsystemDescription(subObj) || "No details available.");
+      const binaryText = subObj?.binary || subObj?.binary_path || "";
+      const versionText = subObj?.version ? `v${subObj.version}` : "";
+      const metaTags = [binaryText, versionText]
+        .filter(Boolean)
+        .map((t) => `<span class="dep-meta-chip mono-text">${escapeHtml(t)}</span>`)
+        .join("");
+
+      const cmds = getSubsystemCommands(subObj);
+      const cmdBlocks =
+        status !== "installed" && cmds.length > 0
+          ? cmds
+              .map(
+                (cmd) => `<div class="dependency-cmd-row">
+                  <code class="dependency-cmd-code">${escapeHtml(cmd)}</code>
+                  <button type="button" class="btn-icon-subtle btn-copy-dep-cmd" data-copy-dep-cmd="${escapeHtml(cmd)}" title="Copy command">Copy</button>
+                </div>`
+              )
+              .join("")
+          : "";
+
+      const canAutoInstall = Boolean(
+        subObj?.remediation?.can_auto_install ?? subObj?.can_auto_install ?? false
+      );
+      const installAction = getSubsystemInstallAction(subKey, subObj);
+      const isInstalling = Boolean(installAction && installingDependencyKeys.has(installAction));
+      const installButton =
+        status !== "installed" && canAutoInstall && installAction
+          ? `<button type="button" class="btn-primary btn-sm" data-install-dep="${escapeHtml(installAction)}" ${isInstalling ? "disabled" : ""}>
+              ${isInstalling ? `<span class="spinner"></span> Installing...` : "1-Click Install"}
+            </button>`
+          : "";
+
+      return `<div class="dependency-subsystem-card ${status === "installed" ? "dep-card-ok" : "dep-card-issue"}" data-subsystem="${safeKey}">
+        <div class="dependency-card-top">
+          <div class="dependency-card-title-group">
+            <strong class="dependency-card-name">${name}</strong>
+            ${metaTags}
+          </div>
+          <div class="dependency-card-actions">
+            <span class="status-badge ${meta.badgeClass}">${meta.label}</span>
+            ${installButton}
+          </div>
+        </div>
+        <p class="dependency-card-desc">${desc}</p>
+        ${cmdBlocks ? `<div class="dependency-cmd-list">${cmdBlocks}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+
+  listEl.querySelectorAll("button[data-copy-dep-cmd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cmd = btn.getAttribute("data-copy-dep-cmd");
+      if (cmd) copyDependencyCommand(cmd, btn);
+    });
+  });
+
+  listEl.querySelectorAll("button[data-install-dep]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.getAttribute("data-install-dep");
+      if (action) handleInstallDependency(action, btn);
+    });
+  });
+}
+
+async function fetchSystemDependencies({ silent = true } = {}) {
+  if (isAuditingDependencies) return systemDependencies;
+  isAuditingDependencies = true;
+
+  const refreshBtn = document.getElementById("btn-refresh-dependencies");
+  const origRefreshText = refreshBtn ? refreshBtn.textContent : "Re-Audit";
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = "Auditing...";
+  }
+
+  try {
+    const resp = await apiFetch("/api/system/dependencies");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.detail || `Dependency audit failed (HTTP ${resp.status})`);
+    }
+    systemDependencies = data;
+    renderSystemDependencies();
+    return data;
+  } catch (err) {
+    console.debug("Failed to audit system dependencies:", err);
+    if (!silent) {
+      setDependencyModalFeedback(err.message || String(err), "error");
+    }
+    return null;
+  } finally {
+    isAuditingDependencies = false;
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = origRefreshText || "Re-Audit";
+    }
+  }
+}
+
+function openSystemDependenciesModal() {
+  const modal = document.getElementById("modal-system-dependencies");
+  if (!modal) return;
+  setDependencyModalFeedback("");
+  modal.classList.remove("hidden");
+  if (systemDependencies) {
+    renderSystemDependencies();
+  }
+  fetchSystemDependencies({ silent: false });
+}
+
+function closeSystemDependenciesModal() {
+  const modal = document.getElementById("modal-system-dependencies");
+  modal?.classList.add("hidden");
+}
+
+async function handleInstallDependency(subsystemKey, btnEl = null) {
+  const key = String(subsystemKey || "").trim();
+  if (!key || installingDependencyKeys.has(key)) return;
+
+  installingDependencyKeys.add(key);
+  const origHtml = btnEl ? btnEl.innerHTML : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.innerHTML = `<span class="spinner"></span> Installing...`;
+  }
+  renderSystemDependencies();
+  setDependencyModalFeedback("");
+
+  try {
+    const resp = await apiFetch("/api/system/dependencies/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subsystem: key }),
+    });
+    const data = await resp.json().catch(() => ({}));
+
+    if (data.dependencies) {
+      systemDependencies = data.dependencies;
+    }
+
+    const resultObj = data.result || {};
+    const msg =
+      resultObj.message ||
+      data.detail ||
+      (data.success ? `Subsystem '${key}' installed successfully.` : `Failed to install '${key}'.`);
+
+    if (!resp.ok || !data.success) {
+      throw new Error(msg);
+    }
+
+    setDependencyModalFeedback(msg, "success");
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Subsystem Installed",
+        message: msg,
+        type: "success",
+      });
+    }
+
+    if (key === "docker" && typeof fetchDockerStatus === "function") {
+      fetchDockerStatus();
+    } else if (key === "smartmontools" && typeof fetchSmartDisks === "function") {
+      fetchSmartDisks();
+    } else if (key === "ufw" && typeof fetchNetworkSecurity === "function") {
+      fetchNetworkSecurity();
+    }
+  } catch (err) {
+    const errMsg = err.message || String(err);
+    setDependencyModalFeedback(errMsg, "error");
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Subsystem Install Failed",
+        message: errMsg,
+        type: "error",
+      });
+    }
+  } finally {
+    installingDependencyKeys.delete(key);
+    if (btnEl) {
+      btnEl.disabled = false;
+      if (origHtml) btnEl.innerHTML = origHtml;
+    }
+    renderSystemDependencies();
+  }
 }
 
 async function openSettingsModal(defaultSubtab) {
@@ -7781,6 +8221,9 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       if (currentDockerSubtab !== "registries") {
         fetchContainerRegistries();
       }
+      if (typeof fetchSystemDependencies === "function") {
+        fetchSystemDependencies({ silent: true });
+      }
     }
   } else if (isRaid) {
     raidTab?.classList.add("active");
@@ -7800,6 +8243,9 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     renderStorageMounts(cachedStorageDisks);
     if (isAuthenticated) {
       fetchSmartDisks();
+      if (typeof fetchSystemDependencies === "function") {
+        fetchSystemDependencies({ silent: true });
+      }
     }
   } else if (isNotifications) {
     notificationsTab?.classList.add("active");
@@ -7915,6 +8361,9 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
 
     if (isAuthenticated) {
       fetchNetworkSecurity();
+      if (typeof fetchSystemDependencies === "function") {
+        fetchSystemDependencies({ silent: true });
+      }
     }
   } else if (isBackups) {
     backupsTab?.classList.add("active");
@@ -19369,8 +19818,57 @@ function initDashboard() {
     .getElementById("btn-copy-snapshot-summary")
     ?.addEventListener("click", copySnapshotSummaryToClipboard);
 
+  // Subsystem Dependency Diagnostics & Guided Setup Handlers
+  document
+    .getElementById("btn-open-dependencies-modal")
+    ?.addEventListener("click", openSystemDependenciesModal);
+
+  document
+    .getElementById("btn-close-dependencies-modal")
+    ?.addEventListener("click", closeSystemDependenciesModal);
+
+  document
+    .getElementById("btn-dismiss-dependencies-modal")
+    ?.addEventListener("click", closeSystemDependenciesModal);
+
+  document
+    .getElementById("btn-refresh-dependencies")
+    ?.addEventListener("click", () => fetchSystemDependencies({ silent: false }));
+
+  const depModal = document.getElementById("modal-system-dependencies");
+  depModal?.addEventListener("click", (e) => {
+    if (e.target === depModal) {
+      closeSystemDependenciesModal();
+    }
+  });
+
+  [
+    { installId: "btn-install-docker-dep", copyId: "btn-copy-docker-dep-cmd", cmdId: "docker-dependency-cmd", subKey: "docker", defaultAction: "docker" },
+    { installId: "btn-install-smart-dep", copyId: "btn-copy-smart-dep-cmd", cmdId: "smart-dependency-cmd", subKey: "smart", defaultAction: "smartmontools" },
+    { installId: "btn-install-raid-dep", copyId: "btn-copy-raid-dep-cmd", cmdId: "raid-dependency-cmd", subKey: "raid", defaultAction: "mdadm" },
+    { installId: "btn-install-firewall-dep", copyId: "btn-copy-firewall-dep-cmd", cmdId: "firewall-dependency-cmd", subKey: "firewall", defaultAction: "ufw" },
+  ].forEach(({ installId, copyId, cmdId, subKey, defaultAction }) => {
+    const installBtn = document.getElementById(installId);
+    installBtn?.addEventListener("click", () => {
+      const action =
+        getSubsystemInstallAction(subKey, systemDependencies?.subsystems?.[subKey]) ||
+        defaultAction;
+      handleInstallDependency(action, installBtn);
+    });
+    const copyBtn = document.getElementById(copyId);
+    copyBtn?.addEventListener("click", () => {
+      const cmdText = document.getElementById(cmdId)?.textContent || "";
+      copyDependencyCommand(cmdText, copyBtn);
+    });
+  });
+
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      const dependenciesModal = document.getElementById("modal-system-dependencies");
+      if (dependenciesModal && !dependenciesModal.classList.contains("hidden")) {
+        closeSystemDependenciesModal();
+        return;
+      }
       const snapshotDrawer = document.getElementById("drawer-forensic-snapshot");
       if (snapshotDrawer && snapshotDrawer.classList.contains("open")) {
         closeForensicSnapshotDrawer();

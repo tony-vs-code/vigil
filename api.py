@@ -1356,6 +1356,63 @@ async def api_system_diagnostics(_user: str = Depends(require_auth)) -> dict[str
         )
 
 
+class DependencyInstallRequest(BaseModel):
+    subsystem: str
+
+
+@app.get("/api/system/dependencies")
+async def api_system_dependencies(_user: str = Depends(require_auth)) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(main.audit_system_dependencies)
+    except Exception as exc:
+        logging.error(f"Error auditing system dependencies: {exc}")
+        raise HTTPException(
+            status_code=500, detail=f"Error auditing system dependencies: {exc}"
+        )
+
+
+@app.post("/api/system/dependencies/install")
+async def api_install_system_dependency(
+    payload: DependencyInstallRequest,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    actor = (
+        _user.get("username", "admin")
+        if isinstance(_user, dict)
+        else (str(_user) if _user else "admin")
+    )
+    client_ip = request.client.host if request.client else ""
+    try:
+        result = await asyncio.to_thread(
+            main.install_system_dependency,
+            payload.subsystem,
+            actor=actor,
+            ip_address=client_ip,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logging.error(f"Error installing dependency '{payload.subsystem}': {exc}")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to install dependency: {exc}"
+        )
+
+    try:
+        dependencies = await asyncio.to_thread(main.audit_system_dependencies)
+    except Exception as exc:
+        logging.error(f"Error refreshing dependencies after install: {exc}")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to refresh dependency status: {exc}"
+        )
+
+    return {
+        "success": bool(result.get("success")),
+        "result": result,
+        "dependencies": dependencies,
+    }
+
+
 VALID_TELEMETRY_RANGES = {"1h", "6h", "24h", "7d"}
 
 

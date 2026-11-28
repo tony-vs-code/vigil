@@ -16106,6 +16106,450 @@ def run_system_diagnostics(db_path: Optional[Path] = None) -> dict[str, Any]:
     }
 
 
+# ============================================================================
+# Subsystem Dependency Diagnostics & Guided 1-Click Setup
+# ============================================================================
+
+DOCKER_SOCKET_PATH = "/var/run/docker.sock"
+
+DEPENDENCY_INSTALL_SPECS: dict[str, dict[str, Any]] = {
+    "docker": {
+        "commands": [
+            ["curl", "-fsSL", "https://get.docker.com", "-o", "/tmp/get-docker.sh"],
+            ["sh", "/tmp/get-docker.sh"],
+        ],
+        "timeout": 300,
+    },
+    "smartmontools": {
+        "commands": [
+            ["apt-get", "update", "-qq"],
+            ["apt-get", "install", "-y", "smartmontools"],
+        ],
+        "timeout": 180,
+    },
+    "mdadm": {
+        "commands": [
+            ["apt-get", "update", "-qq"],
+            ["apt-get", "install", "-y", "mdadm"],
+        ],
+        "timeout": 180,
+    },
+    "ufw": {
+        "commands": [
+            ["apt-get", "update", "-qq"],
+            ["apt-get", "install", "-y", "ufw"],
+        ],
+        "timeout": 180,
+    },
+}
+
+
+def _build_remediation(
+    *,
+    summary: str,
+    commands: list[str],
+    can_auto_install: bool,
+    install_action: Optional[str],
+) -> dict[str, Any]:
+    return {
+        "summary": summary,
+        "commands": list(commands),
+        "command": commands[0] if commands else "",
+        "can_auto_install": bool(can_auto_install),
+        "install_action": install_action,
+    }
+
+
+def _audit_docker_dependency() -> dict[str, Any]:
+    docker_bin = shutil.which("docker")
+    socket_exists = os.path.exists(DOCKER_SOCKET_PATH)
+    socket_accessible = (
+        os.access(DOCKER_SOCKET_PATH, os.R_OK | os.W_OK) if socket_exists else False
+    )
+
+    try:
+        running = bool(docker_manager.is_running())
+    except Exception:
+        running = False
+
+    compose_cmd: list[str] = []
+    compose_available = False
+    try:
+        compose_cmd = list(docker_manager._get_compose_cmd() or [])
+    except Exception:
+        compose_cmd = []
+
+    if compose_cmd:
+        if compose_cmd[0] == "docker":
+            compose_available = bool(docker_bin and docker_bin == "docker")
+        elif docker_bin and compose_cmd[0] == docker_bin:
+            compose_available = True
+        elif shutil.which(compose_cmd[0]):
+            compose_available = True
+
+    if running:
+        status = "installed"
+        summary = "Docker Engine is installed and daemon is responsive."
+        commands = ["curl -fsSL https://get.docker.com | sh"]
+    elif not docker_bin:
+        status = "missing"
+        summary = "Docker binary was not found in PATH."
+        commands = ["curl -fsSL https://get.docker.com | sh"]
+    elif socket_exists and not socket_accessible:
+        status = "permission_denied"
+        summary = (
+            f"Permission denied accessing {DOCKER_SOCKET_PATH}. "
+            "Grant read/write permissions or add the service user to the docker group."
+        )
+        commands = [
+            "sudo usermod -aG docker $USER",
+            "curl -fsSL https://get.docker.com | sh",
+        ]
+    else:
+        status = "inactive"
+        summary = "Docker binary is present, but the Docker daemon is not responding."
+        commands = [
+            "sudo systemctl enable --now docker",
+            "curl -fsSL https://get.docker.com | sh",
+        ]
+
+    remediation = _build_remediation(
+        summary=summary,
+        commands=commands,
+        can_auto_install=True,
+        install_action="docker",
+    )
+
+    return {
+        "key": "docker",
+        "name": "Docker Engine",
+        "status": status,
+        "installed": status == "installed",
+        "binary_path": docker_bin,
+        "daemon_running": running,
+        "socket_path": DOCKER_SOCKET_PATH,
+        "socket_exists": socket_exists,
+        "socket_accessible": socket_accessible,
+        "compose_available": compose_available,
+        "compose_command": " ".join(compose_cmd) if compose_available else None,
+        "can_auto_install": True,
+        "install_action": "docker",
+        "remediation": remediation,
+    }
+
+
+def _audit_simple_binary_dependency(
+    *,
+    key: str,
+    name: str,
+    binary_name: str,
+    package_name: str,
+    missing_summary: str,
+    installed_summary: str,
+) -> dict[str, Any]:
+    binary_path = shutil.which(binary_name)
+    status = "installed" if binary_path else "missing"
+    install_cmd = f"apt-get install -y {package_name}"
+    remediation = _build_remediation(
+        summary=installed_summary if status == "installed" else missing_summary,
+        commands=[install_cmd],
+        can_auto_install=True,
+        install_action=package_name,
+    )
+    return {
+        "key": key,
+        "name": name,
+        "status": status,
+        "installed": status == "installed",
+        "binary_path": binary_path,
+        "can_auto_install": True,
+        "install_action": package_name,
+        "remediation": remediation,
+    }
+
+
+def _audit_firewall_dependency() -> dict[str, Any]:
+    ufw_bin = shutil.which("ufw")
+    iptables_bin = shutil.which("iptables")
+    binary_path = ufw_bin or iptables_bin
+
+    if ufw_bin:
+        backend = "ufw"
+        output = ""
+        try:
+            proc = subprocess.run(
+                [ufw_bin, "status"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            output = proc.stdout or ""
+            if (
+                proc.returncode != 0
+                and "root" in ((proc.stderr or "") + output).lower()
+                and shutil.which("sudo")
+            ):
+                proc2 = subprocess.run(
+                    ["sudo", "-n", ufw_bin, "status"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc2.returncode == 0:
+                    output = proc2.stdout or ""
+        except Exception as exc:
+            logging.debug(f"UFW dependency status check error: {exc}")
+            output = ""
+
+        if "status: active" in output.lower():
+            status = "installed"
+            summary = "UFW firewall is installed and active."
+            commands = ["apt-get install -y ufw"]
+        else:
+            status = "inactive"
+            summary = "UFW is installed, but the firewall is currently inactive."
+            commands = ["sudo ufw enable", "apt-get install -y ufw"]
+    elif iptables_bin:
+        backend = "iptables"
+        status = "installed"
+        summary = "iptables firewall binary is installed."
+        commands = ["apt-get install -y ufw"]
+    else:
+        backend = None
+        status = "missing"
+        summary = "Neither ufw nor iptables was found in PATH."
+        commands = ["apt-get install -y ufw"]
+
+    remediation = _build_remediation(
+        summary=summary,
+        commands=commands,
+        can_auto_install=True,
+        install_action="ufw",
+    )
+
+    return {
+        "key": "firewall",
+        "name": "Firewall (UFW / iptables)",
+        "status": status,
+        "installed": status == "installed",
+        "binary_path": binary_path,
+        "backend": backend,
+        "ufw_path": ufw_bin,
+        "iptables_path": iptables_bin,
+        "active": status == "installed",
+        "can_auto_install": True,
+        "install_action": "ufw",
+        "remediation": remediation,
+    }
+
+
+def _audit_backups_dependency() -> dict[str, Any]:
+    tar_bin = shutil.which("tar")
+    gzip_bin = shutil.which("gzip")
+    both_found = bool(tar_bin and gzip_bin)
+    status = "installed" if both_found else "missing"
+
+    missing_tools = []
+    if not tar_bin:
+        missing_tools.append("tar")
+    if not gzip_bin:
+        missing_tools.append("gzip")
+
+    summary = (
+        "tar and gzip utilities are installed for backup archive operations."
+        if both_found
+        else f"Missing required backup archive tools: {', '.join(missing_tools)}."
+    )
+    remediation = _build_remediation(
+        summary=summary,
+        commands=["apt-get install -y tar gzip"],
+        can_auto_install=False,
+        install_action=None,
+    )
+
+    return {
+        "key": "backups",
+        "name": "Backup Archives (tar / gzip)",
+        "status": status,
+        "installed": status == "installed",
+        "binary_path": tar_bin,
+        "tar_path": tar_bin,
+        "gzip_path": gzip_bin,
+        "can_auto_install": False,
+        "install_action": None,
+        "remediation": remediation,
+    }
+
+
+def audit_system_dependencies() -> dict[str, Any]:
+    """Audit host subsystem dependencies and return structured health and remediation guides."""
+    subsystems = {
+        "docker": _audit_docker_dependency(),
+        "smart": _audit_simple_binary_dependency(
+            key="smart",
+            name="S.M.A.R.T. Monitoring (smartmontools)",
+            binary_name="smartctl",
+            package_name="smartmontools",
+            missing_summary="smartctl binary was not found. Install smartmontools to inspect drive health.",
+            installed_summary="smartctl is installed for S.M.A.R.T. disk diagnostics.",
+        ),
+        "raid": _audit_simple_binary_dependency(
+            key="raid",
+            name="Software RAID (mdadm)",
+            binary_name="mdadm",
+            package_name="mdadm",
+            missing_summary="mdadm binary was not found. Install mdadm to manage Linux software RAID arrays.",
+            installed_summary="mdadm is installed for Linux software RAID monitoring.",
+        ),
+        "firewall": _audit_firewall_dependency(),
+        "backups": _audit_backups_dependency(),
+    }
+
+    statuses = [entry["status"] for entry in subsystems.values()]
+    installed_count = sum(1 for st in statuses if st == "installed")
+    missing_count = sum(1 for st in statuses if st == "missing")
+    inactive_count = sum(1 for st in statuses if st == "inactive")
+    permission_denied_count = sum(1 for st in statuses if st == "permission_denied")
+    total_count = len(subsystems)
+
+    return {
+        "healthy": installed_count == total_count,
+        "summary": {
+            "installed": installed_count,
+            "missing": missing_count,
+            "inactive": inactive_count,
+            "permission_denied": permission_denied_count,
+            "total": total_count,
+        },
+        "subsystems": subsystems,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _finalize_dependency_install(
+    *,
+    key: str,
+    success: bool,
+    output: str,
+    message: str,
+    actor: str,
+    ip_address: str,
+    metadata: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    record_audit_event(
+        "system.dependency.install",
+        message,
+        actor=actor,
+        ip_address=ip_address,
+        severity="info" if success else "error",
+        metadata={"subsystem": key, "success": success, **(metadata or {})},
+    )
+    return {
+        "success": success,
+        "subsystem": key,
+        "output": output,
+        "message": message,
+    }
+
+
+def install_system_dependency(
+    subsystem_key: str,
+    *,
+    actor: str = "system",
+    ip_address: str = "",
+) -> dict[str, Any]:
+    """Execute a whitelisted, safe dependency installation action and record an audit event."""
+    key = str(subsystem_key or "").strip().lower()
+    if key not in DEPENDENCY_INSTALL_SPECS:
+        raise ValueError(
+            f"Unsupported dependency install action '{subsystem_key}'. "
+            f"Allowed actions: {', '.join(sorted(DEPENDENCY_INSTALL_SPECS))}."
+        )
+
+    spec = DEPENDENCY_INSTALL_SPECS[key]
+    commands: list[list[str]] = spec["commands"]
+    timeout_sec: int = int(spec.get("timeout", 180))
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+
+    output_chunks: list[str] = []
+    for cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            err_out = "\n".join(
+                part
+                for part in [
+                    "\n".join(output_chunks),
+                    f"Command '{' '.join(cmd)}' timed out after {timeout_sec}s.",
+                    str(exc.stdout or ""),
+                    str(exc.stderr or ""),
+                ]
+                if part
+            ).strip()
+            return _finalize_dependency_install(
+                key=key,
+                success=False,
+                output=err_out,
+                message=f"Installation of '{key}' timed out after {timeout_sec}s.",
+                actor=actor,
+                ip_address=ip_address,
+                metadata={"command": cmd, "error": "timeout"},
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            err_out = "\n".join(
+                part for part in ["\n".join(output_chunks), str(exc)] if part
+            ).strip()
+            return _finalize_dependency_install(
+                key=key,
+                success=False,
+                output=err_out,
+                message=f"Failed to execute installer for '{key}': {exc}",
+                actor=actor,
+                ip_address=ip_address,
+                metadata={"command": cmd, "error": str(exc)},
+            )
+
+        step_out = "\n".join(
+            part.strip()
+            for part in (proc.stdout or "", proc.stderr or "")
+            if part and part.strip()
+        )
+        if step_out:
+            output_chunks.append(step_out)
+
+        if proc.returncode != 0:
+            return _finalize_dependency_install(
+                key=key,
+                success=False,
+                output="\n".join(output_chunks).strip(),
+                message=f"Failed to install '{key}' (exit code {proc.returncode}).",
+                actor=actor,
+                ip_address=ip_address,
+                metadata={"command": cmd, "returncode": proc.returncode},
+            )
+
+    if key == "docker":
+        docker_manager.invalidate_cache()
+
+    return _finalize_dependency_install(
+        key=key,
+        success=True,
+        output="\n".join(output_chunks).strip(),
+        message=f"Successfully installed '{key}'.",
+        actor=actor,
+        ip_address=ip_address,
+    )
+
+
 def main() -> int:
     global CHANNEL_ID
 
