@@ -5756,7 +5756,8 @@ hr.overview-flow-divider {
   .probe-modal-card,
   .smart-modal-card,
   .firewall-modal-card,
-  .registry-modal-card {
+  .registry-modal-card,
+  .dependencies-modal-card {
     width: 95vw !important;
     max-width: 95vw !important;
     max-height: 92vh !important;
@@ -9615,6 +9616,255 @@ hr.overview-flow-divider {
   .forensic-drawer-footer {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+
+/* =========================================================================
+ * Subsystem Dependency Diagnostics & Guided Setup
+ * ========================================================================= */
+.nav-dependencies-indicator {
+  display: inline-flex;
+  align-items: center;
+}
+
+.btn-dependencies-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.dep-indicator-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.btn-dependencies-pill.dep-healthy {
+  color: var(--state-clean);
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.btn-dependencies-pill.dep-healthy:hover {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(16, 185, 129, 0.5);
+}
+
+.btn-dependencies-pill.dep-warning {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.btn-dependencies-pill.dep-warning:hover {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.7);
+}
+
+.dependency-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.12), rgba(15, 23, 42, 0.75));
+}
+
+.dependency-card-elevated {
+  margin-bottom: 18px;
+}
+
+.dependency-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dependency-banner-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fde68a;
+  font-size: 0.92rem;
+}
+
+.dependency-banner-desc {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.dependency-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dependency-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.dependency-cmd-code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.78rem;
+  color: #e2e8f0;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.btn-copy-dep-cmd {
+  padding: 3px 8px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: var(--radius-sm);
+  background: rgba(14, 165, 233, 0.1);
+  flex-shrink: 0;
+}
+
+.btn-copy-dep-cmd:hover {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.6);
+}
+
+.dependencies-modal-card {
+  max-width: 720px;
+  width: 92vw;
+}
+
+.dependencies-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dependencies-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dependencies-subsystems-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 62vh;
+  overflow-y: auto;
+  padding-right: 4px;
+  margin-bottom: 16px;
+}
+
+.dependency-subsystem-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dependency-subsystem-card.dep-card-ok {
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+.dependency-subsystem-card.dep-card-issue {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.dependency-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dependency-card-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.dependency-card-name {
+  font-size: 0.94rem;
+  color: var(--text-primary);
+}
+
+.dep-meta-chip {
+  font-size: 0.72rem;
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: var(--bg-card-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.dependency-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dependency-card-desc {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.dependency-cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+@media (max-width: 768px) {
+  .dependency-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .dependency-banner-actions {
+    justify-content: flex-end;
+  }
+
+  .dependency-card-top {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
 
