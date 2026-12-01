@@ -194,6 +194,143 @@ class IncidentForensicsEngineTests(unittest.TestCase):
         self.assertEqual(raid_snap["event_type"], "raid")
         self.assertEqual(raid_snap["context"]["status"], "degraded")
 
+    def test_two_pass_cpu_sampling_normalizes_and_captures_breakdown(self):
+        class StubRealProcess(psutil.Process):
+            def __init__(
+                self,
+                pid: int,
+                name: str,
+                *,
+                user: str = "media",
+                pass2_cpu: float = 0.0,
+                mem: float = 5.0,
+                rss_mb: float = 128.0,
+                status: str = "running",
+                num_threads: int = 4,
+                pass2_exc: Exception | None = None,
+            ):
+                # Intentionally avoid super().__init__(pid) to keep unit test isolated from OS PIDs
+                self._stub_pid = pid
+                self._pass2_cpu = pass2_cpu
+                self._pass2_exc = pass2_exc
+                mem_info = MagicMock()
+                mem_info.rss = int(rss_mb * 1024 * 1024)
+                self.info = {
+                    "pid": pid,
+                    "name": name,
+                    "username": user,
+                    "cpu_percent": 0.0,
+                    "memory_percent": mem,
+                    "memory_info": mem_info,
+                    "cmdline": [f"/usr/bin/{name}"],
+                    "status": status,
+                    "num_threads": num_threads,
+                }
+
+            def cpu_percent(self, interval=None):
+                if self._pass2_exc is not None:
+                    raise self._pass2_exc
+                return self._pass2_cpu
+
+        # Pass 1 reports 0.0% for all; Pass 2 reveals ffmpeg at 180.0% (multi-core), plex at 40.0%
+        real_procs = [
+            StubRealProcess(
+                201, "qbittorrent-nox", pass2_cpu=0.0, mem=45.0, status="disk-sleep", num_threads=12
+            ),
+            StubRealProcess(
+                202, "plex", pass2_cpu=40.0, mem=20.0, status="running", num_threads=16
+            ),
+            StubRealProcess(
+                203, "ffmpeg", pass2_cpu=180.0, mem=10.0, status="running", num_threads=8
+            ),
+            StubRealProcess(
+                204, "vanished", pass2_cpu=99.0, mem=1.0, pass2_exc=psutil.NoSuchProcess(204)
+            ),
+        ]
+
+        mock_ctp = MagicMock(spec=["user", "system", "idle"])
+        mock_ctp.user = 62.5
+        mock_ctp.system = 14.0
+        mock_ctp.idle = 23.5
+
+        with (
+            patch("psutil.process_iter", return_value=real_procs),
+            patch("psutil.cpu_count", return_value=4),
+            patch("psutil.cpu_times_percent", return_value=mock_ctp) as mock_ctp_fn,
+            patch("psutil.cpu_percent", side_effect=[0.0, [0.0, 0.0, 0.0, 0.0], 55.0, [60.0, 50.0, 55.0, 55.0]]),
+            patch("main.time.sleep") as mock_sleep,
+        ):
+            snap = main.capture_forensic_snapshot("cpu", "CRITICAL", "98.5%")
+
+        mock_sleep.assert_called_once_with(0.3)
+        self.assertGreaterEqual(mock_ctp_fn.call_count, 2)
+
+        top = snap["top_processes"]
+        self.assertEqual(top[0]["name"], "ffmpeg")
+        self.assertEqual(top[0]["cpu_percent"], 180.0)
+        self.assertEqual(top[0]["cpu_percent_normalized"], 45.0)
+        self.assertEqual(top[0]["status"], "running")
+        self.assertEqual(top[0]["num_threads"], 8)
+
+        self.assertEqual(top[1]["name"], "plex")
+        self.assertEqual(top[1]["cpu_percent"], 40.0)
+        self.assertEqual(top[1]["cpu_percent_normalized"], 10.0)
+
+        self.assertEqual(top[2]["name"], "qbittorrent-nox")
+        self.assertEqual(top[2]["status"], "disk-sleep")
+        self.assertEqual(top[2]["num_threads"], 12)
+
+        sys_metrics = snap["system_metrics"]
+        self.assertEqual(sys_metrics["core_count"], 4)
+        self.assertEqual(
+            sys_metrics["cpu_breakdown"],
+            {"user": 62.5, "system": 14.0, "iowait": 0.0, "idle": 23.5, "steal": 0.0},
+        )
+
+    def test_cpu_zero_tiebreaker_and_embed_breakdown_enrichment(self):
+        procs = [
+            _make_fake_proc(301, "sonarr", cpu=0.0, mem=40.0),
+            _make_fake_proc(302, "qbittorrent-nox", cpu=0.0, mem=12.0),
+        ]
+        procs[0].info["status"] = "sleeping"
+        procs[0].info["num_threads"] = 6
+        procs[1].info["status"] = "disk-sleep"
+        procs[1].info["num_threads"] = 10
+
+        with (
+            patch("psutil.process_iter", return_value=procs),
+            patch("psutil.cpu_count", return_value=8),
+            patch("main.time.sleep") as mock_sleep,
+        ):
+            ranked = main._collect_top_processes("cpu", limit=5)
+
+        # Fake MagicMock procs must NOT trigger time.sleep
+        mock_sleep.assert_not_called()
+        # disk-sleep process prioritizes ahead of sleeping process on 0.0% CPU tie
+        self.assertEqual(ranked[0]["name"], "qbittorrent-nox")
+        self.assertEqual(ranked[0]["status"], "disk-sleep")
+        self.assertEqual(ranked[0]["num_threads"], 10)
+        self.assertEqual(ranked[0]["cpu_percent_normalized"], 0.0)
+
+        field = main._format_forensic_processes_field(
+            ranked,
+            "cpu",
+            limit=3,
+            system_metrics={
+                "cpu_breakdown": {
+                    "user": 12.0,
+                    "system": 18.5,
+                    "iowait": 65.0,
+                    "idle": 4.5,
+                    "steal": 0.0,
+                }
+            },
+        )
+        self.assertIsNotNone(field)
+        self.assertIn("0.0% CPU (disk-sleep)", field["value"])
+        self.assertIn("IOWait 65.0%", field["value"])
+        self.assertIn("transient spike or kernel/I/O wait", field["value"])
+
     def test_auto_pruning_by_age_and_max_records(self):
         now = time.time()
         with patch("psutil.process_iter", return_value=[]):
@@ -467,6 +604,7 @@ class IncidentForensicsFrontendContractsTests(unittest.TestCase):
             "snapshot-content-body",
             "snapshot-load-avg",
             "snapshot-cpu-gauge",
+            "snapshot-cpu-breakdown",
             "snapshot-memory-gauge",
             "snapshot-swap-gauge",
             "snapshot-processes-table",
@@ -674,12 +812,15 @@ const sampleSnapshot = {
   system_metrics: {
     load_avg: [5.12, 4.44, 3.21],
     cpu_percent: 94.2,
-    cpu_cores: [92.0, 96.4],
+    core_count: 4,
+    cpu_cores: [92.0, 96.4, 91.0, 97.4],
+    cpu_breakdown: { user: 42.5, system: 18.2, iowait: 28.5, idle: 10.8, steal: 0.0 },
     memory: { total: 16 * 1024 ** 3, used: 12 * 1024 ** 3, percent: 75.0 },
     swap: { total: 4 * 1024 ** 3, used: 512 * 1024 ** 2, percent: 12.5 },
   },
   top_processes: [
-    { pid: 102, name: 'ffmpeg', user: 'media', cpu_percent: 82.1, memory_mb: 512.0, memory_percent: 3.1, cmdline: '/usr/bin/ffmpeg <test>' },
+    { pid: 102, name: 'ffmpeg', user: 'media', cpu_percent: 82.1, cpu_percent_normalized: 20.5, status: 'running', memory_mb: 512.0, memory_percent: 3.1, cmdline: '/usr/bin/ffmpeg <test>' },
+    { pid: 205, name: 'qbittorrent-nox', user: 'media', cpu_percent: 0.0, cpu_percent_normalized: 0.0, status: 'disk-sleep', memory_mb: 256.0, memory_percent: 1.5, cmdline: '/usr/bin/qbittorrent-nox' },
   ],
   context: {
     threshold: 80,
@@ -711,6 +852,18 @@ const sampleSnapshot = {
   if (cpuGauge._pctEl.textContent !== '94.2%' || !cpuGauge._fillEl.classList.contains('gauge-crit')) {
     throw new Error('CPU gauge not updated with critical class');
   }
+  const breakdownEl = getEl('snapshot-cpu-breakdown');
+  if (breakdownEl.classList.contains('hidden')) {
+    throw new Error('CPU breakdown should be visible when breakdown metrics exist');
+  }
+  for (const label of ['User', '42.5%', 'System', '18.2%', 'I/O Wait', '28.5%', 'Idle', '10.8%']) {
+    if (!breakdownEl.innerHTML.includes(label)) {
+      throw new Error('Missing CPU breakdown chip content: ' + label + ' in ' + breakdownEl.innerHTML);
+    }
+  }
+  if (!breakdownEl.innerHTML.includes('forensic-chip-warn')) {
+    throw new Error('Expected forensic-chip-warn on high iowait >= 15%');
+  }
   const memGauge = getEl('snapshot-memory-gauge');
   if (memGauge._pctEl.textContent !== '75.0%' || !memGauge._fillEl.classList.contains('gauge-warn')) {
     throw new Error('Memory gauge not updated with warn class');
@@ -718,6 +871,9 @@ const sampleSnapshot = {
   const procHtml = getEl('snapshot-processes-tbody').innerHTML;
   if (!procHtml.includes('ffmpeg') || !procHtml.includes('&lt;test&gt;')) {
     throw new Error('Processes table missing escaped process row: ' + procHtml);
+  }
+  if (!procHtml.includes('forensic-proc-state is-disk-sleep') || !procHtml.includes('disk-sleep')) {
+    throw new Error('Processes table missing disk-sleep status badge: ' + procHtml);
   }
   const ctxHtml = getEl('snapshot-context-body').innerHTML;
   if (!ctxHtml.includes('Threshold') || !ctxHtml.includes('transcoder')) {
@@ -728,7 +884,15 @@ const sampleSnapshot = {
   await context.copySnapshotSummaryToClipboard();
   if (copiedPayloads.length !== 1) throw new Error('Expected 1 clipboard copy');
   const md = copiedPayloads[0];
-  if (!md.includes('## High CPU Utilization Incident') || !md.includes('snap-uuid-123') || !md.includes('**ffmpeg**') || !md.includes('transcoder')) {
+  if (
+    !md.includes('## High CPU Utilization Incident') ||
+    !md.includes('snap-uuid-123') ||
+    !md.includes('**ffmpeg**') ||
+    !md.includes('transcoder') ||
+    !md.includes('**CPU Breakdown**: User 42.5%, System 18.2%, I/O Wait 28.5%, Idle 10.8% (4 cores)') ||
+    !md.includes('state: `disk-sleep`') ||
+    !md.includes('(20.5% norm)')
+  ) {
     throw new Error('Copied markdown summary incomplete: ' + md);
   }
   if (toasts[0].title !== 'Post-Mortem Summary Copied') {

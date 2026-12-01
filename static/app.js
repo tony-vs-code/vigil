@@ -62,6 +62,10 @@ let cachedDockerContainers = [];
 let cachedDockerStacks = [];
 let cachedDockerVolumes = [];
 let cachedDockerUpdates = null;
+let currentStacksFilter = "all";
+let currentContainersQuickFilter = "all";
+const expandedDockerStacks = new Set();
+const redeployingDockerStacks = new Set();
 let cachedAppTemplates = [];
 let currentAppCatalogCategory = "All";
 let activeStackEditorTab = "compose";
@@ -3067,14 +3071,14 @@ function renderNotificationHistory(historyPayload) {
       triggerBadge.setAttribute("tabindex", "0");
       triggerBadge.setAttribute(
         "title",
-        "Managed in Backups & Cron Scheduler (click to view)"
+        "Managed in Cron Scheduler (click to view)"
       );
       triggerBadge.textContent = "CRON: NOTIFICATIONS.SUMMARY";
-      triggerBadge.addEventListener("click", () => switchViewTab("backups"));
+      triggerBadge.addEventListener("click", () => switchViewTab("cron"));
       triggerBadge.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          switchViewTab("backups");
+          switchViewTab("cron");
         }
       });
     } else if (
@@ -3464,8 +3468,44 @@ function renderSnapshotSystemMetrics(snapshot) {
   }
 
   const cpuCores = Array.isArray(metrics.cpu_cores) ? metrics.cpu_cores : [];
-  const cpuSub = cpuCores.length > 0 ? `${cpuCores.length} cores` : "System CPU";
+  const coreCount = Number(metrics.core_count || cpuCores.length || 0);
+  const cpuSub = coreCount > 0 ? `${coreCount} cores` : "System CPU";
   updateSnapshotGauge("snapshot-cpu-gauge", metrics.cpu_percent ?? 0, cpuSub);
+
+  const breakdownEl = document.getElementById("snapshot-cpu-breakdown");
+  if (breakdownEl) {
+    const bd = metrics.cpu_breakdown && typeof metrics.cpu_breakdown === "object" ? metrics.cpu_breakdown : null;
+    const hasBreakdown =
+      bd &&
+      ["user", "system", "iowait", "idle", "steal"].some(
+        (k) => bd[k] !== undefined && bd[k] !== null && Number.isFinite(Number(bd[k]))
+      );
+    if (hasBreakdown || coreCount > 0) {
+      const chips = [];
+      if (coreCount > 0) {
+        chips.push(`<span class="forensic-cpu-chip"><span class="forensic-chip-label">Cores</span> <strong class="mono-text">${coreCount}</strong></span>`);
+      }
+      if (hasBreakdown) {
+        const userPct = Number(bd.user ?? 0).toFixed(1);
+        const sysPct = Number(bd.system ?? 0).toFixed(1);
+        const iowaitNum = Number(bd.iowait ?? 0);
+        const iowaitPct = iowaitNum.toFixed(1);
+        const idlePct = Number(bd.idle ?? 0).toFixed(1);
+        chips.push(`<span class="forensic-cpu-chip"><span class="forensic-chip-label">User</span> <strong class="mono-text">${userPct}%</strong></span>`);
+        chips.push(`<span class="forensic-cpu-chip"><span class="forensic-chip-label">System</span> <strong class="mono-text">${sysPct}%</strong></span>`);
+        chips.push(`<span class="forensic-cpu-chip${iowaitNum >= 15 ? " forensic-chip-warn" : ""}"><span class="forensic-chip-label">I/O Wait</span> <strong class="mono-text">${iowaitPct}%</strong></span>`);
+        chips.push(`<span class="forensic-cpu-chip"><span class="forensic-chip-label">Idle</span> <strong class="mono-text">${idlePct}%</strong></span>`);
+        if (bd.steal !== undefined && bd.steal !== null && Number(bd.steal) > 0) {
+          chips.push(`<span class="forensic-cpu-chip"><span class="forensic-chip-label">Steal</span> <strong class="mono-text">${Number(bd.steal).toFixed(1)}%</strong></span>`);
+        }
+      }
+      breakdownEl.innerHTML = `<span class="forensic-breakdown-heading">CPU Breakdown:</span>${chips.join("")}`;
+      breakdownEl.classList.remove("hidden");
+    } else {
+      breakdownEl.innerHTML = "";
+      breakdownEl.classList.add("hidden");
+    }
+  }
 
   const mem = metrics.memory && typeof metrics.memory === "object" ? metrics.memory : {};
   const memTotal = Number(mem.total) || 0;
@@ -3500,11 +3540,24 @@ function renderSnapshotProcesses(processes) {
       const memPct = Number(proc.memory_percent ?? 0).toFixed(1);
       const cmdline = escapeHtml(proc.cmdline || proc.name || "-");
 
+      const rawStatus = proc.status ? String(proc.status).trim() : "";
+      const statusLower = rawStatus.toLowerCase();
+      const isDiskSleep = statusLower === "disk-sleep" || statusLower === "uninterruptible" || statusLower === "d";
+      const statusBadgeHtml = rawStatus
+        ? ` <span class="forensic-proc-state${isDiskSleep ? " is-disk-sleep" : ""}" title="Process state: ${escapeHtml(rawStatus)}">${escapeHtml(rawStatus)}</span>`
+        : "";
+
+      const normCpu = proc.cpu_percent_normalized;
+      const hasNormCpu = normCpu !== undefined && normCpu !== null && Number.isFinite(Number(normCpu));
+      const cpuTitleAttr = hasNormCpu
+        ? ` title="Normalized across all cores: ${Number(normCpu).toFixed(1)}%"`
+        : "";
+
       return `<tr>
         <td><span class="mono-text">${pid}</span></td>
-        <td><strong>${name}</strong></td>
+        <td><div class="forensic-proc-name-cell"><strong>${name}</strong>${statusBadgeHtml}</div></td>
         <td><span class="text-secondary">${user}</span></td>
-        <td><span class="mono-text ${Number(cpuPct) >= 50 ? "text-danger font-bold" : ""}">${cpuPct}%</span></td>
+        <td><span class="mono-text ${Number(cpuPct) >= 50 ? "text-danger font-bold" : ""}"${cpuTitleAttr}>${cpuPct}%</span></td>
         <td><span class="mono-text">${memMb} MB <span class="text-muted">(${memPct}%)</span></span></td>
         <td><code class="snapshot-cmdline" title="${cmdline}">${cmdline}</code></td>
       </tr>`;
@@ -3719,10 +3772,14 @@ async function copySnapshotSummaryToClipboard() {
   const procLines =
     topProcs.length > 0
       ? topProcs
-          .map(
-            (p) =>
-              `- **${p.name || "process"}** (PID ${p.pid ?? "?"} | user: \`${p.user || "-"}\`) — CPU: \`${Number(p.cpu_percent ?? 0).toFixed(1)}%\`, Mem: \`${Number(p.memory_mb ?? 0).toFixed(1)} MB\` — \`${p.cmdline || p.name || "-"}\``
-          )
+          .map((p) => {
+            const statePart = p.status ? ` | state: \`${p.status}\`` : "";
+            const normPart =
+              p.cpu_percent_normalized !== undefined && p.cpu_percent_normalized !== null
+                ? ` (${Number(p.cpu_percent_normalized).toFixed(1)}% norm)`
+                : "";
+            return `- **${p.name || "process"}** (PID ${p.pid ?? "?"} | user: \`${p.user || "-"}\`${statePart}) — CPU: \`${Number(p.cpu_percent ?? 0).toFixed(1)}%\`${normPart}, Mem: \`${Number(p.memory_mb ?? 0).toFixed(1)} MB\` — \`${p.cmdline || p.name || "-"}\``;
+          })
           .join("\n")
       : "- None recorded";
 
@@ -3733,6 +3790,14 @@ async function copySnapshotSummaryToClipboard() {
           .map(([k, v]) => `- **${formatContextKeyLabel(k)}**: ${typeof v === "object" ? JSON.stringify(v) : String(v)}`)
           .join("\n")
       : "- None";
+
+  const bd = metrics.cpu_breakdown && typeof metrics.cpu_breakdown === "object" ? metrics.cpu_breakdown : null;
+  const coreCount = Number(metrics.core_count || (Array.isArray(metrics.cpu_cores) ? metrics.cpu_cores.length : 0) || 0);
+  const cpuBreakdownLine = bd
+    ? `- **CPU Breakdown**: User ${Number(bd.user ?? 0).toFixed(1)}%, System ${Number(bd.system ?? 0).toFixed(1)}%, I/O Wait ${Number(bd.iowait ?? 0).toFixed(1)}%, Idle ${Number(bd.idle ?? 0).toFixed(1)}%${coreCount > 0 ? ` (${coreCount} cores)` : ""}`
+    : coreCount > 0
+      ? `- **CPU Cores**: ${coreCount}`
+      : null;
 
   const markdown = [
     `## ${formatSnapshotTitle(snap)}`,
@@ -3745,6 +3810,7 @@ async function copySnapshotSummaryToClipboard() {
     `### System Telemetry`,
     `- **Load Average (1m, 5m, 15m)**: ${loadStr}`,
     `- **CPU Utilization**: ${Number(metrics.cpu_percent ?? 0).toFixed(1)}%`,
+    cpuBreakdownLine,
     `- **Memory**: ${Number(mem.percent ?? 0).toFixed(1)}% (${mem.total ? `${formatBytes(mem.used || 0)} / ${formatBytes(mem.total)}` : "N/A"})`,
     `- **Swap**: ${Number(swap.percent ?? 0).toFixed(1)}% (${swap.total ? `${formatBytes(swap.used || 0)} / ${formatBytes(swap.total)}` : "N/A"})`,
     ``,
@@ -5818,7 +5884,7 @@ function onAuthenticatedSuccess(username) {
   fetchNetworkSecurity();
   refreshBackupsAndCron();
   updateBackupsNavBadge();
-  if (currentViewTab === "backups") {
+  if (currentViewTab === "backups" || currentViewTab === "cron") {
     refreshBackupsAndCron();
   }
   startSystemUpdatePolling();
@@ -8102,18 +8168,21 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const isPackages = normTab === "packages" || normTab === "updates" || normTab === "dpkg" || normTab === "apt";
   const isProbes = normTab === "probes" || normTab === "sentinel" || normTab === "uptime";
   const isSecurity = normTab === "security" || normTab === "network" || normTab === "firewall";
-  const isBackups = normTab === "backups" || normTab === "cron" || normTab === "scheduler";
+  const isBackups = normTab === "backups";
+  const isCron = normTab === "cron" || normTab === "scheduler";
   currentViewTab = isRaid
     ? "raid"
     : isSecurity
       ? "security"
       : isBackups
         ? "backups"
-        : isPackages
-          ? "packages"
-          : isProbes
-            ? "probes"
-            : normTab || "overview";
+        : isCron
+          ? "cron"
+          : isPackages
+            ? "packages"
+            : isProbes
+              ? "probes"
+              : normTab || "overview";
 
   syncSidebarSubmenus(currentViewTab, true);
 
@@ -8129,6 +8198,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const auditTab = document.getElementById("nav-tab-audit");
   const packagesTab = document.getElementById("nav-tab-packages");
   const backupsTab = document.getElementById("nav-tab-backups");
+  const cronTab = document.getElementById("nav-tab-cron");
 
   const overviewView = document.getElementById("view-overview");
   const raidView = document.getElementById("view-raid");
@@ -8142,6 +8212,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const auditView = document.getElementById("view-audit");
   const packagesView = document.getElementById("view-packages");
   const backupsView = document.getElementById("view-backups");
+  const cronView = document.getElementById("view-cron");
 
   const pageTitle = document.getElementById("page-title");
 
@@ -8169,6 +8240,8 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   packagesTab?.setAttribute("aria-selected", "false");
   backupsTab?.classList.remove("active");
   backupsTab?.setAttribute("aria-selected", "false");
+  cronTab?.classList.remove("active");
+  cronTab?.setAttribute("aria-selected", "false");
 
   overviewView?.classList.add("hidden");
   raidView?.classList.add("hidden");
@@ -8182,6 +8255,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   auditView?.classList.add("hidden");
   packagesView?.classList.add("hidden");
   backupsView?.classList.add("hidden");
+  cronView?.classList.add("hidden");
 
   // Automatically close mobile sidebar if opened (unless caller keeps drawer open for submenu selection)
   if (!opts.keepMobileDrawerOpen) {
@@ -8369,20 +8443,36 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     backupsTab?.classList.add("active");
     backupsTab?.setAttribute("aria-selected", "true");
     backupsView?.classList.remove("hidden");
-    if (pageTitle) pageTitle.textContent = "Backups & Cron Scheduler";
+    if (pageTitle) pageTitle.textContent = "Backups";
 
     if (
       updateHash &&
       !window.location.hash.startsWith("#backups") &&
-      !window.location.hash.startsWith("#/backups") &&
-      !window.location.hash.startsWith("#cron") &&
-      !window.location.hash.startsWith("#/cron")
+      !window.location.hash.startsWith("#/backups")
     ) {
       history.replaceState(null, "", "#backups");
     }
 
     if (isAuthenticated) {
       refreshBackupsAndCron();
+    }
+  } else if (isCron) {
+    cronTab?.classList.add("active");
+    cronTab?.setAttribute("aria-selected", "true");
+    cronView?.classList.remove("hidden");
+    if (pageTitle) pageTitle.textContent = "Cron Scheduler";
+
+    if (
+      updateHash &&
+      !window.location.hash.startsWith("#cron") &&
+      !window.location.hash.startsWith("#/cron") &&
+      !window.location.hash.startsWith("#scheduler")
+    ) {
+      history.replaceState(null, "", "#cron");
+    }
+
+    if (isAuthenticated) {
+      fetchCronJobs();
     }
   } else {
     overviewTab?.classList.add("active");
@@ -8426,8 +8516,10 @@ function syncTabFromHash() {
     switchViewTab("services", false);
   } else if (route.startsWith("security") || route.startsWith("network") || route.startsWith("firewall")) {
     switchViewTab("security", false);
-  } else if (route.startsWith("backups") || route.startsWith("cron") || route.startsWith("scheduler")) {
+  } else if (route.startsWith("backups")) {
     switchViewTab("backups", false);
+  } else if (route.startsWith("cron") || route.startsWith("scheduler")) {
+    switchViewTab("cron", false);
   } else if (route === "processes" || route === "proc" || route === "tasks") {
     switchViewTab("processes", false);
   } else if (route === "probes" || route === "sentinel" || route === "uptime") {
@@ -10054,8 +10146,51 @@ function initActionsDropdowns() {
   }
 }
 
+function isContainerUpdateAvailable(container) {
+  if (!container) return false;
+  if (container.update_available) return true;
+  if (!Array.isArray(cachedDockerUpdates)) return false;
+  return cachedDockerUpdates.some(
+    (u) =>
+      u &&
+      Boolean(u.update_available) &&
+      ((u.id && container.id && u.id === container.id) ||
+        (u.name && container.name && u.name === container.name) ||
+        (u.image && container.image && u.image === container.image))
+  );
+}
+
+function getStackMemberContainers(stack) {
+  if (!stack) return [];
+  if (Array.isArray(stack.containers) && stack.containers.length > 0) {
+    return stack.containers;
+  }
+  const allContainers = Array.isArray(cachedDockerContainers) ? cachedDockerContainers : [];
+  return allContainers.filter(
+    (c) => c && (c.stack_name === stack.name || c.stack === stack.name)
+  );
+}
+
+function syncStacksFilterBarUI() {
+  const bar = document.getElementById("docker-stacks-filter-bar");
+  if (!bar || typeof bar.querySelectorAll !== "function") return;
+  bar.querySelectorAll("[data-stack-filter]").forEach((btn) => {
+    const val = btn.getAttribute("data-stack-filter") || "all";
+    btn.classList?.toggle("active", val === currentStacksFilter);
+  });
+}
+
+function syncContainersFilterBarUI() {
+  const bar = document.getElementById("docker-containers-filter-bar");
+  if (!bar || typeof bar.querySelectorAll !== "function") return;
+  bar.querySelectorAll("[data-container-filter]").forEach((btn) => {
+    const val = btn.getAttribute("data-container-filter") || "all";
+    btn.classList?.toggle("active", val === currentContainersQuickFilter);
+  });
+}
+
 /**
- * Render Docker Stacks table rows.
+ * Render Docker Stacks table rows in a Portainer-style hierarchical expandable view.
  */
 function renderDockerStacks(stacks = cachedDockerStacks) {
   const tbody = document.getElementById("docker-stacks-tbody");
@@ -10070,51 +10205,142 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
     return;
   }
 
-  if (!stacks || stacks.length === 0) {
+  const stackList = Array.isArray(cachedDockerStacks) ? cachedDockerStacks : [];
+
+  // Compute inline updates banner visibility
+  let stacksWithUpdates = 0;
+  let totalOutdatedContainers = 0;
+  stackList.forEach((s) => {
+    const members = getStackMemberContainers(s);
+    const derivedUpdates = members.filter((c) => isContainerUpdateAvailable(c)).length;
+    const updatesCount =
+      typeof s.updates_available_count === "number" && s.updates_available_count > derivedUpdates
+        ? s.updates_available_count
+        : derivedUpdates || (s.has_updates ? 1 : 0);
+    if (updatesCount > 0 || s.has_updates) {
+      stacksWithUpdates += 1;
+      totalOutdatedContainers += updatesCount || 1;
+    }
+  });
+
+  const bannerEl = document.getElementById("docker-stacks-updates-banner");
+  const bannerMsgEl = document.getElementById("docker-stacks-updates-banner-msg");
+  if (bannerEl) {
+    if (stacksWithUpdates > 0) {
+      bannerEl.classList?.remove("hidden");
+      if (bannerMsgEl) {
+        bannerMsgEl.textContent = `${stacksWithUpdates} stack${stacksWithUpdates === 1 ? "" : "s"} (${totalOutdatedContainers} container${totalOutdatedContainers === 1 ? "" : "s"}) have newer images available to pull & redeploy.`;
+      }
+    } else {
+      bannerEl.classList?.add("hidden");
+    }
+  }
+
+  syncStacksFilterBarUI();
+
+  if (stackList.length === 0) {
     tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No Compose stacks configured yet. Click 'Deploy New Stack' to add one.</td></tr>`;
     return;
   }
 
-  tbody.innerHTML = stacks.map((s) => {
-    const isRunning = s.status === "running" || (Number(s.running_count || 0) > 0);
-    const statusClass = isRunning ? "status-clean" : (s.status === "stopped" || s.status === "down" ? "status-degraded" : "status-none");
-    const isManaged = Boolean(s.managed);
-    const managedBadge = isManaged
-      ? `<span class="kind-badge kind-weekly" title="Managed in SQLite">Managed</span>`
-      : `<span class="kind-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;">External</span>`;
-    
-    const safeName = escapeHtml(s.name);
-    let actionsContent = "";
-    if (isManaged) {
-      let quickActionsHtml = "";
-      let dropdownActionsHtml = "";
+  const filteredStacks = stackList.filter((s) => {
+    const runningCount = Number(s.running_count || 0);
+    const isRunning = s.status === "running" || s.status === "partial" || runningCount > 0;
+    const members = getStackMemberContainers(s);
+    const updatesCount =
+      typeof s.updates_available_count === "number"
+        ? Math.max(s.updates_available_count, members.filter((c) => isContainerUpdateAvailable(c)).length)
+        : members.filter((c) => isContainerUpdateAvailable(c)).length;
+    const hasUpdates = Boolean(s.has_updates) || updatesCount > 0;
 
-      if (isRunning) {
-        quickActionsHtml = `
+    if (currentStacksFilter === "updates") return hasUpdates;
+    if (currentStacksFilter === "running") return isRunning;
+    if (currentStacksFilter === "stopped") return !isRunning;
+    return true;
+  });
+
+  if (filteredStacks.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No stacks match the selected filter.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filteredStacks
+    .map((s) => {
+      const members = getStackMemberContainers(s);
+      const servicesCount = Number(s.services_count ?? s.containers_count ?? members.length ?? 0);
+      const runningCount = Number(s.running_count ?? 0);
+      const derivedUpdates = members.filter((c) => isContainerUpdateAvailable(c)).length;
+      const updatesCount =
+        typeof s.updates_available_count === "number"
+          ? Math.max(s.updates_available_count, derivedUpdates)
+          : derivedUpdates;
+      const hasUpdates = Boolean(s.has_updates) || updatesCount > 0;
+
+      const isPartial =
+        s.status === "partial" || (runningCount > 0 && servicesCount > 0 && runningCount < servicesCount);
+      const isRunning = s.status === "running" || runningCount > 0;
+      const statusClass = isPartial
+        ? "status-recovering"
+        : isRunning
+          ? "status-clean"
+          : s.status === "stopped" || s.status === "down"
+            ? "status-degraded"
+            : "status-none";
+      const rawStatusText = (s.status || "unknown").replace(/\s*\(\d+(?:\/\d+)?\)/g, "").trim();
+      const statusText = isPartial ? "Partially Running" : rawStatusText;
+
+      const isManaged = Boolean(s.managed);
+      const managedBadge = isManaged
+        ? `<span class="kind-badge kind-weekly" title="Managed in SQLite">Managed</span>`
+        : `<span class="kind-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;">External</span>`;
+
+      const updatesBadgeHtml = hasUpdates
+        ? `<span class="docker-update-pill" title="${updatesCount || 1} container update(s) available">⚡ ${updatesCount || 1} Update${(updatesCount || 1) === 1 ? "" : "s"}</span>`
+        : servicesCount > 0
+          ? `<span class="docker-uptodate-pill" title="All stack images up to date">✓ Current</span>`
+          : "";
+
+      const safeName = escapeHtml(s.name);
+      const isExpanded = expandedDockerStacks.has(s.name);
+      const isRedeploying = redeployingDockerStacks.has(s.name);
+
+      const redeployBtnHtml = isManaged
+        ? `<button type="button" class="btn-action btn-stack-redeploy${hasUpdates ? " has-updates" : ""}" data-stack-redeploy="${safeName}" ${isRedeploying ? "disabled" : ""} title="Pull latest images and recreate stack containers">${isRedeploying ? '<span class="spinner-inline"></span> Redeploying...' : "⚡ Pull &amp; Redeploy"}</button>`
+        : `<button type="button" class="btn-action btn-stack-redeploy" data-stack-redeploy="${safeName}" disabled title="External stacks are managed outside SystemAlerts and cannot be redeployed here">⚡ Pull &amp; Redeploy</button>`;
+
+      let actionsContent = "";
+      if (isManaged) {
+        let quickActionsHtml = "";
+        let dropdownActionsHtml = "";
+
+        if (isRunning) {
+          quickActionsHtml = `
+          ${redeployBtnHtml}
           <button type="button" class="btn-action" data-stack-action="restart" data-stack="${safeName}">Restart</button>
-          <button type="button" class="btn-action" data-stack-action="edit" data-stack="${safeName}">Edit</button>
+          <button type="button" class="btn-action" title="Edit Compose YAML" data-stack-edit="${safeName}" data-stack-action="edit" data-stack="${safeName}">Edit</button>
         `;
-        dropdownActionsHtml = `
+          dropdownActionsHtml = `
           <button type="button" class="actions-dropdown-item" data-stack-action="stop" data-stack="${safeName}">Stop</button>
           <button type="button" class="actions-dropdown-item" data-stack-action="pull" data-stack="${safeName}">Pull</button>
           <button type="button" class="actions-dropdown-item" data-stack-action="down" data-stack="${safeName}">Down</button>
           <div class="actions-dropdown-divider"></div>
           <button type="button" class="actions-dropdown-item danger" data-stack-action="delete" data-stack="${safeName}">Delete</button>
         `;
-      } else {
-        quickActionsHtml = `
+        } else {
+          quickActionsHtml = `
+          ${redeployBtnHtml}
           <button type="button" class="btn-action btn-action-success" data-stack-action="start" data-stack="${safeName}">Start</button>
-          <button type="button" class="btn-action" data-stack-action="edit" data-stack="${safeName}">Edit</button>
+          <button type="button" class="btn-action" title="Edit Compose YAML" data-stack-edit="${safeName}" data-stack-action="edit" data-stack="${safeName}">Edit</button>
         `;
-        dropdownActionsHtml = `
+          dropdownActionsHtml = `
           <button type="button" class="actions-dropdown-item" data-stack-action="pull" data-stack="${safeName}">Pull</button>
           <button type="button" class="actions-dropdown-item" data-stack-action="down" data-stack="${safeName}">Down</button>
           <div class="actions-dropdown-divider"></div>
           <button type="button" class="actions-dropdown-item danger" data-stack-action="delete" data-stack="${safeName}">Delete</button>
         `;
-      }
+        }
 
-      actionsContent = `
+        actionsContent = `
         <div class="btn-action-group">
           ${quickActionsHtml}
           <div class="actions-dropdown">
@@ -10125,23 +10351,141 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
           </div>
         </div>
       `;
-    } else {
-      actionsContent = `<span class="kind-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;" title="Managed outside SystemAlerts. Manage individual containers in Containers tab.">Read-Only (External)</span>`;
-    }
+      } else {
+        actionsContent = `
+        <div class="btn-action-group">
+          ${redeployBtnHtml}
+          <span class="kind-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;" title="Managed outside SystemAlerts. Manage individual containers in Containers tab.">Read-Only (External)</span>
+        </div>
+      `;
+      }
 
-    return `<tr>
-      <td><strong>${safeName}</strong></td>
+      const parentRowHtml = `<tr class="docker-stack-row${isExpanded ? " is-expanded" : ""}" data-stack-row="${safeName}">
+      <td>
+        <div class="docker-stack-name-cell">
+          <button type="button" class="btn-stack-expand" data-stack-expand="${safeName}" aria-expanded="${isExpanded ? "true" : "false"}" title="${isExpanded ? "Collapse services" : "Expand services"}">${isExpanded ? "▾" : "▸"}</button>
+          <div>
+            <strong>${safeName}</strong>
+            ${s.source ? `<div class="text-muted docker-stack-source">${escapeHtml(s.source)}</div>` : ""}
+          </div>
+        </div>
+      </td>
       <td>
         <span class="status-badge ${statusClass}">
           <span class="status-dot"></span>
-          ${escapeHtml((s.status || "unknown").replace(/\s*\(\d+(?:\/\d+)?\)/g, "").trim())}
+          ${escapeHtml(statusText)}
         </span>
       </td>
-      <td>${Number(s.running_count || 0)} / ${Number(s.containers_count || 0)} running</td>
-      <td>${managedBadge}</td>
+      <td>${runningCount} / ${servicesCount} running</td>
+      <td>
+        <div class="docker-stack-meta-badges">
+          ${updatesBadgeHtml}
+          ${managedBadge}
+        </div>
+      </td>
       <td class="actions-col">${actionsContent}</td>
     </tr>`;
-  }).join("");
+
+      if (!isExpanded) {
+        return parentRowHtml;
+      }
+
+      let childrenContentHtml = "";
+      if (members.length === 0) {
+        childrenContentHtml = `<div class="docker-stack-children-empty">No containers currently found for stack <strong>${safeName}</strong>.</div>`;
+      } else {
+        const childRowsHtml = members
+          .map((c) => {
+            const cId = escapeHtml(c.id || "");
+            const cName = escapeHtml(c.name || "-");
+            const cService = escapeHtml(c.service || c.service_name || "-");
+            const cImage = escapeHtml(c.image || "-");
+            const cPorts = escapeHtml(c.ports || "-");
+            const cStateRaw = String(c.state || c.status || "unknown").toLowerCase();
+            const cIsRunning = cStateRaw === "running" || cStateRaw.includes("up");
+            const cStatusClass = cIsRunning ? "status-clean" : "status-degraded";
+            const cStatusLabel = escapeHtml(c.status || c.state || "unknown");
+            const registryPill =
+              typeof resolveImageRegistryBadgeHtml === "function"
+                ? resolveImageRegistryBadgeHtml(c.image || "")
+                : "";
+            const childUpdateHtml = isContainerUpdateAvailable(c)
+              ? `<span class="docker-update-pill">⚡ Update Available</span>`
+              : `<span class="docker-uptodate-pill">✅ Up to date</span>`;
+
+            return `<tr>
+              <td>
+                <div class="docker-child-name">
+                  <span class="status-dot-inline ${cStatusClass}" title="${cStatusLabel}"></span>
+                  <strong>${cName}</strong>
+                </div>
+                <div class="text-muted docker-child-status">${cStatusLabel}</div>
+              </td>
+              <td><span class="mono-text">${cService}</span></td>
+              <td>
+                <div class="docker-child-image-cell">
+                  <span class="mono-text" style="color: var(--accent-primary);">${cImage}</span>
+                  ${registryPill}
+                </div>
+              </td>
+              <td><span class="mono-text">${cPorts}</span></td>
+              <td>${childUpdateHtml}</td>
+              <td class="actions-col">
+                <div class="btn-action-group">
+                  <button type="button" class="btn-action btn-action-sm" data-stack-child-action="logs" data-cid="${cId}" data-cname="${cName}">Logs</button>
+                  <button type="button" class="btn-action btn-action-sm" data-stack-child-action="restart" data-cid="${cId}" data-cname="${cName}">Restart</button>
+                </div>
+              </td>
+            </tr>`;
+          })
+          .join("");
+
+        childrenContentHtml = `
+          <div class="docker-stack-children-wrap">
+            <table class="data-table docker-stack-children-table">
+              <thead>
+                <tr>
+                  <th>Container</th>
+                  <th>Service</th>
+                  <th>Image &amp; Tag</th>
+                  <th>Ports</th>
+                  <th>Update Status</th>
+                  <th class="actions-col">Quick Actions</th>
+                </tr>
+              </thead>
+              <tbody>${childRowsHtml}</tbody>
+            </table>
+          </div>
+        `;
+      }
+
+      const childRowHtml = `<tr class="docker-stack-children-row" data-stack-children="${safeName}"><td colspan="5">${childrenContentHtml}</td></tr>`;
+      return parentRowHtml + childRowHtml;
+    })
+    .join("");
+
+  tbody.querySelectorAll("button[data-stack-expand]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const stackName = btn.getAttribute("data-stack-expand");
+      if (!stackName) return;
+      if (expandedDockerStacks.has(stackName)) {
+        expandedDockerStacks.delete(stackName);
+      } else {
+        expandedDockerStacks.add(stackName);
+      }
+      renderDockerStacks(cachedDockerStacks);
+    });
+  });
+
+  tbody.querySelectorAll("button[data-stack-redeploy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      closeAllActionsDropdowns();
+      const stackName = btn.getAttribute("data-stack-redeploy");
+      if (stackName && !btn.disabled) {
+        handleRedeployStack(stackName, btn);
+      }
+    });
+  });
 
   tbody.querySelectorAll("button[data-stack-action]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -10154,6 +10498,20 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
         handleDeleteStack(stackName);
       } else {
         handleStackAction(stackName, action, btn);
+      }
+    });
+  });
+
+  tbody.querySelectorAll("button[data-stack-child-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.getAttribute("data-stack-child-action");
+      const cid = btn.getAttribute("data-cid");
+      const cname = btn.getAttribute("data-cname") || cid;
+      if (!cid) return;
+      if (action === "logs") {
+        openContainerLogs(cid, cname);
+      } else if (action === "restart") {
+        handleContainerAction(cid, "restart", btn);
       }
     });
   });
@@ -10214,6 +10572,58 @@ async function handleStackAction(stackName, action, buttonEl) {
     lastStacksRenderKey = "";
     fetchDockerStacks();
     fetchDockerStatus();
+  }
+}
+
+/**
+ * Pull latest images and recreate a Compose stack via POST /api/docker/stacks/{stackName}/redeploy.
+ */
+async function handleRedeployStack(stackName, buttonEl) {
+  if (!stackName || redeployingDockerStacks.has(stackName)) return;
+  redeployingDockerStacks.add(stackName);
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.innerHTML = '<span class="spinner-inline"></span> Redeploying...';
+  }
+
+  try {
+    const resp = await apiFetch(`/api/docker/stacks/${encodeURIComponent(stackName)}/redeploy`, {
+      method: "POST",
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data.success === false) {
+      const msg = data.detail || data.message || resp.statusText || "Redeploy failed";
+      if (typeof showToast === "function") {
+        showToast({ title: `Stack Redeploy Failed`, message: `${stackName}: ${msg}`, type: "error" });
+      } else {
+        alert(`Stack redeploy failed: ${msg}`);
+      }
+      return;
+    }
+
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Stack Redeployed",
+        message: data.message || `Pulled latest images and redeployed ${stackName}.`,
+        type: "success",
+      });
+    }
+  } catch (err) {
+    if (typeof showToast === "function") {
+      showToast({ title: "Redeploy Error", message: err.message || "Network error during redeploy.", type: "error" });
+    } else {
+      alert(`Error redeploying stack: ${err.message}`);
+    }
+  } finally {
+    redeployingDockerStacks.delete(stackName);
+    lastStacksRenderKey = "";
+    lastContainersRenderKey = "";
+    await Promise.allSettled([
+      fetchDockerStacks(),
+      fetchDockerContainers(),
+      fetchDockerStatus(),
+      fetchDockerUpdates({ background: true }),
+    ]);
   }
 }
 
@@ -12168,12 +12578,20 @@ function renderDockerContainers(highlightCid = null, containers = null) {
   const stackFilterEl = document.getElementById("containers-filter-stack");
   const stackFilter = stackFilterEl?.value || "all";
 
+  const quickFilter =
+    typeof currentContainersQuickFilter === "string" ? currentContainersQuickFilter : "all";
+  if (typeof syncContainersFilterBarUI === "function") {
+    syncContainersFilterBarUI();
+  }
+
   const renderKey = JSON.stringify({
     query,
     statusFilter,
+    quickFilter,
     stackFilter,
     highlightCid,
     containers: cachedDockerContainers,
+    updatesCount: Array.isArray(cachedDockerUpdates) ? cachedDockerUpdates.length : 0,
   });
   if (lastContainersRenderKey === renderKey && tbody.children.length > 0) {
     return;
@@ -12188,19 +12606,28 @@ function renderDockerContainers(highlightCid = null, containers = null) {
       (c.name || "").toLowerCase().includes(query) ||
       (c.id || "").toLowerCase().includes(query) ||
       (c.image || "").toLowerCase().includes(query) ||
-      (c.stack || "").toLowerCase().includes(query) ||
+      (c.stack_name || c.stack || "").toLowerCase().includes(query) ||
       (c.ports || "").toLowerCase().includes(query)
     );
   }
 
-  // 2. Status Filter: "all", "running", "stopped"
-  if (statusFilter === "running") {
+  // 2. Quick Filter Pills & Status Filter: "all", "updates", "running", "stopped"
+  if (quickFilter === "updates") {
+    filtered = filtered.filter((c) =>
+      typeof isContainerUpdateAvailable === "function" ? isContainerUpdateAvailable(c) : Boolean(c.update_available)
+    );
+  }
+
+  const effectiveStatusFilter =
+    quickFilter === "running" || quickFilter === "stopped" ? quickFilter : statusFilter;
+
+  if (effectiveStatusFilter === "running") {
     filtered = filtered.filter((c) => {
       const st = (c.state || "").toLowerCase();
       const statusStr = (c.status || "").toLowerCase();
       return st === "running" || statusStr.includes("up");
     });
-  } else if (statusFilter === "stopped") {
+  } else if (effectiveStatusFilter === "stopped") {
     filtered = filtered.filter((c) => {
       const st = (c.state || "").toLowerCase();
       const statusStr = (c.status || "").toLowerCase();
@@ -12210,13 +12637,13 @@ function renderDockerContainers(highlightCid = null, containers = null) {
 
   // 3. Stack Filter: "all", "standalone", or specific stack name
   if (stackFilter === "standalone") {
-    filtered = filtered.filter((c) => !c.stack || String(c.stack).trim() === "");
+    filtered = filtered.filter((c) => !(c.stack_name || c.stack) || String(c.stack_name || c.stack).trim() === "");
   } else if (stackFilter !== "all") {
-    filtered = filtered.filter((c) => String(c.stack).trim() === stackFilter);
+    filtered = filtered.filter((c) => String(c.stack_name || c.stack || "").trim() === stackFilter);
   }
 
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">${query || statusFilter !== "all" || stackFilter !== "all" ? "No containers matching current filters." : "No containers found."}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">${query || effectiveStatusFilter !== "all" || quickFilter !== "all" || stackFilter !== "all" ? "No containers matching current filters." : "No containers found."}</td></tr>`;
     return;
   }
 
@@ -12236,13 +12663,18 @@ function renderDockerContainers(highlightCid = null, containers = null) {
 
     const isRunning = state === "running" || (statusStr.includes("up") && !state);
     const isPaused = state === "paused";
+    const hasUpdate =
+      typeof isContainerUpdateAvailable === "function" ? isContainerUpdateAvailable(c) : Boolean(c.update_available);
 
     const safeId = escapeHtml(c.id);
     const safeName = escapeHtml(c.name);
     const safeImage = escapeHtml(c.image);
     const safePorts = escapeHtml(c.ports || "-");
-    const safeStack = escapeHtml(c.stack || "-");
+    const safeStack = escapeHtml(c.stack_name || c.stack || "-");
     const safeStatus = escapeHtml(c.status || c.state || "unknown");
+    const updateBadgeHtml = hasUpdate
+      ? ` <span class="docker-update-pill" title="Newer image digest available">⚡ Update Available</span>`
+      : "";
 
     const isHighlighted = highlightCid && (c.id === highlightCid || (c.name && c.name === highlightCid) || (highlightCid.includes(c.id)));
     const rowClass = isHighlighted ? ' class="row-highlight"' : "";
@@ -12292,7 +12724,7 @@ function renderDockerContainers(highlightCid = null, containers = null) {
           <span class="mono-text container-cell-id" title="${safeId}">${safeId}</span>
         </div>
       </td>
-      <td title="${safeImage}"><span class="mono-text" style="color: var(--accent-primary);">${safeImage}</span></td>
+      <td title="${safeImage}"><div class="container-image-cell"><span class="mono-text" style="color: var(--accent-primary);">${safeImage}</span>${updateBadgeHtml}</div></td>
       <td>
         <span class="status-badge ${statusClass}">
           <span class="status-dot"></span>
@@ -13526,13 +13958,33 @@ async function handlePullImage() {
   const btn = document.getElementById("btn-pull-image");
   const feedback = document.getElementById("docker-image-feedback");
 
-  const tag = (input?.value || "").trim();
+  let tag = (input?.value || "").trim();
   if (!tag) {
     alert("Please enter an image name to pull (e.g. nginx:alpine)");
     return;
   }
 
   const registryId = (registrySelect?.value || "").trim() || null;
+  if (registryId && Array.isArray(containerRegistries)) {
+    const selectedReg = containerRegistries.find((r) => r && r.id === registryId);
+    const rawUrl = String(selectedReg?.url || "").trim();
+    if (rawUrl) {
+      const regHost = rawUrl
+        .replace(/^https?:\/\//i, "")
+        .split("/")[0]
+        .replace(/:(443|80)$/i, "")
+        .toLowerCase();
+      const hostnameOnly = regHost.split(":")[0];
+      const isDockerHub =
+        hostnameOnly === "docker.io" ||
+        hostnameOnly === "registry-1.docker.io" ||
+        hostnameOnly === "index.docker.io" ||
+        hostnameOnly === "registry.hub.docker.com";
+      if (regHost && !isDockerHub && !tag.toLowerCase().startsWith(regHost + "/")) {
+        tag = `${regHost}/${tag}`;
+      }
+    }
+  }
 
   if (btn) {
     btn.disabled = true;
@@ -13580,14 +14032,30 @@ async function handlePullImage() {
       fetchDockerStatus();
     } else {
       if (feedback) {
+        const rawErr = String(data.detail || `Failed to pull image '${tag}'.`).replace(/\r\n/g, "\n").trim();
         feedback.className = "auth-alert feedback-error";
-        feedback.textContent = data.detail || `Failed to pull image '${tag}'.`;
+        if (rawErr.includes("\n")) {
+          const splitIdx = rawErr.indexOf("\n");
+          const lead = rawErr.slice(0, splitIdx).trim();
+          const steps = rawErr.slice(splitIdx + 1).trim();
+          feedback.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+        } else {
+          feedback.textContent = rawErr;
+        }
       }
     }
   } catch (err) {
     if (feedback) {
+      const rawErr = `Error: ${err.message || String(err)}`.replace(/\r\n/g, "\n").trim();
       feedback.className = "auth-alert feedback-error";
-      feedback.textContent = `Error: ${err.message}`;
+      if (rawErr.includes("\n")) {
+        const splitIdx = rawErr.indexOf("\n");
+        const lead = rawErr.slice(0, splitIdx).trim();
+        const steps = rawErr.slice(splitIdx + 1).trim();
+        feedback.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+      } else {
+        feedback.textContent = rawErr;
+      }
     }
   } finally {
     if (btn) {
@@ -14201,6 +14669,13 @@ async function fetchDockerUpdates({ force = false, background = false } = {}) {
     }
 
     renderDockerUpdates(updates);
+    if (Array.isArray(cachedDockerStacks) && cachedDockerStacks.length > 0) {
+      renderDockerStacks(cachedDockerStacks);
+    }
+    if (Array.isArray(cachedDockerContainers) && cachedDockerContainers.length > 0) {
+      lastContainersRenderKey = "";
+      renderDockerContainers(null, cachedDockerContainers);
+    }
   } catch (err) {
     console.warn("Failed to fetch Docker updates:", err);
   } finally {
@@ -14461,14 +14936,22 @@ function updateRegistriesSubtabBadge() {
 
 function setRegistryAlertBox(el, message, type = "info") {
   if (!el) return;
-  if (!message) {
+  const cleanMsg = String(message || "").replace(/\r\n/g, "\n").trim();
+  if (!cleanMsg) {
     el.className = "auth-alert hidden";
     el.textContent = "";
     return;
   }
   const typeClass = type === "success" ? "feedback-success" : "feedback-error";
   el.className = `auth-alert ${typeClass}`;
-  el.textContent = message;
+  if (cleanMsg.includes("\n")) {
+    const splitIdx = cleanMsg.indexOf("\n");
+    const lead = cleanMsg.slice(0, splitIdx).trim();
+    const steps = cleanMsg.slice(splitIdx + 1).trim();
+    el.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+  } else {
+    el.textContent = cleanMsg;
+  }
   el.classList.remove("hidden");
 }
 
@@ -14482,6 +14965,47 @@ function formatRegistryStatusBadge(reg) {
     return `<span class="status-badge status-error" title="${errDetail}"><span class="status-dot"></span> Error</span>`;
   }
   return `<span class="status-badge status-unverified"><span class="status-dot"></span> Unverified</span>`;
+}
+
+function updateImagePullInputPlaceholder() {
+  const input = document.getElementById("docker-image-pull-input");
+  const select = document.getElementById("docker-image-pull-registry");
+  if (!input) return;
+
+  const defaultPlaceholder = "Image (e.g. ghcr.io/owner/repo:latest or nginx:alpine)";
+  const registryId = (select?.value || "").trim();
+  if (!registryId || !Array.isArray(containerRegistries)) {
+    input.placeholder = defaultPlaceholder;
+    return;
+  }
+
+  const selectedReg = containerRegistries.find((r) => r && r.id === registryId);
+  const rawUrl = String(selectedReg?.url || "").trim();
+  if (!rawUrl) {
+    input.placeholder = defaultPlaceholder;
+    return;
+  }
+
+  const regHost = rawUrl
+    .replace(/^https?:\/\//i, "")
+    .split("/")[0]
+    .replace(/:(443|80)$/i, "")
+    .toLowerCase();
+  const hostnameOnly = regHost.split(":")[0];
+  const isDockerHub =
+    hostnameOnly === "docker.io" ||
+    hostnameOnly === "registry-1.docker.io" ||
+    hostnameOnly === "index.docker.io" ||
+    hostnameOnly === "registry.hub.docker.com";
+  const userPart = String(selectedReg?.username || "").trim();
+
+  if (regHost && !isDockerHub) {
+    input.placeholder = `${regHost}/${userPart || "username"}/repo:latest`;
+  } else if (isDockerHub) {
+    input.placeholder = userPart ? `${userPart}/repo:latest or nginx:alpine` : "Image (e.g. nginx:alpine)";
+  } else {
+    input.placeholder = defaultPlaceholder;
+  }
 }
 
 function populateImagePullRegistrySelect() {
@@ -14510,6 +15034,9 @@ function populateImagePullRegistrySelect() {
     select.value = prevValue;
   } else {
     select.value = "";
+  }
+  if (typeof updateImagePullInputPlaceholder === "function") {
+    updateImagePullInputPlaceholder();
   }
 }
 
@@ -14783,7 +15310,11 @@ async function handleTestRegistryForm() {
       throw new Error(data.detail || `Test failed with HTTP ${resp.status}`);
     }
 
-    const msg = data.message || (data.success ? "Connection verified" : "Connection check failed");
+    const msg = String(
+      data.message || (data.success ? "Connection verified" : "Connection check failed")
+    )
+      .replace(/\r\n/g, "\n")
+      .trim();
     if (data.success) {
       setRegistryAlertBox(feedbackEl, msg, "success");
       showToast({ title: "Registry Verified", message: msg, type: "success" });
@@ -14800,7 +15331,7 @@ async function handleTestRegistryForm() {
       renderContainerRegistries();
     }
   } catch (err) {
-    const msg = err.message || String(err);
+    const msg = String(err.message || err).replace(/\r\n/g, "\n").trim();
     setRegistryAlertBox(feedbackEl, msg, "error");
     showToast({ title: "Registry Test Error", message: msg, type: "error" });
   } finally {
@@ -14893,6 +15424,9 @@ async function handleTestRegistryRow(registryId) {
   testingRegistryIds.add(registryId);
   renderContainerRegistries();
 
+  const listFeedbackEl = document.getElementById("docker-registries-feedback");
+  setRegistryAlertBox(listFeedbackEl, "");
+
   try {
     const resp = await apiFetch(
       "/api/docker/registries/" + encodeURIComponent(registryId) + "/test",
@@ -14907,16 +15441,25 @@ async function handleTestRegistryRow(registryId) {
       throw new Error(data.detail || `Test failed with HTTP ${resp.status}`);
     }
 
-    const msg = data.message || (data.success ? "Connection verified" : "Verification failed");
+    const msg = String(
+      data.message || (data.success ? "Connection verified" : "Verification failed")
+    )
+      .replace(/\r\n/g, "\n")
+      .trim();
+    if (!data.success) {
+      setRegistryAlertBox(listFeedbackEl, msg, "error");
+    }
     showToast({
       title: data.success ? "Registry Verified" : "Registry Test Failed",
       message: msg,
       type: data.success ? "success" : "error",
     });
   } catch (err) {
+    const msg = String(err.message || err).replace(/\r\n/g, "\n").trim();
+    setRegistryAlertBox(listFeedbackEl, msg, "error");
     showToast({
       title: "Registry Test Error",
-      message: err.message || String(err),
+      message: msg,
       type: "error",
     });
   } finally {
@@ -17376,41 +17919,63 @@ let isBackupsAndCronRefreshing = false;
  */
 async function refreshBackupsAndCron(manual = false) {
   const refreshBtn = document.getElementById("backups-refresh-btn");
-  if (refreshBtn && manual) {
-    refreshBtn.classList.add("spinning");
+  const cronRefreshBtn = document.getElementById("cron-refresh-btn");
+  if (manual) {
+    refreshBtn?.classList.add("spinning");
+    cronRefreshBtn?.classList.add("spinning");
   }
   if (isBackupsAndCronRefreshing) return;
   isBackupsAndCronRefreshing = true;
   try {
     await Promise.all([fetchBackups(), fetchCronJobs()]);
+    const stamp = `Updated ${formatTimeOnly(new Date())}`;
     const updatedEl = document.getElementById("backups-last-updated");
     if (updatedEl) {
-      updatedEl.textContent = `Updated ${formatTimeOnly(new Date())}`;
+      updatedEl.textContent = stamp;
+    }
+    const cronUpdatedEl = document.getElementById("cron-last-updated");
+    if (cronUpdatedEl) {
+      cronUpdatedEl.textContent = stamp;
     }
   } finally {
     isBackupsAndCronRefreshing = false;
-    if (refreshBtn && manual) {
-      setTimeout(() => refreshBtn.classList.remove("spinning"), 400);
+    if (manual) {
+      setTimeout(() => {
+        refreshBtn?.classList.remove("spinning");
+        cronRefreshBtn?.classList.remove("spinning");
+      }, 400);
     }
   }
 }
 
 /**
- * Update the sidebar badge #nav-badge-backups with active cron jobs or archive count.
+ * Update the sidebar badges #nav-badge-backups and #nav-badge-cron.
  */
 function updateBackupsNavBadge() {
-  const badge = document.getElementById("nav-badge-backups");
-  if (!badge) return;
   const jobs = Array.isArray(cachedCronData?.jobs) ? cachedCronData.jobs : [];
   const activeJobsCount = jobs.filter((j) => j.enabled).length;
   const totalArchives = Number(cachedBackupsData?.total_archives || 0);
-  const count = activeJobsCount > 0 ? activeJobsCount : totalArchives;
-  if (count > 0) {
-    badge.textContent = String(count);
-    badge.classList.remove("hidden");
-  } else {
-    badge.textContent = "0";
-    badge.classList.add("hidden");
+
+  const backupsBadge = document.getElementById("nav-badge-backups");
+  if (backupsBadge) {
+    if (totalArchives > 0) {
+      backupsBadge.textContent = String(totalArchives);
+      backupsBadge.classList.remove("hidden");
+    } else {
+      backupsBadge.textContent = "0";
+      backupsBadge.classList.add("hidden");
+    }
+  }
+
+  const cronBadge = document.getElementById("nav-badge-cron");
+  if (cronBadge) {
+    if (activeJobsCount > 0) {
+      cronBadge.textContent = String(activeJobsCount);
+      cronBadge.classList.remove("hidden");
+    } else {
+      cronBadge.textContent = "0";
+      cronBadge.classList.add("hidden");
+    }
   }
 }
 
@@ -17898,6 +18463,7 @@ async function deleteBackupArchive(filename) {
  * Pre-fill the Cron Job form (#cron-job-form) for a given directory target and scroll to it.
  */
 function prefillCronFormForTarget({ sourcePath = "", targetName = "", retainCount = 7 } = {}) {
+  switchViewTab("cron", true);
   cancelEditCronJob();
   const jobNameInput = document.getElementById("cron-job-name");
   const taskTypeSelect = document.getElementById("cron-task-type");
@@ -18071,6 +18637,10 @@ async function fetchCronJobs() {
     cachedCronData = data;
     renderCronJobs(data);
     updateBackupsNavBadge();
+    const cronUpdatedEl = document.getElementById("cron-last-updated");
+    if (cronUpdatedEl) {
+      cronUpdatedEl.textContent = `Updated ${formatTimeOnly(new Date())}`;
+    }
   } catch (err) {
     console.error("fetchCronJobs error:", err);
   }
@@ -18540,6 +19110,10 @@ function initDashboard() {
   document
     .getElementById("nav-tab-backups")
     ?.addEventListener("click", () => switchViewTab("backups", true));
+
+  document
+    .getElementById("nav-tab-cron")
+    ?.addEventListener("click", () => switchViewTab("cron", true));
 
   // Overview Quick Link Actions
   document
@@ -19041,6 +19615,19 @@ function initDashboard() {
     .getElementById("tab-btn-env")
     ?.addEventListener("click", () => switchStackEditorTab("env"));
 
+  // Stacks Filters & Inline Updates Banner
+  document.getElementById("docker-stacks-filter-bar")?.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-stack-filter]");
+    if (!pill) return;
+    currentStacksFilter = pill.getAttribute("data-stack-filter") || "all";
+    renderDockerStacks(cachedDockerStacks);
+  });
+
+  document.getElementById("docker-stacks-show-updates-btn")?.addEventListener("click", () => {
+    currentStacksFilter = "updates";
+    renderDockerStacks(cachedDockerStacks);
+  });
+
   // Containers Filters & Search
   const searchInput =
     document.getElementById("containers-search-input") ||
@@ -19053,13 +19640,40 @@ function initDashboard() {
 
   document
     .getElementById("containers-filter-status")
-    ?.addEventListener("change", renderDockerContainers);
+    ?.addEventListener("change", (e) => {
+      const val = e.target.value || "all";
+      if (val === "all" && (currentContainersQuickFilter === "running" || currentContainersQuickFilter === "stopped")) {
+        currentContainersQuickFilter = "all";
+      } else if (val === "running" || val === "stopped") {
+        currentContainersQuickFilter = val;
+      }
+      renderDockerContainers();
+    });
+
+  document.getElementById("docker-containers-filter-bar")?.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-container-filter]");
+    if (!pill) return;
+    currentContainersQuickFilter = pill.getAttribute("data-container-filter") || "all";
+    const statusSel = document.getElementById("containers-filter-status");
+    if (statusSel) {
+      statusSel.value =
+        currentContainersQuickFilter === "running" || currentContainersQuickFilter === "stopped"
+          ? currentContainersQuickFilter
+          : "all";
+    }
+    lastContainersRenderKey = "";
+    renderDockerContainers();
+  });
 
   document
     .getElementById("docker-containers-all-toggle")
     ?.addEventListener("change", fetchDockerContainers);
 
   // Images
+  document
+    .getElementById("docker-image-pull-registry")
+    ?.addEventListener("change", updateImagePullInputPlaceholder);
+
   document
     .getElementById("btn-pull-image")
     ?.addEventListener("click", handlePullImage);
@@ -19325,7 +19939,7 @@ function initDashboard() {
   document.getElementById("btn-cancel-notif-channels")?.addEventListener("click", closeNotifChannelsModal);
 
   document.getElementById("btn-open-notif-schedule")?.addEventListener("click", () => {
-    switchViewTab("backups", true);
+    switchViewTab("cron", true);
     const taskTypeSelect = document.getElementById("cron-task-type");
     if (taskTypeSelect) {
       taskTypeSelect.value = "notifications.summary";
@@ -20071,6 +20685,10 @@ function initDashboard() {
   // Backups & Unified Vigil Cron Scheduler Listeners
   document
     .getElementById("backups-refresh-btn")
+    ?.addEventListener("click", () => refreshBackupsAndCron(true));
+
+  document
+    .getElementById("cron-refresh-btn")
     ?.addEventListener("click", () => refreshBackupsAndCron(true));
 
   const backupDirSaveBtn = document.getElementById("backup-dir-save-btn");

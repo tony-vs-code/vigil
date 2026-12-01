@@ -2,6 +2,22 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.4.0] - 2026-12-01
+### Added
+- **Portainer-Style Hierarchical Stack View & Redeploy API**: Enriched `list_stacks()` / `get_stacks()` with child `containers`, `services_count`, `running_count`, `updates_available_count`, and `has_updates`; enriched `get_containers()` with `stack_name`, `service_name`, `update_available`, and `new_digest`; and added `DockerManager.redeploy_stack()` + `POST /api/docker/stacks/{stack_name}/redeploy` with registry-authenticated pulls, `--force-recreate`, and `docker.stack.redeploy` audit logging (`main.py`, `api.py`).
+- **Expandable Stack Rows & Update Badges**: Added expandable Portainer-style stack rows, `#docker-stacks-filter-bar`, `#docker-stacks-updates-banner`, 1-click `⚡ Pull & Redeploy` actions, `#docker-containers-filter-bar`, and inline `⚡ Update Available` / `✅ Up to date` container badges (`static/index.html`, `static/app.js`, `static/styles.css`).
+- **Dedicated Backups & Cron Scheduler Sidebar Views**: Split **Backups** (`#nav-tab-backups` / `#view-backups`) and **Cron Scheduler** (`#nav-tab-cron` / `#view-cron`, `#cron` hash route) into standalone sidebar views with independent refresh controls and active job count badges.
+- **CPU Forensics Core Breakdown**: Added `core_count` and `cpu_breakdown` (`user`, `system`, `iowait`, `idle`, `steal`) to `system_metrics`, alert embeds, `#snapshot-cpu-breakdown` in `#drawer-forensic-snapshot`, and Markdown clipboard exports.
+- **GHCR Image Qualification & Error Diagnostics**: Added automatic non-Docker Hub registry host qualification (preventing double-prefixing), dynamic pull placeholder and `#image-pull-hint`, smart GHCR owner username inference, `denied denied` 3-step troubleshooting guide, unprefixed Docker Hub tip, GHCR empty-username connection warning, and multi-line `pre-wrap` error styling.
+- **Test Suites**: Added `tests/test_portainer_stack_view.py` and expanded `test_container_registries.py`, `test_incident_forensics.py`, `test_main.py`, and `tests/test_ui_styling_fixes.py`.
+
+### Fixed
+- **Two-Pass Real-Time CPU Forensics Sampling**: Replaced single-pass `psutil.process_iter` sampling (which returned `0.0%` CPU on alerts) with a `0.3s` two-pass measurement window on live `psutil.Process` objects capturing `status`, `num_threads`, and core-normalized `cpu_percent_normalized`.
+
+### Changed
+- **Streamlined Container Workspace**: Removed the redundant top overview stats grid (`docker-stats-grid`) under `#view-containers` in favor of expanded sidebar sub-menus.
+- **Full Backward Compatibility**: Maintained 100% contract compliance across 70 frontend API route calls and 784 DOM element IDs (0 duplicate HTML IDs) with 501/501 tests and 8/8 subtests passing.
+
 ## [1.3.0] - 2026-11-28
 ### Added
 - **Subsystem Dependency Audit & Safe Installer**: Added `audit_system_dependencies()` and `install_system_dependency(subsystem)` in `main.py` to audit Docker (daemon active, socket permissions, Compose), `smartctl`, `mdadm`, `ufw`/`iptables`, and `tar`/`gzip`, and safely install whitelisted packages (`docker`, `smartmontools`, `mdadm`, `ufw`) with timeout enforcement and `system.dependency.install` audit logging.

@@ -2408,7 +2408,7 @@ class FastAPIEndpointTests(unittest.TestCase):
         ]
         self.assertEqual(headings, expected_headings)
 
-        # 2. Verify exact relative DOM order of all 12 navigation buttons
+        # 2. Verify exact relative DOM order of all 13 navigation buttons
         expected_nav_buttons = [
             ("nav-tab-overview", "view-overview"),
             ("nav-tab-raid", "view-raid"),
@@ -2420,6 +2420,7 @@ class FastAPIEndpointTests(unittest.TestCase):
             ("nav-tab-security", "view-security"),
             ("nav-tab-users", "view-users"),
             ("nav-tab-backups", "view-backups"),
+            ("nav-tab-cron", "view-cron"),
             ("nav-tab-notifications", "view-notifications"),
             ("nav-tab-audit", "view-audit"),
         ]
@@ -2439,7 +2440,7 @@ class FastAPIEndpointTests(unittest.TestCase):
         )
         self.assertEqual(
             re.findall(r'<button\s+[^>]*id="(nav-tab-[a-z-]+)"', sections[2]),
-            ["nav-tab-packages", "nav-tab-security", "nav-tab-users", "nav-tab-backups"],
+            ["nav-tab-packages", "nav-tab-security", "nav-tab-users", "nav-tab-backups", "nav-tab-cron"],
         )
         self.assertEqual(
             re.findall(r'<button\s+[^>]*id="(nav-tab-[a-z-]+)"', sections[3]),
@@ -2456,6 +2457,8 @@ class FastAPIEndpointTests(unittest.TestCase):
             "nav-tab-containers-badge",
             "nav-tab-services-badge",
             "nav-badge-packages",
+            "nav-badge-backups",
+            "nav-badge-cron",
         ]:
             self.assertIn(f'id="{badge_id}"', nav_html)
 
