@@ -781,6 +781,7 @@ class ContainerRegistryFrontendContractsTests(unittest.TestCase):
             "docker-image-pull-input",
             "docker-image-pull-registry",
             "btn-pull-image",
+            "image-pull-hint",
             "docker-image-feedback",
             "docker-images-table",
             "docker-images-tbody",
@@ -805,6 +806,7 @@ class ContainerRegistryFrontendContractsTests(unittest.TestCase):
             ".btn-preset-chip",
             ".pull-registry-select",
             ".pull-auth-badge",
+            ".image-pull-hint",
             ".registry-pill",
             ".registry-pill.authenticated",
         ]
@@ -813,6 +815,7 @@ class ContainerRegistryFrontendContractsTests(unittest.TestCase):
 
         for fn_sig in [
             "function updateRegistriesSubtabBadge(",
+            "function updateImagePullInputPlaceholder(",
             "function populateImagePullRegistrySelect(",
             "function extractImageRegistryHost(",
             "function registryMatchesImageHost(",
@@ -1266,6 +1269,223 @@ class RegistryAuthenticatedPullTests(unittest.TestCase):
         self.assertFalse(res["authenticated"])
         self.assertIsNone(res["registry_name"])
 
+    def test_pull_image_qualifies_unprefixed_tag_for_non_dockerhub_registry(self):
+        ghcr = main.create_container_registry(
+            {
+                "name": "Personal GHCR",
+                "url": "https://ghcr.io",
+                "username": "tony-vs-code",
+                "token": "ghp_stock_token_1234",
+            }
+        )
+
+        # 1. Explicit registry_id + unqualified tag -> automatically prefixed with ghcr.io/
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", return_value="Pulled"
+            ) as mock_run,
+        ):
+            res = main.docker_manager.pull_image(
+                "tony-vs-code/stock-check", registry_id=ghcr["id"]
+            )
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["image"], "ghcr.io/tony-vs-code/stock-check")
+        called_args = mock_run.call_args.args[0]
+        self.assertEqual(called_args[0], "--config")
+        self.assertEqual(called_args[2:], ["pull", "ghcr.io/tony-vs-code/stock-check"])
+
+        # 2. Explicit registry_id + already-qualified tag -> no double-prefix
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", return_value="Pulled"
+            ) as mock_run_qualified,
+        ):
+            res_qual = main.docker_manager.pull_image(
+                "ghcr.io/tony-vs-code/stock-check", registry_id=ghcr["id"]
+            )
+
+        self.assertEqual(res_qual["image"], "ghcr.io/tony-vs-code/stock-check")
+        self.assertEqual(
+            mock_run_qualified.call_args.args[0][2:],
+            ["pull", "ghcr.io/tony-vs-code/stock-check"],
+        )
+
+        # 3. Default GHCR registry (without registry_id) + unqualified tag -> prefixed
+        main.update_container_registry(ghcr["id"], {"is_default": True})
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", return_value="Pulled"
+            ) as mock_run_default,
+        ):
+            res_default = main.docker_manager.pull_image("tony-vs-code/stock-check")
+
+        self.assertEqual(res_default["image"], "ghcr.io/tony-vs-code/stock-check")
+        self.assertEqual(
+            mock_run_default.call_args.args[0][2:],
+            ["pull", "ghcr.io/tony-vs-code/stock-check"],
+        )
+
+    def test_pull_image_access_denied_appends_registry_tip_for_unprefixed_tag(self):
+        raw_daemon_err = (
+            "Error response from daemon: pull access denied for tony-vs-code/stock-check, "
+            "repository does not exist or may require 'docker login'"
+        )
+        # Via subprocess CalledProcessError inside _run_cmd
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch("shutil.which", return_value="/usr/bin/docker"),
+            patch(
+                "subprocess.run",
+                side_effect=subprocess.CalledProcessError(
+                    1, ["docker", "pull", "tony-vs-code/stock-check"], stderr=raw_daemon_err
+                ),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                main.docker_manager.pull_image("tony-vs-code/stock-check")
+
+        msg = str(ctx.exception)
+        self.assertIn("pull access denied for tony-vs-code/stock-check", msg)
+        self.assertIn("Unprefixed image references pull from Docker Hub", msg)
+        self.assertIn("ghcr.io/tony-vs-code/stock-check", msg)
+        self.assertIn("select the registry from the dropdown", msg)
+        # Ensure tip is not duplicated when _run_cmd and pull_image both see it
+        self.assertEqual(msg.count("Tip: Unprefixed image references"), 1)
+
+        # Already-prefixed non-Docker-Hub tag should NOT receive the unprefixed Docker Hub tip
+        ghcr_err = (
+            "Error response from daemon: pull access denied for ghcr.io/tony-vs-code/stock-check, "
+            "repository does not exist or may require 'docker login'"
+        )
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", side_effect=RuntimeError(ghcr_err)
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_ghcr:
+                main.docker_manager.pull_image("ghcr.io/tony-vs-code/stock-check")
+
+        self.assertNotIn("Unprefixed image references", str(ctx_ghcr.exception))
+
+    def test_ghcr_empty_username_infers_owner_from_image_tag(self):
+        ghcr = main.create_container_registry(
+            {
+                "name": "Token-Only GHCR",
+                "url": "https://ghcr.io",
+                "username": "",
+                "token": "ghp_inferred_token_1234",
+            }
+        )
+        observed_cfg = None
+
+        def fake_ghcr_pull(args, timeout=300):
+            nonlocal observed_cfg
+            observed_cfg = json.loads(
+                (Path(args[1]) / "config.json").read_text(encoding="utf-8")
+            )
+            return "pulled"
+
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", side_effect=fake_ghcr_pull
+            ),
+        ):
+            res = main.docker_manager.pull_image("ghcr.io/myorg/myapp:latest")
+
+        self.assertTrue(res["authenticated"])
+        expected_auth = base64.b64encode(
+            b"myorg:ghp_inferred_token_1234"
+        ).decode("ascii")
+        self.assertEqual(
+            observed_cfg["auths"]["ghcr.io"],
+            {
+                "auth": expected_auth,
+                "username": "myorg",
+                "password": "ghp_inferred_token_1234",
+            },
+        )
+
+        # Also works when pulling unprefixed owner/repo with explicit GHCR registry_id
+        observed_cfg_unprefixed = None
+
+        def fake_ghcr_pull_unprefixed(args, timeout=300):
+            nonlocal observed_cfg_unprefixed
+            observed_cfg_unprefixed = json.loads(
+                (Path(args[1]) / "config.json").read_text(encoding="utf-8")
+            )
+            return "pulled"
+
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager,
+                "_run_docker",
+                side_effect=fake_ghcr_pull_unprefixed,
+            ),
+        ):
+            res2 = main.docker_manager.pull_image(
+                "tony-vs-code/stock-check", registry_id=ghcr["id"]
+            )
+
+        self.assertEqual(res2["image"], "ghcr.io/tony-vs-code/stock-check")
+        self.assertEqual(
+            observed_cfg_unprefixed["auths"]["ghcr.io"]["username"],
+            "tony-vs-code",
+        )
+
+    def test_clean_docker_error_enriches_ghcr_denied_denied(self):
+        raw = "Error response from daemon: error from registry: denied denied"
+        cleaned = main.docker_manager._clean_docker_error(raw)
+        self.assertIn("error from registry: denied denied", cleaned)
+        self.assertIn(
+            "Troubleshooting GitHub Container Registry (ghcr.io) 'denied denied':",
+            cleaned,
+        )
+        self.assertIn("read:packages", cleaned)
+        self.assertIn("not an email address", cleaned)
+        self.assertIn("Package Settings", cleaned)
+
+        # Calling again does not duplicate the troubleshooting block
+        cleaned_twice = main.docker_manager._clean_docker_error(cleaned)
+        self.assertEqual(
+            cleaned_twice.count(
+                "Troubleshooting GitHub Container Registry (ghcr.io) 'denied denied':"
+            ),
+            1,
+        )
+
+    def test_ghcr_connection_test_warns_when_username_empty(self):
+        mock_session = MagicMock()
+        mock_session.get = MagicMock(
+            return_value=_make_async_cm(_make_mock_response(200))
+        )
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(mock_session)):
+            res_empty = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="",
+                    token="ghp_test_token",
+                )
+            )
+            res_with_user = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="tony-vs-code",
+                    token="ghp_test_token",
+                )
+            )
+
+        self.assertTrue(res_empty["success"])
+        self.assertIn("GitHub requires your GitHub username", res_empty["message"])
+        self.assertTrue(res_with_user["success"])
+        self.assertEqual(res_with_user["message"], "Connection verified (HTTP 200)")
+
     def test_api_docker_images_pull_with_and_without_registry_id(self):
         reg = main.create_container_registry(
             {
@@ -1379,19 +1599,20 @@ class RegistryAuthenticatedPullTests(unittest.TestCase):
         self.assertIn("https://ghcr.io", resolved["server_aliases"])
 
     def test_empty_username_falls_back_to_oauth2_and_docker_hub_multi_aliases(self):
+        # Non-GHCR token-only registry falls back to oauth2
         main.create_container_registry(
             {
-                "name": "Token-Only GHCR",
-                "url": "https://ghcr.io",
+                "name": "Token-Only Quay",
+                "url": "https://quay.io",
                 "username": "",
-                "token": "ghp_only_token_7777",
+                "token": "quay_only_token_7777",
             }
         )
-        observed_ghcr_cfg = None
+        observed_quay_cfg = None
 
-        def fake_ghcr_pull(args, timeout=300):
-            nonlocal observed_ghcr_cfg
-            observed_ghcr_cfg = json.loads(
+        def fake_quay_pull(args, timeout=300):
+            nonlocal observed_quay_cfg
+            observed_quay_cfg = json.loads(
                 (Path(args[1]) / "config.json").read_text(encoding="utf-8")
             )
             return "pulled"
@@ -1399,24 +1620,24 @@ class RegistryAuthenticatedPullTests(unittest.TestCase):
         with (
             patch.object(main.docker_manager, "is_running", return_value=True),
             patch.object(
-                main.docker_manager, "_run_docker", side_effect=fake_ghcr_pull
+                main.docker_manager, "_run_docker", side_effect=fake_quay_pull
             ),
         ):
-            res = main.docker_manager.pull_image("ghcr.io/org/private:v1")
+            res = main.docker_manager.pull_image("quay.io/org/private:v1")
 
         self.assertTrue(res["authenticated"])
         expected_oauth_auth = base64.b64encode(
-            b"oauth2:ghp_only_token_7777"
+            b"oauth2:quay_only_token_7777"
         ).decode("ascii")
         self.assertEqual(
-            observed_ghcr_cfg["auths"]["ghcr.io"],
+            observed_quay_cfg["auths"]["quay.io"],
             {
                 "auth": expected_oauth_auth,
                 "username": "oauth2",
-                "password": "ghp_only_token_7777",
+                "password": "quay_only_token_7777",
             },
         )
-        self.assertIn("https://ghcr.io/v2/", observed_ghcr_cfg["auths"])
+        self.assertIn("https://quay.io/v2/", observed_quay_cfg["auths"])
 
         # Docker Hub multi-aliases
         main.create_container_registry(
@@ -1598,6 +1819,7 @@ const context = vm.createContext({
   },
 });
 
+vm.runInContext(extractFunc(code, 'updateImagePullInputPlaceholder'), context);
 vm.runInContext(extractFunc(code, 'populateImagePullRegistrySelect'), context);
 vm.runInContext(extractFunc(code, 'handlePullImage'), context);
 
@@ -1608,9 +1830,10 @@ const feedbackEl = getEl('docker-image-feedback');
 
 // 1. Populate dropdown: only token_configured registries appear, default gets suffix
 context.containerRegistries = [
-  { id: 'reg-ghcr', name: 'Company GHCR', url: 'https://ghcr.io', token_configured: true, is_default: true },
+  { id: 'reg-ghcr', name: 'Company GHCR', url: 'https://ghcr.io', username: 'tony-vs-code', token_configured: true, is_default: true },
   { id: 'reg-anon', name: 'Public Quay', url: 'https://quay.io', token_configured: false, is_default: false },
-  { id: 'reg-harbor', name: 'Harbor <Prod>', url: 'https://harbor.local', token_configured: true, is_default: false },
+  { id: 'reg-harbor', name: 'Harbor <Prod>', url: 'https://harbor.local', username: '', token_configured: true, is_default: false },
+  { id: 'reg-dh', name: 'Docker Hub', url: 'https://docker.io', username: 'dhuser', token_configured: true, is_default: false },
 ];
 context.populateImagePullRegistrySelect();
 if (!selectEl.innerHTML.includes('value=""')) throw new Error('Missing Auto option');
@@ -1620,6 +1843,26 @@ if (!selectEl.innerHTML.includes('value="reg-ghcr"') || !selectEl.innerHTML.incl
 if (selectEl.innerHTML.includes('reg-anon')) throw new Error('Tokenless registry should not appear in dropdown');
 if (!selectEl.innerHTML.includes('Harbor &lt;Prod&gt;')) throw new Error('Registry name must be HTML-escaped');
 
+// Dynamic placeholder updates per registry selection
+if (inputEl.placeholder !== 'Image (e.g. ghcr.io/owner/repo:latest or nginx:alpine)') {
+  throw new Error('Unexpected Auto placeholder: ' + inputEl.placeholder);
+}
+selectEl.value = 'reg-ghcr';
+context.updateImagePullInputPlaceholder();
+if (inputEl.placeholder !== 'ghcr.io/tony-vs-code/repo:latest') {
+  throw new Error('Unexpected GHCR placeholder: ' + inputEl.placeholder);
+}
+selectEl.value = 'reg-harbor';
+context.updateImagePullInputPlaceholder();
+if (inputEl.placeholder !== 'harbor.local/username/repo:latest') {
+  throw new Error('Unexpected Harbor placeholder: ' + inputEl.placeholder);
+}
+selectEl.value = 'reg-dh';
+context.updateImagePullInputPlaceholder();
+if (inputEl.placeholder !== 'dhuser/repo:latest or nginx:alpine') {
+  throw new Error('Unexpected Docker Hub placeholder: ' + inputEl.placeholder);
+}
+
 // Preserve selected registry across re-population
 selectEl.value = 'reg-harbor';
 context.populateImagePullRegistrySelect();
@@ -1627,21 +1870,21 @@ if (selectEl.value !== 'reg-harbor') throw new Error('Selected registry was not 
 
 // Reset selection to Auto if previously selected registry is removed
 context.containerRegistries = [
-  { id: 'reg-ghcr', name: 'Company GHCR', url: 'https://ghcr.io', token_configured: true, is_default: true },
+  { id: 'reg-ghcr', name: 'Company GHCR', url: 'https://ghcr.io', username: 'tony-vs-code', token_configured: true, is_default: true },
 ];
 context.populateImagePullRegistrySelect();
 if (selectEl.value !== '') throw new Error('Removed registry selection should reset to empty string');
 
 (async () => {
-  // 2. Pull with explicit registry selected -> sends registry_id and renders Authenticated badge
+  // 2. Pull with explicit registry selected -> auto-qualifies unprefixed tag & sends registry_id
   selectEl.value = 'reg-ghcr';
-  inputEl.value = 'ghcr.io/org/app:v1';
+  inputEl.value = 'tony-vs-code/stock-check';
   nextApiResponse = {
     ok: true,
     status: 200,
     json: async () => ({
       success: true,
-      image: 'ghcr.io/org/app:v1',
+      image: 'ghcr.io/tony-vs-code/stock-check',
       authenticated: true,
       registry_name: 'Company GHCR',
     }),
@@ -1649,8 +1892,8 @@ if (selectEl.value !== '') throw new Error('Removed registry selection should re
   await context.handlePullImage();
   if (pullRequests.length !== 1) throw new Error('Expected 1 pull request');
   if (pullRequests[0].url !== '/api/docker/images/pull') throw new Error('Wrong pull endpoint');
-  if (pullRequests[0].body.image !== 'ghcr.io/org/app:v1' || pullRequests[0].body.registry_id !== 'reg-ghcr') {
-    throw new Error('Unexpected explicit registry pull payload: ' + JSON.stringify(pullRequests[0].body));
+  if (pullRequests[0].body.image !== 'ghcr.io/tony-vs-code/stock-check' || pullRequests[0].body.registry_id !== 'reg-ghcr') {
+    throw new Error('Expected auto-qualified GHCR pull payload, got: ' + JSON.stringify(pullRequests[0].body));
   }
   if (!feedbackEl.innerHTML.includes('pull-auth-badge') || !feedbackEl.innerHTML.includes('Company GHCR')) {
     throw new Error('Missing authenticated badge or registry attribution: ' + feedbackEl.innerHTML);
@@ -1658,6 +1901,24 @@ if (selectEl.value !== '') throw new Error('Removed registry selection should re
   if (inputEl.value !== '') throw new Error('Input should clear after successful pull');
   if (btnEl.disabled !== false || btnEl.textContent !== 'Pull Image') throw new Error('Button not restored');
   if (toasts[0].title !== 'Authenticated Image Pull') throw new Error('Expected Authenticated Image Pull toast');
+
+  // 2b. Already-qualified tag is NOT double-prefixed
+  selectEl.value = 'reg-ghcr';
+  inputEl.value = 'ghcr.io/tony-vs-code/stock-check:v2';
+  nextApiResponse = {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      success: true,
+      image: 'ghcr.io/tony-vs-code/stock-check:v2',
+      authenticated: true,
+      registry_name: 'Company GHCR',
+    }),
+  };
+  await context.handlePullImage();
+  if (pullRequests[1].body.image !== 'ghcr.io/tony-vs-code/stock-check:v2') {
+    throw new Error('Already-qualified tag was double-prefixed: ' + pullRequests[1].body.image);
+  }
 
   // 3. Pull with Auto ("") -> omits registry_id and supports unauthenticated fallback
   selectEl.value = '';
@@ -1673,8 +1934,8 @@ if (selectEl.value !== '') throw new Error('Removed registry selection should re
     }),
   };
   await context.handlePullImage();
-  if ('registry_id' in pullRequests[1].body) {
-    throw new Error('Auto mode should omit registry_id, got: ' + JSON.stringify(pullRequests[1].body));
+  if ('registry_id' in pullRequests[2].body) {
+    throw new Error('Auto mode should omit registry_id, got: ' + JSON.stringify(pullRequests[2].body));
   }
   if (!feedbackEl.textContent.includes("Successfully pulled image 'alpine:latest'")) {
     throw new Error('Missing plain success feedback: ' + feedbackEl.textContent);
@@ -1693,8 +1954,8 @@ if (selectEl.value !== '') throw new Error('Removed registry selection should re
     throw new Error('Expected error detail in feedback: ' + feedbackEl.textContent);
   }
   if (btnEl.disabled !== false) throw new Error('Button should re-enable after error');
-  if (fetchDockerImagesCount !== 2 || fetchDockerStatusCount !== 2) {
-    throw new Error('Expected 2 image/status refreshes for 2 successful pulls');
+  if (fetchDockerImagesCount !== 3 || fetchDockerStatusCount !== 3) {
+    throw new Error('Expected 3 image/status refreshes for 3 successful pulls');
   }
   console.log('PULL_VM_PASS');
 })().catch((e) => { console.error(e); process.exit(1); });

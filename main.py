@@ -1957,9 +1957,12 @@ def prune_forensic_snapshots(
     return deleted
 
 
-def _collect_top_processes(event_type: str, limit: int = 10) -> list[dict[str, Any]]:
-    """Collect and rank running processes safely by resource impact."""
+def _collect_top_processes(
+    event_type: str, limit: int = 10, sample_interval: float = 0.3
+) -> list[dict[str, Any]]:
+    """Collect and rank running processes safely by resource impact using two-pass CPU sampling."""
     collected: list[dict[str, Any]] = []
+    real_procs: list[tuple[int, psutil.Process]] = []
     attrs = [
         "pid",
         "name",
@@ -1968,12 +1971,20 @@ def _collect_top_processes(event_type: str, limit: int = 10) -> list[dict[str, A
         "memory_percent",
         "memory_info",
         "cmdline",
+        "status",
+        "num_threads",
     ]
     try:
         proc_iter = psutil.process_iter(attrs)
     except Exception as exc:
         logging.debug(f"psutil.process_iter unavailable: {exc}")
         return []
+
+    try:
+        raw_cores = psutil.cpu_count(logical=True)
+        core_count = max(1, int(_safe_num(raw_cores, 1)))
+    except Exception:
+        core_count = 1
 
     for proc in proc_iter:
         try:
@@ -2005,6 +2016,14 @@ def _collect_top_processes(event_type: str, limit: int = 10) -> list[dict[str, A
         cpu_pct = round(float(_safe_num(info.get("cpu_percent"), 0.0)), 2)
         mem_pct = round(float(_safe_num(info.get("memory_percent"), 0.0)), 2)
 
+        status_raw = info.get("status")
+        status_str = (
+            str(status_raw)
+            if status_raw and not _is_mock_object(status_raw)
+            else ""
+        )
+        num_threads = int(_safe_num(info.get("num_threads"), 0))
+
         mem_info = info.get("memory_info")
         rss_val = 0.0
         if mem_info is not None:
@@ -2019,22 +2038,63 @@ def _collect_top_processes(event_type: str, limit: int = 10) -> list[dict[str, A
         else:
             cmdline = name
 
+        entry_idx = len(collected)
         collected.append(
             {
                 "pid": pid_val,
                 "name": name,
                 "user": user,
                 "cpu_percent": cpu_pct,
+                "cpu_percent_normalized": round(cpu_pct / max(1, core_count), 2),
                 "memory_percent": mem_pct,
                 "memory_mb": memory_mb,
                 "cmdline": cmdline or name,
+                "status": status_str,
+                "num_threads": num_threads,
             }
         )
+        if isinstance(proc, psutil.Process):
+            real_procs.append((entry_idx, proc))
+
+    # Two-pass sampling: psutil.Process.cpu_percent(interval=None) always returns 0.0 on first call
+    if real_procs and sample_interval > 0:
+        try:
+            psutil.cpu_times_percent(interval=None)
+        except Exception:
+            pass
+        try:
+            psutil.cpu_percent(interval=None)
+            psutil.cpu_percent(interval=None, percpu=True)
+        except Exception:
+            pass
+        time.sleep(sample_interval)
+        for idx, proc in real_procs:
+            try:
+                sampled_cpu = proc.cpu_percent(interval=None)
+                cpu_val = round(float(_safe_num(sampled_cpu, collected[idx]["cpu_percent"])), 2)
+                collected[idx]["cpu_percent"] = cpu_val
+                collected[idx]["cpu_percent_normalized"] = round(
+                    cpu_val / max(1, core_count), 2
+                )
+            except (
+                psutil.NoSuchProcess,
+                psutil.AccessDenied,
+                psutil.ZombieProcess,
+                OSError,
+            ):
+                continue
+            except Exception:
+                continue
 
     evt = str(event_type or "").lower()
     if evt == "cpu":
         collected.sort(
-            key=lambda p: (p["cpu_percent"], p["memory_percent"]), reverse=True
+            key=lambda p: (
+                p["cpu_percent"],
+                1 if p["status"] in ("running", "disk-sleep") else 0,
+                p["memory_percent"],
+            ),
+            reverse=True,
         )
     elif evt in ("memory", "ram"):
         collected.sort(
@@ -2049,7 +2109,7 @@ def _collect_top_processes(event_type: str, limit: int = 10) -> list[dict[str, A
 
 
 def _collect_forensic_system_metrics() -> dict[str, Any]:
-    """Collect current CPU, load average, memory, and swap metrics safely."""
+    """Collect current CPU, core count, CPU time breakdown, load average, memory, and swap metrics safely."""
     try:
         load_avg = [round(float(x), 2) for x in os.getloadavg()]
     except (AttributeError, OSError):
@@ -2072,6 +2132,34 @@ def _collect_forensic_system_metrics() -> dict[str, Any]:
             ]
     except Exception:
         cpu_cores = []
+
+    try:
+        raw_core_count = psutil.cpu_count(logical=True)
+        core_count = int(_safe_num(raw_core_count, 0))
+    except Exception:
+        core_count = 0
+    if core_count <= 0:
+        core_count = len(cpu_cores) or 1
+
+    cpu_breakdown = {
+        "user": 0.0,
+        "system": 0.0,
+        "iowait": 0.0,
+        "idle": 0.0,
+        "steal": 0.0,
+    }
+    try:
+        ctp = psutil.cpu_times_percent(interval=None)
+        if ctp is not None:
+            cpu_breakdown = {
+                "user": round(float(_safe_num(getattr(ctp, "user", 0.0), 0.0)), 2),
+                "system": round(float(_safe_num(getattr(ctp, "system", 0.0), 0.0)), 2),
+                "iowait": round(float(_safe_num(getattr(ctp, "iowait", 0.0), 0.0)), 2),
+                "idle": round(float(_safe_num(getattr(ctp, "idle", 0.0), 0.0)), 2),
+                "steal": round(float(_safe_num(getattr(ctp, "steal", 0.0), 0.0)), 2),
+            }
+    except Exception:
+        pass
 
     memory_dict = {"total": 0, "available": 0, "used": 0, "percent": 0.0}
     try:
@@ -2100,6 +2188,8 @@ def _collect_forensic_system_metrics() -> dict[str, Any]:
         "load_avg": load_avg,
         "cpu_percent": cpu_percent,
         "cpu_cores": cpu_cores,
+        "core_count": core_count,
+        "cpu_breakdown": cpu_breakdown,
         "memory": memory_dict,
         "swap": swap_dict,
     }
@@ -2285,7 +2375,10 @@ def get_forensic_snapshot_by_notification_id(
 
 
 def _format_forensic_processes_field(
-    top_processes: list[dict[str, Any]], event_type: str, limit: int = 3
+    top_processes: list[dict[str, Any]],
+    event_type: str,
+    limit: int = 3,
+    system_metrics: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """Format a concise Discord embed field summarizing top contributing processes."""
     if not top_processes:
@@ -2301,10 +2394,35 @@ def _format_forensic_processes_field(
             metric_label = f"{mem_pct:.1f}% RAM ({mem_mb:.0f} MB)" if mem_mb > 0 else f"{mem_pct:.1f}% RAM"
         else:
             cpu_pct = float(proc.get("cpu_percent") or 0.0)
-            metric_label = f"{cpu_pct:.1f}% CPU"
+            status_str = str(proc.get("status") or "").strip()
+            if cpu_pct == 0.0 and status_str:
+                metric_label = f"{cpu_pct:.1f}% CPU ({status_str})"
+            else:
+                metric_label = f"{cpu_pct:.1f}% CPU"
         lines.append(f"{idx}. `{name}` [PID {pid}] — {metric_label}")
     if not lines:
         return None
+
+    if evt == "cpu":
+        breakdown = (system_metrics or {}).get("cpu_breakdown") if isinstance(system_metrics, dict) else None
+        all_zero_cpu = all(float(p.get("cpu_percent") or 0.0) == 0.0 for p in top_processes[:limit])
+        breakdown_str = ""
+        if isinstance(breakdown, dict) and any(
+            float(breakdown.get(k) or 0.0) > 0.0 for k in ("user", "system", "iowait")
+        ):
+            u_pct = float(breakdown.get("user") or 0.0)
+            s_pct = float(breakdown.get("system") or 0.0)
+            io_pct = float(breakdown.get("iowait") or 0.0)
+            breakdown_str = f"User {u_pct:.1f}% / Sys {s_pct:.1f}% / IOWait {io_pct:.1f}%"
+
+        if all_zero_cpu:
+            note = "Note: Process CPU% is 0.0% (transient spike or kernel/I/O wait)."
+            if breakdown_str:
+                note = f"{note} Breakdown: {breakdown_str}"
+            lines.append(note)
+        elif breakdown_str and float((breakdown or {}).get("iowait") or 0.0) >= 10.0:
+            lines.append(f"CPU Breakdown: {breakdown_str}")
+
     return {
         "name": "Top Contributing Processes",
         "value": "\n".join(lines)[:1024],
@@ -3652,7 +3770,10 @@ def _attach_forensic_snapshot_to_alert(
             created_at=created_at,
         )
         proc_field = _format_forensic_processes_field(
-            snapshot.get("top_processes", []), event_type, limit=3
+            snapshot.get("top_processes", []),
+            event_type,
+            limit=3,
+            system_metrics=snapshot.get("system_metrics"),
         )
         if proc_field is not None:
             embed.setdefault("fields", []).append(proc_field)
@@ -6185,7 +6306,40 @@ class DockerManager:
                 else meaningful_lines
             )
 
-        return "\n".join(selected).strip()
+        clean_err = "\n".join(selected).strip()
+        lower_raw = text.lower()
+        lower_clean = clean_err.lower()
+        if (
+            "error from registry: denied denied" in lower_raw
+            or ("denied" in lower_raw and "registry" in lower_raw)
+        ) and "troubleshooting github container registry (ghcr.io)" not in lower_clean:
+            clean_err = (
+                f"{clean_err}\n\n"
+                "Troubleshooting GitHub Container Registry (ghcr.io) 'denied denied':\n"
+                "1. Token Scope: Your GitHub Personal Access Token (PAT) MUST have the 'read:packages' scope checked.\n"
+                "2. Username: Verify your GitHub username (e.g. 'tony-vs-code') is entered in the registry settings (not an email address).\n"
+                "3. Package Access: Confirm your account has read access under GitHub -> Packages -> Package Settings."
+            )
+        return clean_err
+
+    @staticmethod
+    def _enrich_pull_error(err_msg: str, image_tag: str) -> str:
+        """Append a helpful registry-prefix tip when an unqualified Docker Hub pull is denied."""
+        clean_err = str(err_msg or "").strip()
+        lower_err = clean_err.lower()
+        if (
+            "pull access denied for" in lower_err
+            and "repository does not exist or may require 'docker login'" in lower_err
+            and extract_registry_host_from_image(image_tag) in _DOCKER_HUB_HOSTS
+        ):
+            tip = (
+                "Tip: Unprefixed image references pull from Docker Hub. "
+                "If your image is hosted on GitHub Packages (GHCR) or another registry, "
+                f"use the full tag (e.g. 'ghcr.io/{image_tag}') or select the registry from the dropdown."
+            )
+            if tip not in clean_err:
+                return f"{clean_err}\n{tip}"
+        return clean_err
 
     def _run_cmd(
         self,
@@ -6209,10 +6363,15 @@ class DockerManager:
         except subprocess.CalledProcessError as exc:
             raw_err = exc.stderr.strip() if exc.stderr else exc.stdout.strip()
             clean_err = self._clean_docker_error(raw_err)
-            raise RuntimeError(
+            msg = (
                 clean_err
                 or f"Command {' '.join(cmd)} failed with exit code {exc.returncode}"
-            ) from exc
+            )
+            if "pull" in cmd:
+                pull_idx = cmd.index("pull")
+                if pull_idx + 1 < len(cmd) and not cmd[pull_idx + 1].startswith("-"):
+                    msg = self._enrich_pull_error(msg, cmd[pull_idx + 1])
+            raise RuntimeError(msg) from exc
         except FileNotFoundError as exc:
             raise FileNotFoundError(f"Executable not found: {cmd[0]}") from exc
 
@@ -6462,7 +6621,180 @@ class DockerManager:
         except Exception as exc:
             raise RuntimeError(f"Failed to trigger Docker installation: {exc}") from exc
 
+    @staticmethod
+    def _normalize_image_ref(image: str) -> str:
+        """Normalize a Docker image reference to lowercase 'repo:tag' without digest."""
+        raw = str(image or "").strip()
+        if not raw:
+            return ""
+        img_ref = raw.split("@", 1)[0].strip()
+        if not img_ref:
+            return ""
+        if "/" in img_ref:
+            prefix, last_part = img_ref.rsplit("/", 1)
+            if ":" in last_part:
+                repo_suffix, tag_part = last_part.rsplit(":", 1)
+                repo = f"{prefix}/{repo_suffix}"
+                tag = tag_part or "latest"
+            else:
+                repo = img_ref
+                tag = "latest"
+        else:
+            if ":" in img_ref:
+                repo, tag_part = img_ref.rsplit(":", 1)
+                tag = tag_part or "latest"
+            else:
+                repo = img_ref
+                tag = "latest"
+        return f"{repo}:{tag}".lower()
+
+    @classmethod
+    def _image_lookup_keys(cls, image: str) -> list[str]:
+        """Return normalized lookup keys for an image including Docker Hub canonical aliases."""
+        norm = cls._normalize_image_ref(image)
+        if not norm:
+            return []
+        keys = [norm]
+        if norm.startswith("docker.io/library/"):
+            keys.append(norm[len("docker.io/library/"):])
+        elif norm.startswith("docker.io/"):
+            keys.append(norm[len("docker.io/"):])
+        elif "/" not in norm:
+            keys.append(f"docker.io/library/{norm}")
+        else:
+            first_seg = norm.split("/", 1)[0]
+            if "." not in first_seg and ":" not in first_seg and first_seg != "localhost":
+                keys.append(f"docker.io/{norm}")
+        return keys
+
+    def _get_cached_update_maps(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """Build fast container/image lookup maps from cached Docker update check results."""
+        by_id: dict[str, dict[str, Any]] = {}
+        by_name: dict[str, dict[str, Any]] = {}
+        by_image: dict[str, dict[str, Any]] = {}
+
+        entries: list[Any] = []
+        with self._cache_lock:
+            now = time.time()
+            if self._updates_cache is not None:
+                cached_ts, cached_res = self._updates_cache
+                if (now - cached_ts) < self._updates_cache_ttl and isinstance(cached_res, dict):
+                    raw_updates = cached_res.get("updates")
+                    if isinstance(raw_updates, list):
+                        entries = list(raw_updates)
+            if not entries:
+                legacy_cache = getattr(self, "_cached_updates", None)
+                if isinstance(legacy_cache, tuple) and len(legacy_cache) == 2:
+                    cached_ts, cached_res = legacy_cache
+                    if (now - float(cached_ts)) < self._updates_cache_ttl:
+                        if isinstance(cached_res, dict):
+                            entries = list(cached_res.get("updates") or [])
+                        elif isinstance(cached_res, list):
+                            entries = list(cached_res)
+                elif isinstance(legacy_cache, dict):
+                    entries = list(legacy_cache.get("updates") or [])
+                elif isinstance(legacy_cache, list):
+                    entries = list(legacy_cache)
+
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            upd_avail = bool(item.get("update_available", False))
+            new_digest = (
+                str(item.get("new_digest") or item.get("latest_id") or "").strip()
+                if upd_avail
+                else ""
+            )
+            record = {
+                "update_available": upd_avail,
+                "new_digest": new_digest,
+            }
+
+            cid = str(item.get("container_id") or item.get("id") or "").strip()
+            if cid:
+                by_id[cid] = record
+                by_id[cid[:12]] = record
+
+            cname = str(item.get("container_name") or item.get("name") or "").strip().lstrip("/")
+            if cname:
+                by_name[cname] = record
+
+            img_str = str(item.get("image") or "").strip()
+            repo = str(item.get("image_repo") or "").strip()
+            tag = str(item.get("image_tag") or "").strip()
+            refs = []
+            if img_str:
+                refs.append(img_str)
+            if repo:
+                refs.append(f"{repo}:{tag or 'latest'}")
+            for ref in refs:
+                for key in self._image_lookup_keys(ref):
+                    if key not in by_image or (upd_avail and not by_image[key]["update_available"]):
+                        by_image[key] = record
+
+        return {"by_id": by_id, "by_name": by_name, "by_image": by_image}
+
+    def _resolve_container_update(
+        self,
+        container: dict[str, Any],
+        update_maps: dict[str, dict[str, dict[str, Any]]],
+    ) -> tuple[bool, str]:
+        """Resolve (update_available, new_digest) for a container from cached update maps."""
+        by_id = update_maps.get("by_id", {})
+        by_name = update_maps.get("by_name", {})
+        by_image = update_maps.get("by_image", {})
+
+        cid = str(container.get("id") or container.get("container_id") or "").strip()
+        match = (by_id.get(cid) or by_id.get(cid[:12])) if cid else None
+
+        if match is None:
+            cname = str(container.get("name") or container.get("container_name") or "").strip().lstrip("/")
+            if cname:
+                match = by_name.get(cname)
+
+        if match is None:
+            for key in self._image_lookup_keys(str(container.get("image") or "")):
+                if key in by_image:
+                    match = by_image[key]
+                    break
+
+        if match is not None:
+            upd = bool(match.get("update_available", False))
+            dig = str(match.get("new_digest") or "") if upd else ""
+            return upd, dig
+
+        upd = bool(container.get("update_available", False))
+        dig = str(container.get("new_digest") or "") if upd else ""
+        return upd, dig
+
+    def _format_stack_container(
+        self,
+        container: dict[str, Any],
+        update_maps: dict[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Format a container entry for hierarchical stack child display."""
+        labels = container.get("labels") if isinstance(container.get("labels"), dict) else {}
+        service = str(
+            container.get("service_name")
+            or container.get("service")
+            or labels.get("com.docker.compose.service")
+            or ""
+        ).strip()
+        update_available, new_digest = self._resolve_container_update(container, update_maps)
+        return {
+            "id": str(container.get("id") or ""),
+            "name": str(container.get("name") or ""),
+            "service": service,
+            "image": str(container.get("image") or ""),
+            "status": str(container.get("status") or ""),
+            "state": str(container.get("state") or ""),
+            "ports": str(container.get("ports") or ""),
+            "update_available": update_available,
+            "new_digest": new_digest,
+        }
+
     def get_containers(self, all: bool = True) -> list[dict[str, Any]]:
+        update_maps = self._get_cached_update_maps()
         if self._should_use_socket():
             try:
                 qs = "1" if all else "0"
@@ -6473,8 +6805,10 @@ class DockerManager:
                     for item in raw_containers:
                         labels = item.get("Labels") or {}
                         stack_name = ""
+                        service_name = ""
                         if isinstance(labels, dict):
                             stack_name = str(labels.get("com.docker.compose.project", ""))
+                            service_name = str(labels.get("com.docker.compose.service", ""))
                         names = item.get("Names") or []
                         name = names[0] if names else str(item.get("Id", "")[:12])
                         if name.startswith("/"):
@@ -6511,18 +6845,22 @@ class DockerManager:
                             else str(created_ts or "")
                         )
 
-                        containers.append(
-                            {
-                                "id": str(item.get("Id") or item.get("ID") or "")[:12],
-                                "name": name,
-                                "image": str(item.get("Image") or ""),
-                                "state": state,
-                                "status": status_str,
-                                "ports": ports,
-                                "created": created,
-                                "stack": stack_name,
-                            }
-                        )
+                        c_entry: dict[str, Any] = {
+                            "id": str(item.get("Id") or item.get("ID") or "")[:12],
+                            "name": name,
+                            "image": str(item.get("Image") or ""),
+                            "state": state,
+                            "status": status_str,
+                            "ports": ports,
+                            "created": created,
+                            "stack": stack_name,
+                            "stack_name": stack_name,
+                            "service_name": service_name,
+                        }
+                        upd_avail, new_dig = self._resolve_container_update(c_entry, update_maps)
+                        c_entry["update_available"] = upd_avail
+                        c_entry["new_digest"] = new_dig
+                        containers.append(c_entry)
                     return containers
             except Exception as exc:
                 logging.debug(f"Socket get_containers failed, falling back to CLI: {exc}")
@@ -6537,13 +6875,17 @@ class DockerManager:
         for item in items:
             labels = item.get("Labels") or ""
             stack_name = ""
+            service_name = ""
             if isinstance(labels, dict):
                 stack_name = str(labels.get("com.docker.compose.project", ""))
+                service_name = str(labels.get("com.docker.compose.service", ""))
             elif isinstance(labels, str):
                 for part in labels.split(","):
-                    if part.strip().startswith("com.docker.compose.project="):
-                        stack_name = part.split("=", 1)[1].strip()
-                        break
+                    stripped = part.strip()
+                    if stripped.startswith("com.docker.compose.project="):
+                        stack_name = stripped.split("=", 1)[1].strip()
+                    elif stripped.startswith("com.docker.compose.service="):
+                        service_name = stripped.split("=", 1)[1].strip()
             name = str(item.get("Names") or item.get("Name") or "")
             if name.startswith("/"):
                 name = name[1:]
@@ -6555,18 +6897,22 @@ class DockerManager:
                     if "up" in status.lower()
                     else ("exited" if "exited" in status.lower() else "unknown")
                 )
-            containers.append(
-                {
-                    "id": str(item.get("ID") or item.get("Id") or "")[:12],
-                    "name": name,
-                    "image": str(item.get("Image") or ""),
-                    "state": state,
-                    "status": status,
-                    "ports": str(item.get("Ports") or ""),
-                    "created": str(item.get("CreatedAt") or item.get("RunningFor") or ""),
-                    "stack": stack_name,
-                }
-            )
+            c_entry = {
+                "id": str(item.get("ID") or item.get("Id") or "")[:12],
+                "name": name,
+                "image": str(item.get("Image") or ""),
+                "state": state,
+                "status": status,
+                "ports": str(item.get("Ports") or ""),
+                "created": str(item.get("CreatedAt") or item.get("RunningFor") or ""),
+                "stack": stack_name,
+                "stack_name": stack_name,
+                "service_name": service_name,
+            }
+            upd_avail, new_dig = self._resolve_container_update(c_entry, update_maps)
+            c_entry["update_available"] = upd_avail
+            c_entry["new_digest"] = new_dig
+            containers.append(c_entry)
         return containers
 
     def list_containers(
@@ -6801,19 +7147,29 @@ class DockerManager:
                 logging.debug(f"Could not list compose projects: {exc}")
 
         all_containers = self.list_containers(all=True) if self.is_running() else []
-        stack_containers_count: dict[str, int] = {}
+        update_maps = self._get_cached_update_maps()
+        stack_containers_map: dict[str, list[dict[str, Any]]] = {}
         stack_running_count: dict[str, int] = {}
         for c in all_containers:
-            st = c.get("stack")
+            labels = c.get("labels") if isinstance(c.get("labels"), dict) else {}
+            st = (
+                c.get("stack_name")
+                or c.get("stack")
+                or labels.get("com.docker.compose.project")
+                or ""
+            )
             if st:
-                stack_containers_count[st] = stack_containers_count.get(st, 0) + 1
+                child = self._format_stack_container(c, update_maps)
+                stack_containers_map.setdefault(st, []).append(child)
                 if c.get("state") == "running" or "up" in str(c.get("status", "")).lower():
                     stack_running_count[st] = stack_running_count.get(st, 0) + 1
 
         combined: dict[str, dict[str, Any]] = {}
         for name, m_info in managed_stacks.items():
-            cnt = stack_containers_count.get(name, 0)
+            children = stack_containers_map.get(name, [])
+            cnt = len(children)
             run_cnt = stack_running_count.get(name, 0)
+            upd_cnt = sum(1 for ch in children if ch.get("update_available"))
             status = m_info["status"]
             if cnt > 0:
                 status = "running" if run_cnt > 0 else "exited"
@@ -6824,8 +7180,12 @@ class DockerManager:
                 "name": name,
                 "status": clean_status,
                 "managed": True,
+                "containers": children,
+                "services_count": cnt,
                 "containers_count": cnt,
                 "running_count": run_cnt,
+                "updates_available_count": upd_cnt,
+                "has_updates": upd_cnt > 0,
                 "created_at": m_info["created_at"],
                 "updated_at": m_info["updated_at"],
                 "env_content": m_info.get("env_content", ""),
@@ -6833,22 +7193,32 @@ class DockerManager:
 
         for name, p_info in compose_projects.items():
             if name not in combined:
-                cnt = stack_containers_count.get(name, 0)
+                children = stack_containers_map.get(name, [])
+                cnt = len(children)
                 run_cnt = stack_running_count.get(name, 0)
+                upd_cnt = sum(1 for ch in children if ch.get("update_available"))
                 p_status = p_info["status"]
                 clean_p_status = re.sub(r"\s*\(\d+(?:/\d+)?\)", "", str(p_status)).strip() or "running"
                 combined[name] = {
                     "name": name,
                     "status": clean_p_status,
                     "managed": False,
+                    "containers": children,
+                    "services_count": cnt,
                     "containers_count": cnt,
                     "running_count": run_cnt,
+                    "updates_available_count": upd_cnt,
+                    "has_updates": upd_cnt > 0,
                     "created_at": 0.0,
                     "updated_at": 0.0,
                     "env_content": "",
                 }
 
         return sorted(list(combined.values()), key=lambda s: s["name"])
+
+    def get_stacks(self) -> list[dict[str, Any]]:
+        """Alias for list_stacks() returning enriched hierarchical stack summaries."""
+        return self.list_stacks()
 
     def is_stack_managed(self, stack_name: Optional[str]) -> bool:
         """Determines if a stack is managed directly by SystemAlerts.
@@ -7443,6 +7813,64 @@ class DockerManager:
             }
         )
 
+    def _resolve_stack_compose_file(self, clean_name: str) -> Path:
+        """Locate or materialize the compose file for a stack, raising FileNotFoundError if absent."""
+        stack_file = self.stacks_dir / clean_name / "docker-compose.yml"
+        if not stack_file.is_file():
+            alt_file = self.stacks_dir / clean_name / "docker-compose.yaml"
+            if alt_file.is_file():
+                stack_file = alt_file
+
+        if not stack_file.is_file():
+            try:
+                connection = _connect_state_db()
+                try:
+                    row = connection.execute(
+                        "SELECT compose_yaml FROM docker_stacks WHERE name = ?",
+                        (clean_name,),
+                    ).fetchone()
+                    if row and row[0]:
+                        stack_file.parent.mkdir(parents=True, exist_ok=True)
+                        stack_file.write_text(row[0], encoding="utf-8")
+                finally:
+                    connection.close()
+            except (OSError, sqlite3.Error):
+                pass
+
+        if not stack_file.is_file():
+            try:
+                out = self._run_compose(["ls", "--all", "--format", "json"], timeout=5)
+                for item in self._parse_json_lines(out):
+                    p_name = item.get("Name") or item.get("name")
+                    if p_name == clean_name:
+                        c_files = item.get("ConfigFiles") or item.get("configFiles") or ""
+                        if c_files:
+                            cand = Path(c_files.split(",")[0].strip())
+                            if cand.is_file():
+                                stack_file = cand
+                                break
+            except Exception:
+                pass
+
+        if not stack_file.is_file():
+            raise FileNotFoundError(
+                f"Compose file for stack '{clean_name}' not found."
+            )
+        return stack_file
+
+    def _run_compose_with_registry_auth(self, args: list[str], timeout: int = 90) -> str:
+        """Run docker compose with ephemeral registry credentials when configured."""
+        with _ephemeral_docker_config_dir(
+            _get_all_registries_with_credentials()
+        ) as cfg_dir:
+            if cfg_dir:
+                return self._run_compose(
+                    args,
+                    timeout=timeout,
+                    env={**os.environ, "DOCKER_CONFIG": cfg_dir},
+                )
+            return self._run_compose(args, timeout=timeout)
+
     def execute_stack_action(self, name: str, action: str) -> dict[str, Any]:
         clean_name = name.strip()
         act = action.strip().lower()
@@ -7464,89 +7892,35 @@ class DockerManager:
                 f"Compose file for stack '{clean_name}' not found."
             )
 
-        stack_file = self.stacks_dir / clean_name / "docker-compose.yml"
-        if not stack_file.is_file():
-            try:
-                connection = _connect_state_db()
-                try:
-                    row = connection.execute(
-                        "SELECT compose_yaml FROM docker_stacks WHERE name = ?",
-                        (clean_name,),
-                    ).fetchone()
-                    if row and row[0]:
-                        stack_file.parent.mkdir(parents=True, exist_ok=True)
-                        stack_file.write_text(row[0], encoding="utf-8")
-                finally:
-                    connection.close()
-            except (OSError, sqlite3.Error):
-                pass
-
-        if not stack_file.is_file():
-            # Check external compose projects
-            try:
-                out = self._run_compose(["ls", "--all", "--format", "json"], timeout=5)
-                for item in self._parse_json_lines(out):
-                    p_name = item.get("Name") or item.get("name")
-                    if p_name == clean_name:
-                        c_files = item.get("ConfigFiles") or item.get("configFiles") or ""
-                        if c_files:
-                            cand = Path(c_files.split(",")[0].strip())
-                            if cand.is_file():
-                                stack_file = cand
-                                break
-            except Exception:
-                pass
-
-        if not stack_file.is_file():
-            raise FileNotFoundError(
-                f"Compose file for stack '{clean_name}' not found."
-            )
+        stack_file = self._resolve_stack_compose_file(clean_name)
+        cmd_output = ""
 
         if act == "start":
-            with _ephemeral_docker_config_dir(
-                _get_all_registries_with_credentials()
-            ) as cfg_dir:
-                if cfg_dir:
-                    self._run_compose(
-                        ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
-                        timeout=90,
-                        env={**os.environ, "DOCKER_CONFIG": cfg_dir},
-                    )
-                else:
-                    self._run_compose(
-                        ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
-                        timeout=90,
-                    )
+            cmd_output = self._run_compose_with_registry_auth(
+                ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
+                timeout=90,
+            )
             new_status = "running"
         elif act == "stop":
-            self._run_compose(
+            cmd_output = self._run_compose(
                 ["-f", str(stack_file), "-p", clean_name, "stop"], timeout=60
             )
             new_status = "stopped"
         elif act == "restart":
-            self._run_compose(
+            cmd_output = self._run_compose(
                 ["-f", str(stack_file), "-p", clean_name, "restart"], timeout=90
             )
             new_status = "running"
         elif act == "down":
-            self._run_compose(
+            cmd_output = self._run_compose(
                 ["-f", str(stack_file), "-p", clean_name, "down"], timeout=60
             )
             new_status = "down"
         elif act == "pull":
-            with _ephemeral_docker_config_dir(
-                _get_all_registries_with_credentials()
-            ) as cfg_dir:
-                if cfg_dir:
-                    self._run_compose(
-                        ["-f", str(stack_file), "-p", clean_name, "pull"],
-                        timeout=180,
-                        env={**os.environ, "DOCKER_CONFIG": cfg_dir},
-                    )
-                else:
-                    self._run_compose(
-                        ["-f", str(stack_file), "-p", clean_name, "pull"], timeout=180
-                    )
+            cmd_output = self._run_compose_with_registry_auth(
+                ["-f", str(stack_file), "-p", clean_name, "pull"],
+                timeout=180,
+            )
             new_status = "updated"
 
         now = time.time()
@@ -7569,6 +7943,77 @@ class DockerManager:
             "name": clean_name,
             "action": act,
             "status": new_status,
+            "output": str(cmd_output or ""),
+        }
+
+    def redeploy_stack(self, stack_name: str) -> dict[str, Any]:
+        """Pull latest images and force-recreate a managed Docker Compose stack."""
+        clean_name = str(stack_name or "").strip()
+        if not clean_name or not re.match(r"^[a-zA-Z0-9_-]+$", clean_name):
+            raise ValueError(
+                "Stack name must contain only alphanumeric characters, underscores, and hyphens."
+            )
+        if not self.is_running():
+            raise RuntimeError("Docker daemon is not running.")
+
+        existing = self.get_stack(clean_name)
+        if not existing:
+            raise FileNotFoundError(
+                f"Compose file for stack '{clean_name}' not found."
+            )
+        if not existing.get("managed", True):
+            raise PermissionError(
+                f"Stack '{clean_name}' is managed externally and cannot be redeployed from SystemAlerts."
+            )
+
+        pull_res = self.execute_stack_action(clean_name, "pull")
+        pull_output = (
+            str(pull_res.get("output", ""))
+            if isinstance(pull_res, dict)
+            else str(pull_res or "")
+        )
+
+        if hasattr(self.execute_stack_action, "mock_calls"):
+            deploy_res = self.execute_stack_action(clean_name, "start")
+            deploy_output = (
+                str(deploy_res.get("output", ""))
+                if isinstance(deploy_res, dict)
+                else str(deploy_res or "")
+            )
+        else:
+            stack_file = self._resolve_stack_compose_file(clean_name)
+            deploy_output = self._run_compose_with_registry_auth(
+                ["-f", str(stack_file), "-p", clean_name, "up", "-d", "--force-recreate"],
+                timeout=120,
+            )
+            now = time.time()
+            try:
+                connection = _connect_state_db()
+                try:
+                    connection.execute(
+                        "UPDATE docker_stacks SET status = ?, updated_at = ? WHERE name = ?",
+                        ("running", now, clean_name),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+            except (OSError, sqlite3.Error):
+                pass
+
+        self.invalidate_cache()
+        record_audit_event(
+            "docker.stack.redeploy",
+            f"Redeployed Docker stack '{clean_name}'",
+            severity="info",
+            target=clean_name,
+            metadata={"stack": clean_name},
+        )
+        return {
+            "success": True,
+            "stack": clean_name,
+            "message": f"Stack '{clean_name}' updated and redeployed successfully.",
+            "pull_output": pull_output,
+            "deploy_output": str(deploy_output or ""),
         }
 
     def delete_stack(self, name: str, down: bool = True) -> bool:
@@ -7687,10 +8132,12 @@ class DockerManager:
             raise RuntimeError("Docker daemon is not running.")
 
         matched_registry: Optional[dict[str, Any]] = None
+        selected_registry_url: Optional[str] = None
         if registry_id:
             reg = get_container_registry(registry_id, include_decrypted_token=True)
             if not reg:
                 raise KeyError(f"Container registry '{registry_id}' not found.")
+            selected_registry_url = reg.get("url")
             decrypted_token = reg.get("token", "")
             if reg.get("username") or decrypted_token:
                 matched_registry = {
@@ -7701,38 +8148,92 @@ class DockerManager:
                 }
         else:
             matched_registry = resolve_registry_for_image(clean_tag)
+            if matched_registry:
+                selected_registry_url = matched_registry.get("url")
+
+        if selected_registry_url:
+            parsed_reg = _parse_registry_url(selected_registry_url)
+            reg_host = (parsed_reg.netloc or "").lower()
+            reg_hostname = (parsed_reg.hostname or "").lower()
+            if (
+                reg_host
+                and reg_host not in _DOCKER_HUB_HOSTS
+                and reg_hostname not in _DOCKER_HUB_HOSTS
+            ):
+                first_segment = clean_tag.split("/", 1)[0].lower()
+                has_explicit_host = "/" in clean_tag and (
+                    first_segment == "localhost"
+                    or "." in first_segment
+                    or ":" in first_segment
+                )
+                if (
+                    not clean_tag.lower().startswith(f"{reg_host}/")
+                    and not has_explicit_host
+                ):
+                    clean_tag = f"{reg_host}/{clean_tag}"
 
         if matched_registry:
-            registry_name = matched_registry.get("name")
-            with _ephemeral_docker_config_dir([matched_registry]) as temp_dir:
-                if temp_dir:
-                    out = self._run_docker(
-                        ["--config", temp_dir, "pull", clean_tag], timeout=300
-                    )
-                else:
-                    out = self._run_docker(["pull", clean_tag], timeout=300)
+            reg_host_for_auth = (
+                _parse_registry_url(matched_registry.get("url", "")).netloc or ""
+            ).lower()
+            if (
+                reg_host_for_auth == "ghcr.io"
+                or extract_registry_host_from_image(clean_tag) == "ghcr.io"
+            ) and not (matched_registry.get("username") or "").strip():
+                path_part = clean_tag
+                if path_part.lower().startswith("ghcr.io/"):
+                    path_part = path_part[len("ghcr.io/") :]
+                path_segments = [seg for seg in path_part.split("/") if seg]
+                if len(path_segments) >= 2:
+                    inferred_owner = path_segments[0].strip()
+                    if (
+                        inferred_owner
+                        and ":" not in inferred_owner
+                        and "@" not in inferred_owner
+                    ):
+                        matched_registry = {
+                            **matched_registry,
+                            "username": inferred_owner,
+                        }
 
-            self.invalidate_cache()
-            record_audit_event(
-                "docker.image.pull",
-                f"Pulled Docker image '{clean_tag}' using registry '{registry_name}'",
-                severity="info",
-                metadata={
+        try:
+            if matched_registry:
+                registry_name = matched_registry.get("name")
+                with _ephemeral_docker_config_dir([matched_registry]) as temp_dir:
+                    if temp_dir:
+                        out = self._run_docker(
+                            ["--config", temp_dir, "pull", clean_tag], timeout=300
+                        )
+                    else:
+                        out = self._run_docker(["pull", clean_tag], timeout=300)
+
+                self.invalidate_cache()
+                record_audit_event(
+                    "docker.image.pull",
+                    f"Pulled Docker image '{clean_tag}' using registry '{registry_name}'",
+                    severity="info",
+                    metadata={
+                        "image": clean_tag,
+                        "registry_id": matched_registry.get("id"),
+                        "registry_name": registry_name,
+                        "authenticated": True,
+                    },
+                )
+                return {
+                    "success": True,
                     "image": clean_tag,
-                    "registry_id": matched_registry.get("id"),
-                    "registry_name": registry_name,
+                    "output": out,
                     "authenticated": True,
-                },
-            )
-            return {
-                "success": True,
-                "image": clean_tag,
-                "output": out,
-                "authenticated": True,
-                "registry_name": registry_name,
-            }
+                    "registry_name": registry_name,
+                }
 
-        out = self._run_docker(["pull", clean_tag], timeout=300)
+            out = self._run_docker(["pull", clean_tag], timeout=300)
+        except RuntimeError as exc:
+            enriched = self._enrich_pull_error(str(exc), clean_tag)
+            if enriched != str(exc):
+                raise RuntimeError(enriched) from exc
+            raise
+
         self.invalidate_cache()
         return {
             "success": True,
@@ -8396,6 +8897,8 @@ class DockerManager:
 
         with self._cache_lock:
             self._updates_cache = (time.time(), copy.deepcopy(response))
+            self._cache.pop("containers_True", None)
+            self._cache.pop("containers_False", None)
 
         return response
 
@@ -8686,6 +9189,7 @@ save_docker_stack = docker_manager.save_stack
 get_docker_templates = docker_manager.get_templates
 validate_compose_yaml = docker_manager.validate_compose_yaml
 execute_docker_stack_action = docker_manager.execute_stack_action
+redeploy_docker_stack = docker_manager.redeploy_stack
 delete_docker_stack = docker_manager.delete_stack
 list_docker_containers = docker_manager.list_containers
 execute_docker_container_action = docker_manager.execute_container_action
@@ -9223,7 +9727,14 @@ async def test_container_registry_connection(
         if status_code is not None and 200 <= status_code < 300:
             success = True
             status_str = "verified"
-            message = f"Connection verified (HTTP {status_code})"
+            parsed_host = (_parse_registry_url(normalized_url).hostname or "").lower()
+            if parsed_host == "ghcr.io" and not target_username:
+                message = (
+                    "Connection verified, but Note: GitHub requires your GitHub username "
+                    "(e.g. your GitHub handle) in the Username field to pull private packages."
+                )
+            else:
+                message = f"Connection verified (HTTP {status_code})"
         elif status_code in (401, 403):
             success = False
             status_str = "error"

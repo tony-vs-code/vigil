@@ -355,7 +355,7 @@ if (cronBadge.textContent !== 'CRON: NOTIFICATIONS.SUMMARY') throw new Error('Ro
 
 // Verify click on cron badge
 cronBadge.dispatchEvent({{ type: 'click' }});
-if (targetTab !== 'backups') throw new Error('Clicking cron badge did not call switchViewTab("backups"): ' + targetTab);
+if (targetTab !== 'cron') throw new Error('Clicking cron badge did not call switchViewTab("cron"): ' + targetTab);
 
 // Verify channel cell
 const chanBadge0 = r0.children[2].children[0];

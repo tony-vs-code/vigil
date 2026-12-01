@@ -2168,6 +2168,25 @@ async def api_docker_stack_action(
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/api/docker/stacks/{stack_name}/redeploy")
+async def api_docker_redeploy_stack(
+    stack_name: str,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    try:
+        res = await asyncio.to_thread(main.docker_manager.redeploy_stack, stack_name)
+        await _broadcast_module("docker_full")
+        return res
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.delete("/api/docker/stacks/{name}")
 async def api_docker_delete_stack(
     name: str,
