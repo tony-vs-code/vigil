@@ -2,6 +2,19 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.6.0] - 2026-12-02
+### Added
+- **Cockpit-Style Local Linux Account Authentication & Migration (`main.py`, `api.py`)**: Added non-root `/bin/su` PTY authentication (`verify_linux_user_password`), `/etc/passwd` + `/etc/group` role resolution (`get_host_linux_user_info`, `list_eligible_linux_login_users`), `users` & `sessions` schema migration (`auth_source`, `linux_username`), and `GET /api/auth/linux-users` + `POST /api/auth/migrate-linux-account` (`migrate_user_to_linux_account`).
+- **Host-Mapped Sudo Elevation & Users UI (`static/index.html`, `static/app.js`, `static/styles.css`)**: Added `#login-linux-hint`, `#linux-account-migration-card`, `#linux-account-linked-banner`, and `#sudo-username-input` + host group/sudoer read-only enforcement in `#modal-sudo-elevate`, backed by `PrivilegeManager` execution under the authenticated Linux user's `/etc/sudoers` permissions.
+- **Whole-System Sustained CPU Alerting & Normalized Forensics**: Added `cpu_sustained_samples` (`3` default) breach-streak evaluation, `Load vs. Cores` Discord embed & `#snapshot-load-sub` Forensics drawer telemetry, and normalized-first process CPU formatting (`84.1% (20.2 / 24 cores)`) across embeds, Forensics drawer, and Markdown exports.
+- **Hardened-Runtime & Feature Test Suite**: Added `tests/test_linux_account_migration_and_cpu_alerting.py` (including real `chmod 0555` read-only `REPO_DIR` testing and Node VM frontend contracts).
+
+### Fixed
+- **Non-Root `check_for_release_update()` Reliability**: Added read-only GitHub Releases API fallback (`_fetch_latest_github_release`) and `-c safe.directory` retry so release update checks succeed under `User=vigil` + `ProtectSystem=strict` and `.deb` installs.
+
+### Changed
+- **QA Quality Gate**: Verified with `529` passing tests, `8` passing subtests, `0` failures, `0` contract errors, `0` duplicate HTML IDs, and `75` API routes / `811` DOM IDs aligned.
+
 ## [1.5.2] - 2026-12-02
 ### Fixed
 - **Non-Root `uv` Virtualenv `status=203/EXEC` (`Permission denied`)**: Updated `install.sh` to resolve system Python explicitly (`SYS_PY_MAJOR`/`SYS_PY_MINOR`), isolate `UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python"`, and pass `--python-preference only-system --python "$SYS_PYTHON"` when system Python is `>= 3.11`, preventing `.venv/bin/python` symlinks into private `0700` `/root/` or `0750` `/home/` directories.
