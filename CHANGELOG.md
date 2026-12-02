@@ -2,6 +2,17 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.5.2] - 2026-12-02
+### Fixed
+- **Non-Root `uv` Virtualenv `status=203/EXEC` (`Permission denied`)**: Updated `install.sh` to resolve system Python explicitly (`SYS_PY_MAJOR`/`SYS_PY_MINOR`), isolate `UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python"`, and pass `--python-preference only-system --python "$SYS_PYTHON"` when system Python is `>= 3.11`, preventing `.venv/bin/python` symlinks into private `0700` `/root/` or `0750` `/home/` directories.
+- **Ubuntu 22.04 (< 3.11) Python 3.11 Provisioning**: Automatically provisions `uv`-managed Python `3.11` inside `${INSTALL_DIR}/.uv-python` when host system Python is `< 3.11` (e.g., Python 3.10 on Ubuntu 22.04).
+- **Non-Root Directory & Venv Traversal Permissions**: Applied `chmod a+rX` / `chmod -R a+rX` across `${INSTALL_DIR}`, `.venv`, `.uv-python`, and `static` (plus `chmod a+r` on `main.py`, `api.py`, and `pyproject.toml`) so the unprivileged `vigil` user always has execute and read access.
+- **Self-Healing `vigil update` Venv Repair**: Updated `/usr/local/bin/vigil update` to detect dangling, `/root/*`, or `/home/*` `.venv/bin/python` symlinks and automatically recreate the virtualenv with proper `a+rX` permissions before `systemctl daemon-reload` and `systemctl restart vigil.service`.
+
+### Added
+- **Install & Upgrade Venv Isolation Regression Tests**: Added `test_6_vigil_update_repairs_root_symlinked_uv_venv` and `test_7_ubuntu_2204_python310_provisions_uv_python311_and_repairs_home_symlink` in `tests/test_install_and_upgrade.py`.
+- **QA Quality Gate**: Verified with `521` passing tests, `8` passing subtests, `0` failures, `0` contract errors, and `0` shell syntax errors.
+
 ## [1.5.1] - 2026-12-02
 ### Fixed
 - **Non-Root Upgrade `status=217/USER` & `status=216/GROUP` Errors**: Updated `install.sh` and `/usr/local/bin/vigil update` to automatically create the unprivileged `vigil:vigil` system user/group if absent, enroll `vigil` only in supplementary groups existing on the host (`docker`, `systemd-journal`, `adm`, `disk`), recursively chown state directories (`/var/lib/vigil`, `/var/lib/raidcheck`, `/var/log/vigil`, `/opt/vigil/stacks`) to `vigil:vigil`, secure `/etc/vigil/vigil.env` (`0640` `root:vigil`), and execute `systemctl daemon-reload` before restarting `vigil.service`.

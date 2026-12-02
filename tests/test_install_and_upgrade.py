@@ -205,6 +205,7 @@ os.execv({py!r}, [{py!r}] + args)
             target_path,
             f"""#!{py}
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -214,7 +215,12 @@ FAKE_VENV_PY = Path({str(self.shim_bin / "fake_venv_python")!r})
 
 def log_cmd(argv):
     with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({{"tool": "uv", "argv": argv, "exe": sys.argv[0]}}) + "\\n")
+        f.write(json.dumps({{
+            "tool": "uv",
+            "argv": argv,
+            "exe": sys.argv[0],
+            "uv_python_install_dir": os.environ.get("UV_PYTHON_INSTALL_DIR", ""),
+        }}) + "\\n")
 
 args = sys.argv[1:]
 log_cmd(args)
@@ -224,8 +230,11 @@ if args and args[0] == "--version":
 if args and args[0] == "venv":
     venv_dir = Path(args[-1])
     (venv_dir / "bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(FAKE_VENV_PY, venv_dir / "bin" / "python")
-    (venv_dir / "bin" / "python").chmod(0o755)
+    py_dst = venv_dir / "bin" / "python"
+    if py_dst.is_symlink() or py_dst.exists():
+        py_dst.unlink()
+    shutil.copy2(FAKE_VENV_PY, py_dst)
+    py_dst.chmod(0o755)
     sys.exit(0)
 if len(args) >= 2 and args[0] == "pip" and args[1] == "install":
     sys.exit(0)
@@ -324,6 +333,28 @@ class EndToEndInstallAndUpgradeTests(unittest.TestCase):
             reload_idx = next(i for i, a in enumerate(systemctl_cmds) if a == ["daemon-reload"])
             enable_idx = next(i for i, a in enumerate(systemctl_cmds) if a == ["enable", "--now", "vigil.service"])
             self.assertLess(reload_idx, enable_idx)
+
+            # uv venv used --python-preference only-system, explicit system python, and UV_PYTHON_INSTALL_DIR outside /root
+            uv_venv_calls = [e for e in logs if e["tool"] == "uv" and e["argv"] and e["argv"][0] == "venv"]
+            self.assertEqual(len(uv_venv_calls), 1)
+            venv_argv = uv_venv_calls[0]["argv"]
+            self.assertIn("--python-preference", venv_argv)
+            pref_idx = venv_argv.index("--python-preference")
+            self.assertEqual(venv_argv[pref_idx + 1], "only-system")
+            self.assertIn("--python", venv_argv)
+            py_idx = venv_argv.index("--python")
+            self.assertFalse(venv_argv[py_idx + 1].startswith("/root/"))
+            uv_py_dir = uv_venv_calls[0]["uv_python_install_dir"]
+            self.assertTrue(uv_py_dir.endswith("/.uv-python"))
+            self.assertFalse(uv_py_dir.startswith("/root/"))
+
+            # .venv and python executable are accessible to non-root vigil (a+rX)
+            venv_dir = repo_dir / ".venv"
+            venv_py = venv_dir / "bin" / "python"
+            self.assertTrue(stat.S_IMODE(venv_dir.stat().st_mode) & stat.S_IROTH)
+            self.assertTrue(stat.S_IMODE(venv_dir.stat().st_mode) & stat.S_IXOTH)
+            self.assertTrue(stat.S_IMODE(venv_py.stat().st_mode) & stat.S_IROTH)
+            self.assertTrue(stat.S_IMODE(venv_py.stat().st_mode) & stat.S_IXOTH)
         finally:
             h.cleanup()
 
@@ -578,6 +609,136 @@ class EndToEndInstallAndUpgradeTests(unittest.TestCase):
                 for item in dist_dir.iterdir():
                     if item not in before_files:
                         item.unlink(missing_ok=True)
+
+    def test_6_vigil_update_repairs_root_symlinked_uv_venv(self):
+        h = _SysrootHarness(initial_groups=("docker", "systemd-journal", "adm"))
+        try:
+            uv_path = h.sysroot / "usr" / "local" / "bin" / "uv"
+            h.make_uv_shim(uv_path)
+            repo_dir = h.stage_repo_in_sysroot("opt/vigil")
+
+            proc_init = subprocess.run(
+                ["bash", str(repo_dir / "install.sh"), "--in-place"],
+                cwd=str(repo_dir),
+                env=h.build_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
+
+            # Simulate broken media01 .venv/bin/python symlinked into /root/.local/share/uv/...
+            venv_py = repo_dir / ".venv" / "bin" / "python"
+            venv_py.unlink()
+            venv_py.symlink_to("/root/.local/share/uv/python/cpython-3.11.9-linux-x86_64-gnu/bin/python3.11")
+            # Also restrict .venv mode initially to simulate restrictive root umask
+            (repo_dir / ".venv").chmod(0o700)
+            h.log_file.write_text("", encoding="utf-8")
+
+            cli_bin = h.sysroot / "usr" / "local" / "bin" / "vigil"
+            proc_upd = subprocess.run(
+                [str(cli_bin), "update"],
+                env=h.build_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_upd.returncode,
+                0,
+                f"vigil update failed to repair /root symlinked venv:\nSTDOUT:\n{proc_upd.stdout}\nSTDERR:\n{proc_upd.stderr}",
+            )
+
+            logs = h.read_logs()
+            uv_venv_calls = [e for e in logs if e["tool"] == "uv" and e["argv"] and e["argv"][0] == "venv"]
+            self.assertEqual(len(uv_venv_calls), 1)
+            self.assertIn("--python-preference", uv_venv_calls[0]["argv"])
+            self.assertIn("only-system", uv_venv_calls[0]["argv"])
+            self.assertFalse(uv_venv_calls[0]["uv_python_install_dir"].startswith("/root/"))
+
+            uv_pip_calls = [e for e in logs if e["tool"] == "uv" and e["argv"][:2] == ["pip", "install"]]
+            self.assertEqual(len(uv_pip_calls), 1)
+
+            # Repaired .venv/bin/python no longer points inside /root/ and is accessible (a+rX)
+            self.assertFalse(venv_py.is_symlink())
+            self.assertTrue(stat.S_IMODE((repo_dir / ".venv").stat().st_mode) & stat.S_IROTH)
+            self.assertTrue(stat.S_IMODE((repo_dir / ".venv").stat().st_mode) & stat.S_IXOTH)
+            self.assertTrue(stat.S_IMODE(venv_py.stat().st_mode) & stat.S_IXOTH)
+
+            sc_cmds = [e["argv"] for e in logs if e["tool"] == "systemctl"]
+            reload_idx = next(i for i, a in enumerate(sc_cmds) if a == ["daemon-reload"])
+            restart_idx = next(i for i, a in enumerate(sc_cmds) if a == ["restart", "vigil.service"])
+            self.assertLess(reload_idx, restart_idx)
+        finally:
+            h.cleanup()
+
+    def test_7_ubuntu_2204_python310_provisions_uv_python311_and_repairs_home_symlink(self):
+        h = _SysrootHarness(initial_groups=("systemd-journal", "adm"))
+        try:
+            h.make_uv_shim(h.shim_bin / "uv")
+            # Override python3 shim to simulate Ubuntu 22.04 system Python 3.10
+            py_exe = sys.executable
+            h._write_exec(
+                h.shim_bin / "python3",
+                f"""#!{py_exe}
+import os
+import sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "-c" and "version_info.major" in args[1]:
+    print("3.10")
+    sys.exit(0)
+os.execv({py_exe!r}, [{py_exe!r}] + args)
+""",
+            )
+            repo_dir = h.stage_repo_in_sysroot("opt/vigil")
+
+            proc_init = subprocess.run(
+                ["bash", str(repo_dir / "install.sh"), "--in-place"],
+                cwd=str(repo_dir),
+                env=h.build_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_init.returncode, 0, f"Ubuntu 22.04 install.sh failed:\n{proc_init.stderr}")
+
+            logs = h.read_logs()
+            uv_venv_calls = [e for e in logs if e["tool"] == "uv" and e["argv"] and e["argv"][0] == "venv"]
+            self.assertEqual(len(uv_venv_calls), 1)
+            self.assertEqual(
+                uv_venv_calls[0]["argv"],
+                ["venv", "--clear", "--python", "3.11", f"{repo_dir}/.venv"],
+            )
+            self.assertNotIn("--python-preference", uv_venv_calls[0]["argv"])
+            self.assertEqual(uv_venv_calls[0]["uv_python_install_dir"], f"{repo_dir}/.uv-python")
+
+            # Now simulate private /home/anthony/.local/share/uv/... symlink on vigil update
+            venv_py = repo_dir / ".venv" / "bin" / "python"
+            venv_py.unlink()
+            venv_py.symlink_to("/home/anthony/.local/share/uv/python/cpython-3.11.9/bin/python3.11")
+            h.log_file.write_text("", encoding="utf-8")
+
+            cli_bin = h.sysroot / "usr" / "local" / "bin" / "vigil"
+            proc_upd = subprocess.run(
+                [str(cli_bin), "update"],
+                env=h.build_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_upd.returncode, 0, f"vigil update failed:\n{proc_upd.stderr}")
+
+            upd_logs = h.read_logs()
+            upd_venv_calls = [e for e in upd_logs if e["tool"] == "uv" and e["argv"] and e["argv"][0] == "venv"]
+            self.assertEqual(len(upd_venv_calls), 1)
+            self.assertEqual(
+                upd_venv_calls[0]["argv"],
+                ["venv", "--clear", "--python", "3.11", f"{repo_dir}/.venv"],
+            )
+            self.assertEqual(upd_venv_calls[0]["uv_python_install_dir"], f"{repo_dir}/.uv-python")
+            self.assertFalse(venv_py.is_symlink())
+        finally:
+            h.cleanup()
 
 
 if __name__ == "__main__":
