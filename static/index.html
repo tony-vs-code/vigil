@@ -74,6 +74,10 @@
           Sign In
         </button>
 
+        <p id="login-linux-hint" class="auth-linux-hint">
+          Sign in with your <strong>local Linux host account</strong> (e.g. <code>anthony</code>) or existing Vigil credentials.
+        </p>
+
         <div id="google-auth-section" class="google-auth-section hidden">
           <div class="auth-divider"><span>or continue with</span></div>
           <div id="google-signin-btn" class="google-btn-wrapper"></div>
@@ -2783,6 +2787,54 @@
                 </div>
               </div>
 
+              <!-- Host Linux Account & Permissions (#linux-account-linked-banner & #linux-account-migration-card) -->
+              <div id="linux-account-linked-banner" class="linux-linked-banner hidden" role="status">
+                <div class="linux-linked-info">
+                  <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  </svg>
+                  <span id="linux-account-linked-text">Linked to host Linux account</span>
+                </div>
+              </div>
+
+              <article id="linux-account-migration-card" class="card linux-migration-card hidden">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">Host Linux Account &amp; Permissions</h3>
+                    <p class="card-subtitle">Link your Vigil session to a local Linux account so permissions follow your Linux <code>sudo</code> group membership</p>
+                  </div>
+                </div>
+                <form id="linux-account-migration-form" class="linux-migration-form" onsubmit="return false;">
+                  <div class="linux-migration-grid">
+                    <div class="form-group">
+                      <label for="migrate-linux-user-select">Linux Host Account</label>
+                      <select id="migrate-linux-user-select" class="module-interval-select full-width">
+                        <option value="">Loading eligible host accounts...</option>
+                      </select>
+                    </div>
+                    <div class="form-group">
+                      <label for="migrate-linux-password">Linux Account Password</label>
+                      <input
+                        id="migrate-linux-password"
+                        type="password"
+                        autocomplete="current-password"
+                        placeholder="Verify Linux account password"
+                      />
+                    </div>
+                  </div>
+                  <div class="linux-migration-footer">
+                    <label class="checkbox-label" for="migrate-remove-local-pw">
+                      <input type="checkbox" id="migrate-remove-local-pw" checked />
+                      <span>Require Linux PAM authentication exclusively</span>
+                    </label>
+                    <button id="btn-migrate-linux-account" type="submit" class="btn-primary btn-sm">
+                      Migrate to Linux Account
+                    </button>
+                  </div>
+                  <div id="migrate-linux-feedback" class="auth-alert hidden" role="status"></div>
+                </form>
+              </article>
+
               <div class="table-controls-bar">
                 <div class="search-box">
                   <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -5243,6 +5295,7 @@
             <div class="forensic-metric-card">
               <span class="forensic-metric-label">Load Average (1m / 5m / 15m)</span>
               <div id="snapshot-load-avg" class="forensic-metric-value mono-text">-- / -- / --</div>
+              <div id="snapshot-load-sub" class="forensic-load-sub text-muted hidden"></div>
             </div>
             <div class="forensic-metric-card">
               <span class="forensic-metric-label">CPU Utilization</span>
@@ -5739,6 +5792,16 @@
       </div>
 
       <form id="sudo-elevate-form" class="settings-form" onsubmit="return false;">
+        <div class="form-group" id="sudo-username-group">
+          <label for="sudo-username-input">Linux Admin Username</label>
+          <input
+            type="text"
+            id="sudo-username-input"
+            placeholder="e.g. anthony"
+            autocomplete="username"
+          />
+        </div>
+
         <div class="form-group" id="sudo-password-group">
           <label for="sudo-password-input">Sudo Password <span class="required-star">*</span></label>
           <input

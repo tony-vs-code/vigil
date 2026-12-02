@@ -7204,6 +7204,7 @@ class DiscordNotificationFormattingTests(unittest.TestCase):
                 "enabled": True,
                 "ram_percent": 80.0,
                 "cpu_percent": 85.0,
+                "cpu_sustained_samples": 1,
                 "disk_percent": 85.0,
                 "raid_degraded": True,
                 "cooldown_minutes": 60,

@@ -70,6 +70,8 @@ let cachedAppTemplates = [];
 let currentAppCatalogCategory = "All";
 let activeStackEditorTab = "compose";
 let cachedStorageDisks = null;
+let currentAuthStatus = null;
+let eligibleLinuxUsers = [];
 let privilegeStatus = null;
 let pendingPrivilegedRetry = null;
 let privilegeCountdownTimer = null;
@@ -3472,6 +3474,17 @@ function renderSnapshotSystemMetrics(snapshot) {
 
   const cpuCores = Array.isArray(metrics.cpu_cores) ? metrics.cpu_cores : [];
   const coreCount = Number(metrics.core_count || cpuCores.length || 0);
+  const loadSubEl = document.getElementById("snapshot-load-sub");
+  if (loadSubEl) {
+    if (coreCount > 0 && loadArr.length > 0 && Number.isFinite(Number(loadArr[0]))) {
+      const loadPct = Math.round((Number(loadArr[0]) / coreCount) * 100);
+      loadSubEl.textContent = `${loadPct}% of ${coreCount} cores`;
+      loadSubEl.classList.remove("hidden");
+    } else {
+      loadSubEl.textContent = "";
+      loadSubEl.classList.add("hidden");
+    }
+  }
   const cpuSub = coreCount > 0 ? `${coreCount} cores` : "System CPU";
   updateSnapshotGauge("snapshot-cpu-gauge", metrics.cpu_percent ?? 0, cpuSub);
 
@@ -3523,7 +3536,7 @@ function renderSnapshotSystemMetrics(snapshot) {
   updateSnapshotGauge("snapshot-swap-gauge", swap.percent ?? 0, swapSub);
 }
 
-function renderSnapshotProcesses(processes) {
+function renderSnapshotProcesses(processes, metrics = null) {
   const tbody = document.getElementById("snapshot-processes-tbody");
   if (!tbody) return;
 
@@ -3533,12 +3546,22 @@ function renderSnapshotProcesses(processes) {
     return;
   }
 
+  const effectiveMetrics =
+    metrics ||
+    (typeof activeForensicSnapshot !== "undefined" && activeForensicSnapshot?.system_metrics) ||
+    {};
+  const coreCount = Number(
+    effectiveMetrics.core_count ||
+      (Array.isArray(effectiveMetrics.cpu_cores) ? effectiveMetrics.cpu_cores.length : 0) ||
+      0
+  );
+
   tbody.innerHTML = list
     .map((proc) => {
       const pid = escapeHtml(String(proc.pid ?? "-"));
       const name = escapeHtml(proc.name || "-");
       const user = escapeHtml(proc.user || "-");
-      const cpuPct = Number(proc.cpu_percent ?? 0).toFixed(1);
+      const rawCpuNum = Number(proc.cpu_percent ?? 0);
       const memMb = Number(proc.memory_mb ?? 0).toFixed(1);
       const memPct = Number(proc.memory_percent ?? 0).toFixed(1);
       const cmdline = escapeHtml(proc.cmdline || proc.name || "-");
@@ -3552,15 +3575,26 @@ function renderSnapshotProcesses(processes) {
 
       const normCpu = proc.cpu_percent_normalized;
       const hasNormCpu = normCpu !== undefined && normCpu !== null && Number.isFinite(Number(normCpu));
-      const cpuTitleAttr = hasNormCpu
-        ? ` title="Normalized across all cores: ${Number(normCpu).toFixed(1)}%"`
+      const useNormalizedPrimary = hasNormCpu || coreCount > 1;
+      const primaryCpuNum = hasNormCpu
+        ? Number(normCpu)
+        : coreCount > 1
+          ? rawCpuNum / coreCount
+          : rawCpuNum;
+      const primaryCpuPct = primaryCpuNum.toFixed(1);
+      const coresUsedStr = (rawCpuNum / 100).toFixed(1);
+      const coresContextHtml = useNormalizedPrimary
+        ? ` <span class="snapshot-cpu-cores">(${coresUsedStr}${coreCount > 1 ? ` / ${coreCount}` : ""} cores)</span>`
+        : "";
+      const cpuTitleAttr = useNormalizedPrimary
+        ? ` title="Normalized across all cores: ${primaryCpuPct}% · Raw multi-core sum: ${rawCpuNum.toFixed(1)}%"`
         : "";
 
       return `<tr>
         <td><span class="mono-text">${pid}</span></td>
         <td><div class="forensic-proc-name-cell"><strong>${name}</strong>${statusBadgeHtml}</div></td>
         <td><span class="text-secondary">${user}</span></td>
-        <td><span class="mono-text ${Number(cpuPct) >= 50 ? "text-danger font-bold" : ""}"${cpuTitleAttr}>${cpuPct}%</span></td>
+        <td><span class="mono-text ${Number(primaryCpuPct) >= 50 ? "text-danger font-bold" : ""}"${cpuTitleAttr}>${primaryCpuPct}%</span>${coresContextHtml}</td>
         <td><span class="mono-text">${memMb} MB <span class="text-muted">(${memPct}%)</span></span></td>
         <td><code class="snapshot-cmdline" title="${cmdline}">${cmdline}</code></td>
       </tr>`;
@@ -3676,7 +3710,7 @@ function renderForensicSnapshotDetails(snapshot) {
   }
 
   renderSnapshotSystemMetrics(snapshot);
-  renderSnapshotProcesses(snapshot.top_processes);
+  renderSnapshotProcesses(snapshot.top_processes, snapshot.system_metrics);
   renderSnapshotContext(snapshot);
 }
 
@@ -3771,17 +3805,37 @@ async function copySnapshotSummaryToClipboard() {
     snap.created_at_formatted ||
     (snap.created_at ? formatTimestampLocal(snap.created_at) : "Unknown");
 
+  const coreCount = Number(metrics.core_count || (Array.isArray(metrics.cpu_cores) ? metrics.cpu_cores.length : 0) || 0);
+  const loadPctSuffix =
+    coreCount > 0 && loadArr.length > 0 && Number.isFinite(Number(loadArr[0]))
+      ? ` · ${Math.round((Number(loadArr[0]) / coreCount) * 100)}% of ${coreCount} cores`
+      : "";
+
   const topProcs = (Array.isArray(snap.top_processes) ? snap.top_processes : []).slice(0, 5);
   const procLines =
     topProcs.length > 0
       ? topProcs
           .map((p) => {
             const statePart = p.status ? ` | state: \`${p.status}\`` : "";
-            const normPart =
-              p.cpu_percent_normalized !== undefined && p.cpu_percent_normalized !== null
-                ? ` (${Number(p.cpu_percent_normalized).toFixed(1)}% norm)`
-                : "";
-            return `- **${p.name || "process"}** (PID ${p.pid ?? "?"} | user: \`${p.user || "-"}\`${statePart}) — CPU: \`${Number(p.cpu_percent ?? 0).toFixed(1)}%\`${normPart}, Mem: \`${Number(p.memory_mb ?? 0).toFixed(1)} MB\` — \`${p.cmdline || p.name || "-"}\``;
+            const rawCpu = Number(p.cpu_percent ?? 0);
+            const hasNormCpu =
+              p.cpu_percent_normalized !== undefined &&
+              p.cpu_percent_normalized !== null &&
+              Number.isFinite(Number(p.cpu_percent_normalized));
+            const normNum = hasNormCpu
+              ? Number(p.cpu_percent_normalized)
+              : coreCount > 1
+                ? rawCpu / coreCount
+                : rawCpu;
+            const normStr = normNum.toFixed(1);
+            const coresUsedStr = (rawCpu / 100).toFixed(1);
+            const cpuSummary =
+              hasNormCpu || coreCount > 1
+                ? coreCount > 1
+                  ? `\`${normStr}%\` (${coresUsedStr} / ${coreCount} cores)${hasNormCpu ? ` (${normStr}% norm)` : ""}`
+                  : `\`${rawCpu.toFixed(1)}%\` (${normStr}% norm)`
+                : `\`${rawCpu.toFixed(1)}%\``;
+            return `- **${p.name || "process"}** (PID ${p.pid ?? "?"} | user: \`${p.user || "-"}\`${statePart}) — CPU: ${cpuSummary}, Mem: \`${Number(p.memory_mb ?? 0).toFixed(1)} MB\` — \`${p.cmdline || p.name || "-"}\``;
           })
           .join("\n")
       : "- None recorded";
@@ -3795,7 +3849,6 @@ async function copySnapshotSummaryToClipboard() {
       : "- None";
 
   const bd = metrics.cpu_breakdown && typeof metrics.cpu_breakdown === "object" ? metrics.cpu_breakdown : null;
-  const coreCount = Number(metrics.core_count || (Array.isArray(metrics.cpu_cores) ? metrics.cpu_cores.length : 0) || 0);
   const cpuBreakdownLine = bd
     ? `- **CPU Breakdown**: User ${Number(bd.user ?? 0).toFixed(1)}%, System ${Number(bd.system ?? 0).toFixed(1)}%, I/O Wait ${Number(bd.iowait ?? 0).toFixed(1)}%, Idle ${Number(bd.idle ?? 0).toFixed(1)}%${coreCount > 0 ? ` (${coreCount} cores)` : ""}`
     : coreCount > 0
@@ -3811,7 +3864,7 @@ async function copySnapshotSummaryToClipboard() {
     snap.metric_value ? `- **Trigger Metric**: ${snap.metric_value}` : null,
     ``,
     `### System Telemetry`,
-    `- **Load Average (1m, 5m, 15m)**: ${loadStr}`,
+    `- **Load Average (1m, 5m, 15m)**: ${loadStr}${loadPctSuffix}`,
     `- **CPU Utilization**: ${Number(metrics.cpu_percent ?? 0).toFixed(1)}%`,
     cpuBreakdownLine,
     `- **Memory**: ${Number(mem.percent ?? 0).toFixed(1)}% (${mem.total ? `${formatBytes(mem.used || 0)} / ${formatBytes(mem.total)}` : "N/A"})`,
@@ -5852,8 +5905,11 @@ function openAuthOverlay({ setupRequired = false, googleClientId = "" } = {}) {
   }
 }
 
-function onAuthenticatedSuccess(username) {
+function onAuthenticatedSuccess(username, authData = null) {
   isAuthenticated = true;
+  if (authData && typeof authData === "object") {
+    currentAuthStatus = { ...(currentAuthStatus || {}), ...authData };
+  }
   const viewLogin = document.getElementById("view-login");
   const appShell = document.getElementById("app-shell");
   const overlay = document.getElementById("auth-overlay");
@@ -5878,6 +5934,14 @@ function onAuthenticatedSuccess(username) {
   fetchContainerRegistries();
   fetchSystemDependencies({ silent: true });
   fetchPrivilegeStatus();
+  if (!authData || authData.can_migrate === undefined) {
+    refreshAuthStatusMetadata();
+  } else {
+    renderLinuxAccountMigrationCard(currentAuthStatus);
+    if (currentAuthStatus?.can_migrate) {
+      fetchEligibleLinuxUsers();
+    }
+  }
   fetchPackageUpdates();
   fetchInstalledPackages("", 1);
   fetchSystemUsers();
@@ -5894,11 +5958,30 @@ function onAuthenticatedSuccess(username) {
   startSystemUpdatePolling();
 }
 
+async function refreshAuthStatusMetadata() {
+  try {
+    const resp = await apiFetch("/api/auth/status");
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    currentAuthStatus = data;
+    renderLinuxAccountMigrationCard(data);
+    if (data?.can_migrate) {
+      fetchEligibleLinuxUsers();
+    }
+    return data;
+  } catch (err) {
+    console.debug("Failed to refresh auth status metadata:", err);
+    return null;
+  }
+}
+
 async function handleUnauthorized() {
   if (privilegeCountdownTimer) {
     window.clearInterval(privilegeCountdownTimer);
     privilegeCountdownTimer = null;
   }
+  currentAuthStatus = null;
+  eligibleLinuxUsers = [];
   privilegeStatus = null;
   pendingPrivilegedRetry = null;
   setStoredToken("");
@@ -5915,6 +5998,7 @@ async function checkAuthStatus() {
       throw new Error(`Auth check failed with HTTP ${resp.status}`);
     }
     const data = await resp.json();
+    currentAuthStatus = data;
 
     if (data.setup_required) {
       openAuthOverlay({
@@ -5932,7 +6016,7 @@ async function checkAuthStatus() {
       return;
     }
 
-    onAuthenticatedSuccess(data.username || "admin");
+    onAuthenticatedSuccess(data.username || "admin", data);
   } catch (err) {
     console.error("Failed to check auth status:", err);
     openAuthOverlay({ setupRequired: false });
@@ -5966,7 +6050,7 @@ async function handleSetupSubmit(event) {
     if (data.token) {
       setStoredToken(data.token);
     }
-    onAuthenticatedSuccess(data.username || username);
+    onAuthenticatedSuccess(data.username || username, data);
   } catch (err) {
     showAuthError(err instanceof Error ? err.message : String(err));
   }
@@ -5997,7 +6081,7 @@ async function handleLoginSubmit(event) {
     if (data.token) {
       setStoredToken(data.token);
     }
-    onAuthenticatedSuccess(data.username || username);
+    onAuthenticatedSuccess(data.username || username, data);
   } catch (err) {
     showAuthError(err instanceof Error ? err.message : String(err));
   }
@@ -6957,13 +7041,36 @@ function renderPrivilegeStatus(status = privilegeStatus) {
   const btn = document.getElementById("btn-privilege-status");
   const labelEl = document.getElementById("nav-privilege-label");
   const userInfoEl = document.getElementById("sudo-modal-user-info");
+  const reasonEl = document.getElementById("sudo-modal-reason");
   const dropBtn = document.getElementById("btn-drop-sudo-privileges");
   const submitBtn = document.getElementById("btn-submit-sudo-elevate");
+  const usernameGroup = document.getElementById("sudo-username-group");
+  const usernameInput = document.getElementById("sudo-username-input");
   const passwordGroup = document.getElementById("sudo-password-group");
   const ttlGroup = document.getElementById("sudo-ttl-group");
 
+  const authCtx = typeof currentAuthStatus !== "undefined" ? currentAuthStatus : null;
   const mode = (status && status.mode) || "readonly";
   const user = (status && status.user) || "host";
+  const authSource = (status && status.auth_source) || (authCtx && authCtx.auth_source) || "local";
+  const linuxUser =
+    (status && (status.linux_username || status.effective_admin_user)) ||
+    (authCtx && authCtx.linux_username) ||
+    "";
+  const hostGroups = Array.isArray(status?.host_groups)
+    ? status.host_groups
+    : Array.isArray(status?.groups)
+      ? status.groups
+      : Array.isArray(authCtx?.host_groups)
+        ? authCtx.host_groups
+        : [];
+  const canElevate =
+    status?.can_elevate !== undefined
+      ? Boolean(status.can_elevate)
+      : authSource === "system"
+        ? Boolean(status?.is_sudoer)
+        : status?.sudo_available !== false;
+  const isReadOnlyLinuxUser = authSource === "system" && !canElevate;
   const remLabel = formatPrivilegeRemaining(status?.remaining_seconds);
   const sudoAvailable = status?.sudo_available !== false;
 
@@ -6996,7 +7103,9 @@ function renderPrivilegeStatus(status = privilegeStatus) {
       btn.classList.add("priv-readonly");
       btn.setAttribute(
         "title",
-        "Read-Only session. Click to unlock temporary administrative sudo access."
+        isReadOnlyLinuxUser
+          ? `Read-Only session (${linuxUser || user} is not in the host sudo group).`
+          : "Read-Only session. Click to unlock temporary administrative sudo access."
       );
       if (labelEl) labelEl.textContent = "Read-Only";
       if (iconSvg) {
@@ -7006,16 +7115,33 @@ function renderPrivilegeStatus(status = privilegeStatus) {
     }
   }
 
+  if (usernameInput && !usernameInput.value && linuxUser) {
+    usernameInput.value = linuxUser;
+  }
+
   if (userInfoEl) {
-    const safeUser = escapeHtml(user);
+    const safeDisplayUser = escapeHtml(linuxUser || user);
+    const groupsText = hostGroups.length > 0 ? escapeHtml(hostGroups.join(", ")) : "";
     if (mode === "root") {
-      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeUser}</strong></span><span class="sudo-mode-text priv-root">Root (Full Access)</span>`;
+      userInfoEl.innerHTML = `<span>Host user: <strong class="mono-text">${safeDisplayUser}</strong></span><span class="sudo-mode-text priv-root">Root (Full Access)</span>`;
     } else if (mode === "sudo") {
-      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeUser}</strong></span><span class="sudo-mode-text priv-sudo">Admin Elevated · ${escapeHtml(remLabel)} remaining</span>`;
+      const groupsPart = groupsText ? ` · groups: <span class="mono-text">${groupsText}</span>` : "";
+      userInfoEl.innerHTML = `<span>Host user: <strong class="mono-text">${safeDisplayUser}</strong>${groupsPart}</span><span class="sudo-mode-text priv-sudo">Admin Elevated · ${escapeHtml(remLabel)} remaining</span>`;
+    } else if (isReadOnlyLinuxUser) {
+      userInfoEl.innerHTML = `<span>Standard Linux user: <strong class="mono-text">${safeDisplayUser}</strong> · not in sudo group</span><span class="sudo-mode-text priv-readonly">Read-Only</span>`;
+    } else if (linuxUser) {
+      const groupsPart = groupsText ? ` · groups: <span class="mono-text">${groupsText}</span>` : "";
+      const sudoHint = sudoAvailable ? "Read-Only (sudo available)" : "Read-Only (sudo unavailable)";
+      userInfoEl.innerHTML = `<span>Host user: <strong class="mono-text">${safeDisplayUser}</strong>${groupsPart}</span><span class="sudo-mode-text priv-readonly">${escapeHtml(sudoHint)}</span>`;
     } else {
       const sudoHint = sudoAvailable ? "Read-Only (sudo available)" : "Read-Only (sudo unavailable)";
-      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeUser}</strong></span><span class="sudo-mode-text priv-readonly">${escapeHtml(sudoHint)}</span>`;
+      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeDisplayUser}</strong></span><span class="sudo-mode-text priv-readonly">${escapeHtml(sudoHint)}</span>`;
     }
+  }
+
+  if (reasonEl && isReadOnlyLinuxUser && reasonEl.classList.contains("hidden")) {
+    reasonEl.textContent = `Account "${linuxUser || user}" is a standard Linux user (not in the sudo group). Administrative elevation is disabled in Read-Only mode.`;
+    reasonEl.classList.remove("hidden");
   }
 
   if (dropBtn) {
@@ -7023,11 +7149,12 @@ function renderPrivilegeStatus(status = privilegeStatus) {
   }
 
   const isRoot = mode === "root";
+  if (usernameGroup) usernameGroup.classList.toggle("hidden", isRoot);
   if (passwordGroup) passwordGroup.classList.toggle("hidden", isRoot);
   if (ttlGroup) ttlGroup.classList.toggle("hidden", isRoot);
   if (submitBtn) {
     submitBtn.classList.toggle("hidden", isRoot);
-    submitBtn.disabled = !sudoAvailable && !isRoot;
+    submitBtn.disabled = (!sudoAvailable || isReadOnlyLinuxUser) && !isRoot;
   }
 }
 
@@ -7057,8 +7184,23 @@ function openSudoElevateModal(reason = "", retryCallback = null) {
   pendingPrivilegedRetry = typeof retryCallback === "function" ? retryCallback : null;
   setSudoModalFeedback("");
 
+  const authCtx = typeof currentAuthStatus !== "undefined" ? currentAuthStatus : null;
+  const usernameInput = document.getElementById("sudo-username-input");
+  const mappedUser =
+    privilegeStatus?.linux_username ||
+    privilegeStatus?.effective_admin_user ||
+    authCtx?.linux_username ||
+    "";
+  if (usernameInput && mappedUser) {
+    usernameInput.value = mappedUser;
+  }
+
   const pwdInput = document.getElementById("sudo-password-input");
   if (pwdInput) pwdInput.value = "";
+
+  const isReadOnlyLinuxUser =
+    ((privilegeStatus && privilegeStatus.auth_source) || authCtx?.auth_source) === "system" &&
+    privilegeStatus?.can_elevate === false;
 
   const reasonEl = document.getElementById("sudo-modal-reason");
   if (reasonEl) {
@@ -7069,6 +7211,9 @@ function openSudoElevateModal(reason = "", retryCallback = null) {
     } else if (privilegeStatus?.mode === "root") {
       reasonEl.textContent =
         "Vigil is currently running as root. For least-privilege hardening, consider running Vigil under a non-root service user with sudo.";
+      reasonEl.classList.remove("hidden");
+    } else if (isReadOnlyLinuxUser) {
+      reasonEl.textContent = `Account "${mappedUser || privilegeStatus?.user || "user"}" is a standard Linux user (not in the sudo group). Administrative elevation is disabled in Read-Only mode.`;
       reasonEl.classList.remove("hidden");
     } else {
       reasonEl.classList.add("hidden");
@@ -7081,7 +7226,7 @@ function openSudoElevateModal(reason = "", retryCallback = null) {
   }
 
   modal.classList.remove("hidden");
-  if (privilegeStatus?.mode !== "root") {
+  if (privilegeStatus?.mode !== "root" && !isReadOnlyLinuxUser) {
     window.setTimeout(() => pwdInput?.focus(), 40);
   }
 }
@@ -7099,10 +7244,12 @@ function closeSudoElevateModal({ clearRetry = true } = {}) {
 
 async function handleSubmitSudoElevate(e) {
   if (e) e.preventDefault();
+  const usernameInput = document.getElementById("sudo-username-input");
   const pwdInput = document.getElementById("sudo-password-input");
   const ttlSelect = document.getElementById("sudo-ttl-select");
   const submitBtn = document.getElementById("btn-submit-sudo-elevate");
 
+  const linuxUsername = (usernameInput?.value || "").trim();
   const password = pwdInput?.value || "";
   const ttlMinutes = parseInt(ttlSelect?.value || "15", 10) || 15;
 
@@ -7119,11 +7266,16 @@ async function handleSubmitSudoElevate(e) {
     submitBtn.textContent = "Unlocking...";
   }
 
+  const payload = { password, ttl_minutes: ttlMinutes };
+  if (linuxUsername) {
+    payload.linux_username = linuxUsername;
+  }
+
   try {
     const resp = await apiFetch("/api/system/privileges/elevate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password, ttl_minutes: ttlMinutes }),
+      body: JSON.stringify(payload),
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -9507,6 +9659,168 @@ function renderSystemUsers(data) {
       if (username) handleDeleteUser(username);
     });
   });
+}
+
+/* =========================================================================
+ * Host Linux Account Migration & PAM Binding (#linux-account-migration-card)
+ * ========================================================================= */
+
+function setMigrateLinuxFeedback(message, type = "error") {
+  const el = document.getElementById("migrate-linux-feedback");
+  if (!el) return;
+  const text = String(message || "").trim();
+  if (!text) {
+    el.textContent = "";
+    el.className = "auth-alert hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `auth-alert ${type === "success" ? "feedback-success" : "feedback-error"}`;
+  el.classList.remove("hidden");
+}
+
+function renderLinuxAccountMigrationCard(authStatus = null) {
+  const authCtx = authStatus || (typeof currentAuthStatus !== "undefined" ? currentAuthStatus : null);
+  const card = document.getElementById("linux-account-migration-card");
+  const banner = document.getElementById("linux-account-linked-banner");
+  const bannerText = document.getElementById("linux-account-linked-text");
+  if (!card && !banner) return;
+
+  if (!authCtx || typeof authCtx !== "object") {
+    card?.classList.add("hidden");
+    banner?.classList.add("hidden");
+    return;
+  }
+
+  const isSystem = authCtx.auth_source === "system" || (Boolean(authCtx.linux_username) && !authCtx.can_migrate);
+  if (isSystem) {
+    card?.classList.add("hidden");
+    if (banner) {
+      banner.classList.remove("hidden");
+    }
+    if (bannerText) {
+      const linuxUser = escapeHtml(authCtx.linux_username || authCtx.username || "");
+      const accessLabel = authCtx.is_sudoer ? "sudo access" : "read-only";
+      bannerText.innerHTML = `Linked to host Linux user <strong class="mono-text">${linuxUser}</strong> · <span class="${authCtx.is_sudoer ? "linux-access-sudo" : "linux-access-readonly"}">${accessLabel}</span>`;
+    }
+    return;
+  }
+
+  banner?.classList.add("hidden");
+  if (authCtx.can_migrate) {
+    card?.classList.remove("hidden");
+  } else {
+    card?.classList.add("hidden");
+  }
+}
+
+async function fetchEligibleLinuxUsers() {
+  const selectEl = document.getElementById("migrate-linux-user-select");
+  try {
+    const resp = await apiFetch("/api/auth/linux-users");
+    if (!resp.ok) return [];
+    const data = await resp.json().catch(() => ({}));
+    const users = Array.isArray(data.users) ? data.users : [];
+    eligibleLinuxUsers = users;
+
+    if (selectEl) {
+      if (users.length === 0) {
+        selectEl.innerHTML = `<option value="">No eligible local Linux users found</option>`;
+      } else {
+        selectEl.innerHTML = users
+          .map((u) => {
+            const uname = escapeHtml(u.username || "");
+            const roleLabel = u.is_sudoer ? "sudo" : "read-only";
+            return `<option value="${uname}">${uname} (${roleLabel})</option>`;
+          })
+          .join("");
+      }
+    }
+    return users;
+  } catch (err) {
+    console.debug("Failed to fetch eligible Linux users:", err);
+    return [];
+  }
+}
+
+async function handleMigrateLinuxAccount(e) {
+  if (e) e.preventDefault();
+  const selectEl = document.getElementById("migrate-linux-user-select");
+  const pwdInput = document.getElementById("migrate-linux-password");
+  const removeLocalCb = document.getElementById("migrate-remove-local-pw");
+  const submitBtn = document.getElementById("btn-migrate-linux-account");
+
+  const linuxUsername = (selectEl?.value || "").trim();
+  const password = pwdInput?.value || "";
+  const removeLocalPassword = Boolean(removeLocalCb?.checked);
+
+  if (!linuxUsername) {
+    setMigrateLinuxFeedback("Please select a host Linux user account.", "error");
+    return;
+  }
+  if (!password) {
+    setMigrateLinuxFeedback("Please enter the Linux account password to verify ownership.", "error");
+    pwdInput?.focus();
+    return;
+  }
+
+  setMigrateLinuxFeedback("");
+  const origText = submitBtn ? submitBtn.textContent : "Migrate to Linux Account";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Migrating...";
+  }
+
+  try {
+    const resp = await apiFetch("/api/auth/migrate-linux-account", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        linux_username: linuxUsername,
+        password,
+        remove_local_password: removeLocalPassword,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.migrated) {
+      setMigrateLinuxFeedback(data.detail || data.message || "Failed to migrate to Linux account.", "error");
+      return;
+    }
+
+    currentAuthStatus = {
+      ...(currentAuthStatus || {}),
+      username: data.username || linuxUsername,
+      linux_username: data.linux_username || linuxUsername,
+      auth_source: data.auth_source || "system",
+      is_sudoer: Boolean(data.is_sudoer),
+      host_groups: Array.isArray(data.groups) ? data.groups : [],
+      can_migrate: false,
+    };
+
+    const usernameEl = document.getElementById("auth-username");
+    if (usernameEl && currentAuthStatus.username) {
+      usernameEl.textContent = currentAuthStatus.username;
+    }
+
+    renderLinuxAccountMigrationCard(currentAuthStatus);
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Linux Account Linked",
+        message: `Account migrated to host Linux user ${currentAuthStatus.linux_username}.`,
+        type: "success",
+      });
+    }
+
+    await Promise.allSettled([refreshAuthStatusMetadata(), fetchPrivilegeStatus()]);
+  } catch (err) {
+    setMigrateLinuxFeedback(err?.message || "Failed to migrate to Linux account.", "error");
+  } finally {
+    if (pwdInput) pwdInput.value = "";
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText || "Migrate to Linux Account";
+    }
+  }
 }
 
 async function fetchSystemGroups() {
@@ -20794,6 +21108,10 @@ function initDashboard() {
   document
     .getElementById("sudo-elevate-form")
     ?.addEventListener("submit", handleSubmitSudoElevate);
+
+  document
+    .getElementById("linux-account-migration-form")
+    ?.addEventListener("submit", handleMigrateLinuxAccount);
 
   const sudoModal = document.getElementById("modal-sudo-elevate");
   sudoModal?.addEventListener("click", (e) => {

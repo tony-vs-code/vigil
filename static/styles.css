@@ -10458,6 +10458,106 @@ hr.overview-flow-divider {
   border: none;
 }
 
+/* =========================================================================
+ * Linux Account Auth Hint, Migration Card, & Forensic Normalized CPU
+ * ========================================================================= */
+
+.auth-linux-hint {
+  margin: 10px 0 0 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.auth-linux-hint code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--accent-primary);
+  background: rgba(56, 189, 248, 0.08);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.linux-linked-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(15, 23, 42, 0.45);
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+}
+
+.linux-linked-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.linux-linked-info svg {
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.linux-access-sudo {
+  color: #34d399;
+  font-weight: 600;
+}
+
+.linux-access-readonly {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.linux-migration-card {
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-subtle);
+  box-shadow: none;
+}
+
+.linux-migration-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.linux-migration-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.linux-migration-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 6px;
+}
+
+.forensic-load-sub {
+  font-size: 0.76rem;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.snapshot-cpu-cores {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .linux-migration-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
 
 
 

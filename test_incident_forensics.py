@@ -367,6 +367,7 @@ class IncidentForensicsEngineTests(unittest.TestCase):
                 "thresholds": {
                     "enabled": True,
                     "cpu_percent": 80.0,
+                    "cpu_sustained_samples": 1,
                     "ram_percent": 80.0,
                     "disk_percent": 80.0,
                     "raid_degraded": True,
@@ -390,6 +391,7 @@ class IncidentForensicsEngineTests(unittest.TestCase):
             patch("psutil.process_iter", return_value=procs),
             patch("psutil.virtual_memory", return_value=mock_vm),
             patch("psutil.cpu_percent", side_effect=fake_cpu_percent),
+            patch("psutil.cpu_count", return_value=2),
             patch.object(
                 main,
                 "get_disk_usage_statvfs",
@@ -431,7 +433,7 @@ class IncidentForensicsEngineTests(unittest.TestCase):
                 if f["name"] == "Top Contributing Processes"
             )
             if alert["metric"] == "cpu":
-                self.assertIn("1. `ffmpeg` [PID 1234] — 82.1% CPU", proc_field["value"])
+                self.assertIn("1. `ffmpeg` [PID 1234] — 41.0% (0.8 / 2 cores)", proc_field["value"])
             if alert["metric"] == "ram":
                 self.assertIn("1. `python3` [PID 5678] — 55.0% RAM", proc_field["value"])
 

@@ -16,11 +16,15 @@ import os
 import platform
 try:
     import grp
+    import pty
     import pwd
 except ImportError:  # pragma: no cover - non-POSIX fallback
     grp = None  # type: ignore
+    pty = None  # type: ignore
     pwd = None  # type: ignore
 import secrets
+import select
+import shlex
 import shutil
 import socket
 import ssl
@@ -516,13 +520,29 @@ def _connect_state_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS users "
         "(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, "
         "password_hash TEXT NOT NULL, salt TEXT NOT NULL, "
-        "email TEXT DEFAULT '', created_at REAL NOT NULL)"
+        "email TEXT DEFAULT '', created_at REAL NOT NULL, "
+        "auth_source TEXT DEFAULT 'local', linux_username TEXT DEFAULT '')"
     )
+    user_cols = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+    for col_name, col_def in (
+        ("auth_source", "TEXT DEFAULT 'local'"),
+        ("linux_username", "TEXT DEFAULT ''"),
+    ):
+        if col_name not in user_cols:
+            connection.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS sessions "
         "(token TEXT PRIMARY KEY, username TEXT NOT NULL, "
-        "created_at REAL NOT NULL, expires_at REAL NOT NULL)"
+        "created_at REAL NOT NULL, expires_at REAL NOT NULL, "
+        "auth_source TEXT DEFAULT 'local', linux_username TEXT DEFAULT '')"
     )
+    session_cols = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
+    for col_name, col_def in (
+        ("auth_source", "TEXT DEFAULT 'local'"),
+        ("linux_username", "TEXT DEFAULT ''"),
+    ):
+        if col_name not in session_cols:
+            connection.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS app_settings "
         "(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL)"
@@ -732,6 +752,22 @@ def init_db(
                 conn.execute(
                     f"ALTER TABLE notification_history ADD COLUMN {col_name} {col_def}"
                 )
+        user_cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+        if user_cols:
+            for col_name, col_def in (
+                ("auth_source", "TEXT DEFAULT 'local'"),
+                ("linux_username", "TEXT DEFAULT ''"),
+            ):
+                if col_name not in user_cols:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+        session_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if session_cols:
+            for col_name, col_def in (
+                ("auth_source", "TEXT DEFAULT 'local'"),
+                ("linux_username", "TEXT DEFAULT ''"),
+            ):
+                if col_name not in session_cols:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS container_registries ("
             "id TEXT PRIMARY KEY, "
@@ -978,16 +1014,265 @@ def get_or_create_google_user(email: str) -> str:
         connection.close()
 
 
-def create_session(username: str) -> str:
+_LINUX_USERNAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$")
+
+
+def get_host_linux_user_info(username: str) -> Optional[dict[str, Any]]:
+    """Inspect a host Linux user account via /etc/passwd and /etc/group (world-readable)."""
+    clean_name = str(username or "").strip()
+    if not clean_name or pwd is None:
+        return None
+    try:
+        pw = pwd.getpwnam(clean_name)
+    except KeyError:
+        return None
+    except Exception:
+        return None
+
+    uid = int(pw.pw_uid)
+    gid = int(pw.pw_gid)
+    home = str(pw.pw_dir or "")
+    shell = str(pw.pw_shell or "")
+
+    groups: list[str] = []
+    if grp is not None:
+        try:
+            primary_name = grp.getgrgid(gid).gr_name
+            groups.append(primary_name)
+        except KeyError:
+            groups.append(str(gid))
+        try:
+            for g in grp.getgrall():
+                if clean_name in g.gr_mem and g.gr_name not in groups:
+                    groups.append(g.gr_name)
+        except Exception:
+            pass
+
+    is_sudoer = (uid == 0) or bool({"sudo", "wheel"} & set(groups))
+    is_login_allowed = (
+        (uid == 0 or uid >= 1000)
+        and bool(shell)
+        and not shell.endswith(("/nologin", "/false"))
+    )
+    return {
+        "username": pw.pw_name,
+        "uid": uid,
+        "gid": gid,
+        "home": home,
+        "shell": shell,
+        "groups": groups,
+        "is_sudoer": is_sudoer,
+        "is_login_allowed": is_login_allowed,
+    }
+
+
+def list_eligible_linux_login_users() -> list[dict[str, Any]]:
+    """List human Linux accounts (uid >= 1000 with interactive login shell, excluding nobody)."""
+    if pwd is None:
+        return []
+
+    group_members_by_gid: dict[int, str] = {}
+    extra_groups_by_user: dict[str, list[str]] = {}
+    if grp is not None:
+        try:
+            for g in grp.getgrall():
+                group_members_by_gid[int(g.gr_gid)] = g.gr_name
+                for member in g.gr_mem:
+                    extra_groups_by_user.setdefault(member, []).append(g.gr_name)
+        except Exception:
+            pass
+
+    users: list[dict[str, Any]] = []
+    try:
+        all_pw = pwd.getpwall()
+    except Exception:
+        return []
+
+    for pw in all_pw:
+        uid = int(pw.pw_uid)
+        uname = str(pw.pw_name or "")
+        shell = str(pw.pw_shell or "")
+        if uid < 1000 or uname == "nobody":
+            continue
+        if not shell or shell.endswith(("/nologin", "/false")):
+            continue
+        groups: list[str] = []
+        primary = group_members_by_gid.get(int(pw.pw_gid))
+        if primary:
+            groups.append(primary)
+        for gname in extra_groups_by_user.get(uname, []):
+            if gname not in groups:
+                groups.append(gname)
+        is_sudoer = bool({"sudo", "wheel"} & set(groups))
+        users.append(
+            {
+                "username": uname,
+                "uid": uid,
+                "groups": groups,
+                "is_sudoer": is_sudoer,
+            }
+        )
+
+    return sorted(users, key=lambda item: item["username"].lower())
+
+
+def _run_pty_su_command(
+    linux_username: str,
+    password: str,
+    command: str,
+    second_password: Optional[str] = None,
+    timeout: int = 10,
+) -> tuple[int, str]:
+    """Execute a command as a target Linux user via an isolated PTY and su."""
+    clean_user = str(linux_username or "").strip()
+    if not clean_user or not _LINUX_USERNAME_RE.match(clean_user):
+        raise ValueError("Invalid Linux username.")
+    if not password:
+        raise ValueError("Password is required.")
+    if pty is None:
+        raise RuntimeError("PTY support is unavailable on this platform.")
+
+    master_fd, slave_fd = pty.openpty()
+    proc: Optional[subprocess.Popen] = None
+    output_chunks: list[bytes] = []
+    sent_first = False
+    sent_second = second_password is None
+    first_sent_at = 0.0
+    recent_buf = ""
+
+    try:
+        proc = subprocess.Popen(
+            ["su", "-s", "/bin/sh", "-c", command, clean_user],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception:
+        try:
+            os.close(slave_fd)
+        except OSError:
+            pass
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+        raise
+
+    try:
+        os.close(slave_fd)
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + max(1, int(timeout))
+    timed_out = False
+    try:
+        while True:
+            now_m = time.monotonic()
+            if now_m >= deadline:
+                timed_out = True
+                break
+
+            wait_slice = min(0.05, max(0.01, deadline - now_m))
+            try:
+                readable, _, _ = select.select([master_fd], [], [], wait_slice)
+            except (OSError, ValueError):
+                readable = []
+
+            if readable:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    output_chunks.append(chunk)
+                    recent_buf += chunk.decode("utf-8", errors="replace")
+                    if len(recent_buf) > 512:
+                        recent_buf = recent_buf[-512:]
+                    lower_recent = recent_buf.lower()
+                    if not sent_first and "password" in lower_recent:
+                        os.write(master_fd, f"{password}\n".encode("utf-8"))
+                        sent_first = True
+                        first_sent_at = time.monotonic()
+                        recent_buf = ""
+                    elif sent_first and not sent_second and "password" in lower_recent:
+                        os.write(master_fd, f"{second_password}\n".encode("utf-8"))
+                        sent_second = True
+                        recent_buf = ""
+                else:
+                    if proc.poll() is not None:
+                        break
+
+            if sent_first and not sent_second and (time.monotonic() - first_sent_at) >= 0.08:
+                if proc.poll() is None:
+                    try:
+                        os.write(master_fd, f"{second_password}\n".encode("utf-8"))
+                    except OSError:
+                        pass
+                sent_second = True
+
+            if proc.poll() is not None and not readable:
+                break
+
+        if timed_out and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+            return 124, "Authentication timed out."
+
+        rc = proc.wait(timeout=2)
+        raw_out = b"".join(output_chunks).decode("utf-8", errors="replace")
+        return int(rc), raw_out.strip()
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+
+def verify_linux_user_password(username: str, password: str, timeout: int = 10) -> bool:
+    """Verify a local Linux user's password via PAM/su over an isolated PTY."""
+    clean_user = str(username or "").strip()
+    if not clean_user or not password:
+        return False
+    info = get_host_linux_user_info(clean_user)
+    if not info or not info.get("is_login_allowed"):
+        return False
+    try:
+        rc, _ = _run_pty_su_command(clean_user, password, "true", timeout=timeout)
+        return rc == 0
+    except Exception:
+        return False
+
+
+def create_session(
+    username: str,
+    linux_username: Optional[str] = None,
+    auth_source: Optional[str] = None,
+) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
     expires_at = now + SESSION_TTL_SECONDS
     connection = _connect_state_db()
     try:
+        resolved_linux = "" if linux_username is None else str(linux_username).strip()
+        resolved_source = "" if auth_source is None else str(auth_source).strip()
+        if linux_username is None or auth_source is None:
+            row = connection.execute(
+                "SELECT auth_source, linux_username FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+            if row:
+                if auth_source is None:
+                    resolved_source = str(row[0] or "local")
+                if linux_username is None:
+                    resolved_linux = str(row[1] or "")
+        if not resolved_source:
+            resolved_source = "local"
         connection.execute(
-            "INSERT INTO sessions (token, username, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?)",
-            (token, username, now, expires_at),
+            "INSERT INTO sessions (token, username, created_at, expires_at, auth_source, linux_username) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (token, username, now, expires_at, resolved_source, resolved_linux),
         )
         connection.commit()
         return token
@@ -995,25 +1280,186 @@ def create_session(username: str) -> str:
         connection.close()
 
 
-def verify_session(token: Optional[str]) -> Optional[str]:
+def get_session_info(token: Optional[str]) -> Optional[dict[str, Any]]:
     if not token:
         return None
     connection = _connect_state_db()
     try:
         row = connection.execute(
-            "SELECT username, expires_at FROM sessions WHERE token = ?",
+            "SELECT username, linux_username, auth_source, expires_at FROM sessions WHERE token = ?",
             (token,),
         ).fetchone()
         if not row:
             return None
-        username, expires_at = str(row[0]), float(row[1])
+        username = str(row[0])
+        linux_username = str(row[1] or "")
+        auth_source = str(row[2] or "local")
+        expires_at = float(row[3])
         if time.time() >= expires_at:
             connection.execute("DELETE FROM sessions WHERE token = ?", (token,))
             connection.commit()
             return None
-        return username
+        return {
+            "username": username,
+            "linux_username": linux_username,
+            "auth_source": auth_source,
+            "expires_at": expires_at,
+        }
     finally:
         connection.close()
+
+
+def verify_session(token: Optional[str]) -> Optional[str]:
+    info = get_session_info(token)
+    return info["username"] if info else None
+
+
+def get_user_account_info(username: str) -> Optional[dict[str, Any]]:
+    """Retrieve stored Vigil user metadata enriched with host Linux group/sudoer state."""
+    clean_username = str(username or "").strip()
+    if not clean_username:
+        return None
+    connection = _connect_state_db()
+    try:
+        row = connection.execute(
+            "SELECT username, email, created_at, auth_source, linux_username FROM users WHERE username = ?",
+            (clean_username,),
+        ).fetchone()
+        if not row:
+            return None
+        auth_source = str(row[3] or "local")
+        linux_username = str(row[4] or "")
+        host_info = get_host_linux_user_info(linux_username) if linux_username else None
+        return {
+            "username": str(row[0]),
+            "email": str(row[1] or ""),
+            "created_at": float(row[2]),
+            "auth_source": auth_source,
+            "linux_username": linux_username,
+            "is_sudoer": bool(host_info and host_info.get("is_sudoer")),
+            "groups": list(host_info.get("groups", [])) if host_info else [],
+        }
+    finally:
+        connection.close()
+
+
+def ensure_linux_login_user(linux_username: str) -> dict[str, Any]:
+    """Ensure a Vigil user record exists for an authenticated host Linux user."""
+    clean_linux = str(linux_username or "").strip()
+    if not clean_linux:
+        raise ValueError("Linux username is required.")
+    host_info = get_host_linux_user_info(clean_linux)
+    if not host_info or not host_info.get("is_login_allowed"):
+        raise ValueError(f"Linux user '{clean_linux}' is not eligible for login.")
+
+    now = time.time()
+    connection = _connect_state_db()
+    try:
+        row = connection.execute(
+            "SELECT username, email, created_at FROM users WHERE username = ? OR linux_username = ?",
+            (clean_linux, clean_linux),
+        ).fetchone()
+        if row:
+            vigil_username = str(row[0])
+            connection.execute(
+                "UPDATE users SET auth_source = 'system', linux_username = ? WHERE username = ?",
+                (clean_linux, vigil_username),
+            )
+            connection.commit()
+        else:
+            vigil_username = clean_linux
+            disabled_hash = f"!disabled!{secrets.token_hex(32)}"
+            salt_hex = secrets.token_hex(16)
+            connection.execute(
+                "INSERT INTO users (username, password_hash, salt, email, created_at, auth_source, linux_username) "
+                "VALUES (?, ?, ?, '', ?, 'system', ?)",
+                (vigil_username, disabled_hash, salt_hex, now, clean_linux),
+            )
+            connection.commit()
+    finally:
+        connection.close()
+
+    return {
+        "username": vigil_username,
+        "linux_username": clean_linux,
+        "auth_source": "system",
+        "is_sudoer": bool(host_info.get("is_sudoer")),
+        "groups": list(host_info.get("groups", [])),
+    }
+
+
+def migrate_user_to_linux_account(
+    vigil_username: str,
+    linux_username: str,
+    password: str,
+    session_token: Optional[str] = None,
+    remove_local_password: bool = False,
+) -> dict[str, Any]:
+    """Migrate an existing local Vigil account to authenticate against a host Linux account."""
+    clean_vigil = str(vigil_username or "").strip()
+    clean_linux = str(linux_username or "").strip()
+    if not clean_vigil or not clean_linux:
+        raise ValueError("Vigil username and Linux username are required.")
+
+    host_info = get_host_linux_user_info(clean_linux)
+    if not host_info or not host_info.get("is_login_allowed"):
+        raise ValueError(
+            f"Linux user '{clean_linux}' does not exist or is not eligible for interactive login."
+        )
+
+    if not verify_linux_user_password(clean_linux, password):
+        raise PermissionError("Invalid Linux password.")
+
+    connection = _connect_state_db()
+    try:
+        existing = connection.execute(
+            "SELECT id FROM users WHERE username = ?",
+            (clean_vigil,),
+        ).fetchone()
+        if not existing:
+            raise ValueError(f"Vigil user '{clean_vigil}' not found.")
+
+        if remove_local_password:
+            disabled_hash = f"!disabled!{secrets.token_hex(32)}"
+            new_salt = secrets.token_hex(16)
+            connection.execute(
+                "UPDATE users SET auth_source = 'system', linux_username = ?, password_hash = ?, salt = ? WHERE username = ?",
+                (clean_linux, disabled_hash, new_salt, clean_vigil),
+            )
+        else:
+            connection.execute(
+                "UPDATE users SET auth_source = 'system', linux_username = ? WHERE username = ?",
+                (clean_linux, clean_vigil),
+            )
+
+        if session_token:
+            connection.execute(
+                "UPDATE sessions SET auth_source = 'system', linux_username = ? WHERE token = ?",
+                (clean_linux, session_token),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    record_audit_event(
+        "auth.account.migrated",
+        f"Migrated Vigil user '{clean_vigil}' to Linux account '{clean_linux}'",
+        actor=clean_vigil,
+        severity="info",
+        metadata={
+            "vigil_username": clean_vigil,
+            "linux_username": clean_linux,
+            "remove_local_password": bool(remove_local_password),
+        },
+    )
+    return {
+        "migrated": True,
+        "username": clean_vigil,
+        "linux_username": clean_linux,
+        "auth_source": "system",
+        "is_sudoer": bool(host_info.get("is_sudoer")),
+        "groups": list(host_info.get("groups", [])),
+    }
 
 
 def delete_session(token: Optional[str]) -> None:
@@ -1230,6 +1676,7 @@ DEFAULT_NOTIFICATION_CENTER_CONFIG: dict[str, Any] = {
         "enabled": True,
         "ram_percent": 90.0,
         "cpu_percent": 90.0,
+        "cpu_sustained_samples": 3,
         "disk_percent": 85.0,
         "raid_degraded": True,
         "smart_failure": True,
@@ -1455,7 +1902,18 @@ def get_current_version_info() -> dict[str, str]:
             .strip()
         )
     except (CalledProcessError, FileNotFoundError, OSError):
-        pass
+        try:
+            commit = (
+                check_output(
+                    ["git", "-c", f"safe.directory={REPO_DIR}", "rev-parse", "--short", "HEAD"],
+                    cwd=str(REPO_DIR),
+                    stderr=STDOUT,
+                )
+                .decode()
+                .strip()
+            )
+        except (CalledProcessError, FileNotFoundError, OSError):
+            pass
 
     return {
         "version": version,
@@ -1501,11 +1959,46 @@ def strip_emojis(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _fetch_latest_github_release(
+    repo: str = "tony-vs-code/vigil", timeout: float = 6.0
+) -> Optional[dict[str, Any]]:
+    """Fetch latest GitHub release metadata via HTTPS without requiring local git write/ownership access."""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Vigil-Updater",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        tag_name = str(data.get("tag_name") or "").strip()
+        if not tag_name:
+            return None
+        target_commit = str(data.get("target_commitish") or "").strip()
+        return {
+            "tag": tag_name,
+            "version": tag_name.lstrip("vV"),
+            "release_notes": str(data.get("body") or "").strip(),
+            "commit": target_commit[:7] if target_commit else "",
+            "html_url": str(data.get("html_url") or "").strip(),
+        }
+    except Exception as exc:
+        logging.debug(f"GitHub release check failed for {repo}: {exc}")
+        return None
+
+
 def check_for_release_update() -> dict[str, Any]:
     current = get_current_version_info()
     current_version = current["version"]
     current_commit = current["commit"]
 
+    git_fetch_failed = False
     try:
         check_output(
             ["git", "fetch", "origin", "--tags"],
@@ -1513,6 +2006,7 @@ def check_for_release_update() -> dict[str, Any]:
             stderr=STDOUT,
         )
     except (CalledProcessError, FileNotFoundError, OSError) as e:
+        git_fetch_failed = True
         logging.warning(f"Could not fetch tags from origin: {e}")
 
     tags: list[str] = []
@@ -1528,7 +2022,46 @@ def check_for_release_update() -> dict[str, Any]:
         )
         tags = [t.strip() for t in raw_tags if t.strip()]
     except (CalledProcessError, FileNotFoundError, OSError):
-        tags = []
+        try:
+            raw_tags = (
+                check_output(
+                    ["git", "-c", f"safe.directory={REPO_DIR}", "tag", "-l", "v*"],
+                    cwd=str(REPO_DIR),
+                    stderr=STDOUT,
+                )
+                .decode()
+                .splitlines()
+            )
+            tags = [t.strip() for t in raw_tags if t.strip()]
+        except (CalledProcessError, FileNotFoundError, OSError):
+            tags = []
+
+    if git_fetch_failed:
+        gh_release = _fetch_latest_github_release()
+        if gh_release and gh_release.get("version"):
+            gh_ver = str(gh_release["version"])
+            best_local_ver = (
+                sorted(tags, key=_parse_semver, reverse=True)[0].lstrip("vV")
+                if tags
+                else current_version
+            )
+            if not tags or _parse_semver(gh_ver) >= _parse_semver(best_local_ver):
+                update_available = _parse_semver(gh_ver) > _parse_semver(current_version)
+                latest_commit = str(gh_release.get("commit") or current_commit)
+                release_notes = (
+                    strip_emojis(str(gh_release.get("release_notes") or ""))
+                    if update_available
+                    else ""
+                )
+                return {
+                    "current_version": current_version,
+                    "current_commit": current_commit,
+                    "latest_version": gh_ver,
+                    "latest_commit": latest_commit,
+                    "update_available": update_available,
+                    "changelog": "",
+                    "release_notes": release_notes,
+                }
 
     if not tags:
         return {
@@ -2052,6 +2585,7 @@ def _collect_top_processes(
                 "user": user,
                 "cpu_percent": cpu_pct,
                 "cpu_percent_normalized": round(cpu_pct / max(1, core_count), 2),
+                "cores_used": round(cpu_pct / 100.0, 1),
                 "memory_percent": mem_pct,
                 "memory_mb": memory_mb,
                 "cmdline": cmdline or name,
@@ -2082,6 +2616,7 @@ def _collect_top_processes(
                 collected[idx]["cpu_percent_normalized"] = round(
                     cpu_val / max(1, core_count), 2
                 )
+                collected[idx]["cores_used"] = round(cpu_val / 100.0, 1)
             except (
                 psutil.NoSuchProcess,
                 psutil.AccessDenied,
@@ -2390,6 +2925,19 @@ def _format_forensic_processes_field(
     if not top_processes:
         return None
     evt = str(event_type or "").lower()
+
+    core_count = 0
+    if isinstance(system_metrics, dict):
+        core_count = int(_safe_num(system_metrics.get("core_count"), 0))
+        if core_count <= 0 and isinstance(system_metrics.get("cpu_cores"), list):
+            core_count = len(system_metrics["cpu_cores"])
+    if core_count <= 0:
+        try:
+            core_count = int(_safe_num(psutil.cpu_count(logical=True), 1))
+        except Exception:
+            core_count = 1
+    core_count = max(1, core_count)
+
     lines: list[str] = []
     for idx, proc in enumerate(top_processes[:limit], start=1):
         name = proc.get("name") or "unknown"
@@ -2401,10 +2949,23 @@ def _format_forensic_processes_field(
         else:
             cpu_pct = float(proc.get("cpu_percent") or 0.0)
             status_str = str(proc.get("status") or "").strip()
-            if cpu_pct == 0.0 and status_str:
-                metric_label = f"{cpu_pct:.1f}% CPU ({status_str})"
+            if cpu_pct == 0.0:
+                if status_str:
+                    metric_label = f"{cpu_pct:.1f}% CPU ({status_str})"
+                else:
+                    metric_label = f"{cpu_pct:.1f}% CPU"
             else:
-                metric_label = f"{cpu_pct:.1f}% CPU"
+                norm_val = proc.get("cpu_percent_normalized")
+                if norm_val is None or _is_mock_object(norm_val):
+                    norm_pct = round(cpu_pct / max(1, core_count), 1)
+                else:
+                    norm_pct = round(float(norm_val), 1)
+                cores_used_val = proc.get("cores_used")
+                if cores_used_val is None or _is_mock_object(cores_used_val):
+                    cores_used = round(cpu_pct / 100.0, 1)
+                else:
+                    cores_used = round(float(cores_used_val), 1)
+                metric_label = f"{norm_pct:.1f}% ({cores_used:.1f} / {core_count} cores)"
         lines.append(f"{idx}. `{name}` [PID {pid}] — {metric_label}")
     if not lines:
         return None
@@ -3290,6 +3851,15 @@ def update_notification_center_config(updates: dict[str, Any]) -> dict[str, Any]
         if "disk_temp_nvme" in in_t:
             current["thresholds"]["disk_temp_nvme"] = float(in_t["disk_temp_nvme"])
         current["thresholds"].update(in_t)
+        if "cpu_sustained_samples" in current["thresholds"]:
+            try:
+                current["thresholds"]["cpu_sustained_samples"] = max(
+                    1, min(60, int(current["thresholds"]["cpu_sustained_samples"]))
+                )
+            except (TypeError, ValueError):
+                current["thresholds"]["cpu_sustained_samples"] = 3
+        if "cpu_sustained_samples" in in_t or "cpu_percent" in in_t or "cpu" in in_t:
+            reset_cpu_breach_streak()
 
     json_val = json.dumps(current)
     now = time.time()
@@ -3789,6 +4359,15 @@ def _attach_forensic_snapshot_to_alert(
         return None
 
 
+_cpu_threshold_breach_streak: int = 0
+
+
+def reset_cpu_breach_streak() -> None:
+    """Reset the consecutive high-CPU breach counter."""
+    global _cpu_threshold_breach_streak
+    _cpu_threshold_breach_streak = 0
+
+
 async def evaluate_threshold_alerts(
     now: Optional[float] = None,
 ) -> list[dict[str, Any]]:
@@ -3871,57 +4450,78 @@ async def evaluate_threshold_alerts(
             logging.debug(f"RAM threshold check error: {exc}")
 
     # CPU
+    global _cpu_threshold_breach_streak
     cpu_limit = thresholds.get("cpu_percent")
     if cpu_limit is not None and float(cpu_limit) > 0:
         try:
             cpu_pct = psutil.cpu_percent(interval=None)
+            required_samples = max(1, int(thresholds.get("cpu_sustained_samples", 3) or 3))
             if cpu_pct >= float(cpu_limit):
-                key = "cpu"
-                entry = get_notification_state_entry(f"threshold_{key}")
-                in_cooldown = entry is not None and current_time < entry[1]
-                if not in_cooldown:
-                    cpu_val = float(cpu_pct)
-                    is_critical = cpu_val >= 90.0 or cpu_val >= float(cpu_limit) + 15.0
-                    color = 0xEF4444 if is_critical else 0xF59E0B
-                    bar = format_progress_bar(cpu_val)
-                    severity = "CRITICAL" if is_critical else "WARNING"
+                _cpu_threshold_breach_streak += 1
+                if _cpu_threshold_breach_streak >= required_samples:
+                    key = "cpu"
+                    entry = get_notification_state_entry(f"threshold_{key}")
+                    in_cooldown = entry is not None and current_time < entry[1]
+                    if not in_cooldown:
+                        cpu_val = float(cpu_pct)
+                        is_critical = cpu_val >= 90.0 or cpu_val >= float(cpu_limit) + 15.0
+                        color = 0xEF4444 if is_critical else 0xF59E0B
+                        bar = format_progress_bar(cpu_val)
+                        severity = "CRITICAL" if is_critical else "WARNING"
 
-                    title = f"Alert: High CPU Usage ({cpu_pct}%)"
-                    msg = f"CPU usage has reached {cpu_pct}%, exceeding threshold of {cpu_limit}%."
-                    embed = {
-                        "title": f"⚠️ [{severity}] High CPU Usage: {cpu_pct}%",
-                        "description": f"CPU load has exceeded the configured threshold of **{cpu_limit}%**.",
-                        "color": color,
-                        "author": author_info,
-                        "footer": footer_info,
-                        "timestamp": iso_timestamp,
-                        "fields": [
-                            {"name": "Current Usage", "value": f"`{bar}` **{cpu_pct}%**", "inline": True},
-                            {"name": "Threshold", "value": f"⚠️ **{cpu_limit}%**", "inline": True},
-                            {"name": "Host", "value": f"`{hostname}`", "inline": True},
-                            {"name": "Timestamp", "value": format_timestamp(current_time), "inline": True},
-                        ],
-                    }
-                    snapshot_id = _attach_forensic_snapshot_to_alert(
-                        embed,
-                        event_type="cpu",
-                        severity=severity,
-                        metric_value=f"{cpu_pct}%",
-                        context={
+                        try:
+                            load_1m = round(float(os.getloadavg()[0]), 2)
+                        except (AttributeError, OSError):
+                            load_1m = 0.0
+                        try:
+                            core_count = max(1, int(_safe_num(psutil.cpu_count(logical=True), 1)))
+                        except Exception:
+                            core_count = 1
+                        load_percent = round((load_1m / max(1, core_count)) * 100.0, 1)
+
+                        title = f"Alert: High CPU Usage ({cpu_pct}%)"
+                        msg = f"CPU usage has reached {cpu_pct}%, exceeding threshold of {cpu_limit}%."
+                        embed = {
+                            "title": f"⚠️ [{severity}] High CPU Usage: {cpu_pct}%",
+                            "description": f"CPU load has exceeded the configured threshold of **{cpu_limit}%**.",
+                            "color": color,
+                            "author": author_info,
+                            "footer": footer_info,
+                            "timestamp": iso_timestamp,
+                            "fields": [
+                                {"name": "Current Usage", "value": f"`{bar}` **{cpu_pct}%**", "inline": True},
+                                {"name": "Threshold", "value": f"⚠️ **{cpu_limit}%**", "inline": True},
+                                {"name": "Load vs. Cores", "value": f"Load **{load_1m:.2f}** / **{core_count}** cores ({load_percent:.0f}%)", "inline": True},
+                                {"name": "Host", "value": f"`{hostname}`", "inline": True},
+                                {"name": "Timestamp", "value": format_timestamp(current_time), "inline": True},
+                            ],
+                        }
+                        snapshot_id = _attach_forensic_snapshot_to_alert(
+                            embed,
+                            event_type="cpu",
+                            severity=severity,
+                            metric_value=f"{cpu_pct}%",
+                            context={
+                                "metric": key,
+                                "threshold_percent": float(cpu_limit),
+                                "percent": cpu_val,
+                                "load_1m": load_1m,
+                                "core_count": core_count,
+                                "load_percent": load_percent,
+                                "sustained_samples": _cpu_threshold_breach_streak,
+                            },
+                            created_at=current_time,
+                        )
+                        alerts.append({
                             "metric": key,
-                            "threshold_percent": float(cpu_limit),
-                            "percent": cpu_val,
-                        },
-                        created_at=current_time,
-                    )
-                    alerts.append({
-                        "metric": key,
-                        "title": title,
-                        "message": msg,
-                        "embed": embed,
-                        "value": str(cpu_pct),
-                        "snapshot_id": snapshot_id,
-                    })
+                            "title": title,
+                            "message": msg,
+                            "embed": embed,
+                            "value": str(cpu_pct),
+                            "snapshot_id": snapshot_id,
+                        })
+            else:
+                _cpu_threshold_breach_streak = 0
         except Exception as exc:
             logging.debug(f"CPU threshold check error: {exc}")
 
@@ -17095,7 +17695,12 @@ class PrivilegeManager:
             self._purge_expired_locked()
             return key in self._sessions
 
-    def get_status(self, session_key: str = "") -> dict[str, Any]:
+    def get_status(
+        self,
+        session_key: str = "",
+        linux_username: str = "",
+        auth_source: str = "",
+    ) -> dict[str, Any]:
         key = self._normalize_session_key(session_key)
         now = time.time()
         root = self.is_root()
@@ -17103,6 +17708,7 @@ class PrivilegeManager:
         remaining = 0
         expires_at = 0.0
         has_sudo_session = False
+        session_linux_user = ""
 
         if not root:
             with self._lock:
@@ -17114,6 +17720,10 @@ class PrivilegeManager:
                         has_sudo_session = True
                         remaining = max(1, int(round(exp - now)))
                         expires_at = exp
+                        session_linux_user = str(entry.get("linux_username") or "")
+
+        eff_linux_user = str(linux_username or session_linux_user or "").strip()
+        eff_auth_source = str(auth_source or ("system" if eff_linux_user else "local")).strip() or "local"
 
         if root:
             mode = "root"
@@ -17125,16 +17735,43 @@ class PrivilegeManager:
             mode = "readonly"
             elevated = False
 
+        cur_user = self.current_user()
+        cur_groups = self.current_groups()
+        sudo_avail = self.sudo_available()
+
+        if root:
+            host_groups = list(cur_groups)
+            is_sudoer = True
+            can_elevate = True
+            effective_admin_user = cur_user
+        elif eff_linux_user:
+            host_info = get_host_linux_user_info(eff_linux_user)
+            host_groups = list(host_info.get("groups", [])) if host_info else []
+            is_sudoer = bool(host_info and host_info.get("is_sudoer"))
+            can_elevate = bool(is_sudoer and sudo_avail)
+            effective_admin_user = eff_linux_user if is_sudoer else ""
+        else:
+            host_groups = list(cur_groups)
+            is_sudoer = bool({"sudo", "wheel"} & set(host_groups))
+            can_elevate = sudo_avail
+            effective_admin_user = cur_user
+
         return {
             "is_root": root,
             "elevated": elevated,
             "mode": mode,
-            "user": self.current_user(),
-            "groups": self.current_groups(),
-            "sudo_available": self.sudo_available(),
+            "user": cur_user,
+            "groups": cur_groups,
+            "sudo_available": sudo_avail,
             "remaining_seconds": remaining,
             "expires_at": expires_at,
             "ttl_default_minutes": self.TTL_DEFAULT_SECONDS // 60,
+            "linux_username": eff_linux_user,
+            "auth_source": eff_auth_source,
+            "is_sudoer": is_sudoer,
+            "can_elevate": can_elevate,
+            "host_groups": host_groups,
+            "effective_admin_user": effective_admin_user,
         }
 
     def verify_and_elevate(
@@ -17142,6 +17779,7 @@ class PrivilegeManager:
         session_key: str,
         password: str,
         ttl_seconds: int = 900,
+        linux_username: str = "",
         actor: str = "",
         ip_address: str = "",
     ) -> dict[str, Any]:
@@ -17150,8 +17788,13 @@ class PrivilegeManager:
             min(self.TTL_MAX_SECONDS, int(ttl_seconds)),
         )
         key = self._normalize_session_key(session_key, actor=actor)
+        target_linux = str(linux_username or "").strip()
         if self.is_root():
-            return self.get_status(key)
+            return self.get_status(
+                key,
+                linux_username=target_linux,
+                auth_source="system" if target_linux else "local",
+            )
 
         if not password or not str(password):
             raise ValueError("Password is required for administrative elevation.")
@@ -17159,6 +17802,83 @@ class PrivilegeManager:
             raise RuntimeError("sudo executable is not available on this host.")
 
         actor_name = str(actor or self.current_user()).strip() or self.current_user()
+
+        if target_linux and target_linux != self.current_user():
+            host_info = get_host_linux_user_info(target_linux)
+            if not host_info or not host_info.get("is_login_allowed"):
+                raise PermissionError(
+                    f"Linux user '{target_linux}' is not eligible for login."
+                )
+            if not host_info.get("is_sudoer"):
+                record_audit_event(
+                    "security.privilege.denied",
+                    f"Non-sudoer Linux user '{target_linux}' attempted administrative elevation",
+                    actor=actor_name,
+                    ip_address=ip_address,
+                    severity="warning",
+                    metadata={"linux_username": target_linux, "reason": "not_in_sudoers"},
+                )
+                raise PermissionError(
+                    f"Linux user '{target_linux}' is not a member of the 'sudo' group and cannot unlock administrative access."
+                )
+
+            try:
+                rc, _out = _run_pty_su_command(
+                    target_linux,
+                    str(password),
+                    "sudo -S -k -p '' -v",
+                    second_password=str(password),
+                    timeout=10,
+                )
+            except Exception as exc:
+                record_audit_event(
+                    "security.privilege.denied",
+                    f"Interactive PTY sudo elevation failed for '{target_linux}': {exc}",
+                    actor=actor_name,
+                    ip_address=ip_address,
+                    severity="warning",
+                    metadata={"linux_username": target_linux, "reason": "pty_su_error"},
+                )
+                raise PermissionError(
+                    "Authentication failed: invalid Linux/sudo password or insufficient sudoers permissions."
+                ) from exc
+
+            if rc != 0:
+                record_audit_event(
+                    "security.privilege.denied",
+                    f"Interactive PTY sudo elevation rejected for '{target_linux}'",
+                    actor=actor_name,
+                    ip_address=ip_address,
+                    severity="warning",
+                    metadata={"linux_username": target_linux, "returncode": rc},
+                )
+                raise PermissionError(
+                    "Authentication failed: invalid Linux/sudo password or insufficient sudoers permissions."
+                )
+
+            nonce, sealed = self._seal_secret(str(password))
+            expires_at = time.time() + clamped_ttl
+            with self._lock:
+                self._purge_expired_locked()
+                old_entry = self._sessions.pop(key, None)
+                self._wipe_entry(old_entry)
+                self._sessions[key] = {
+                    "nonce": nonce,
+                    "sealed": sealed,
+                    "expires_at": expires_at,
+                    "linux_username": target_linux,
+                }
+
+            record_audit_event(
+                "security.privilege.elevated",
+                f"Granted temporary sudo elevation for Linux user '{target_linux}' ({clamped_ttl}s TTL)",
+                actor=actor_name,
+                ip_address=ip_address,
+                severity="info",
+                metadata={"linux_username": target_linux, "ttl_seconds": clamped_ttl},
+            )
+            return self.get_status(key, linux_username=target_linux, auth_source="system")
+
         try:
             proc = subprocess.run(
                 ["sudo", "-S", "-k", "-p", "", "-v"],
@@ -17205,6 +17925,7 @@ class PrivilegeManager:
                 "nonce": nonce,
                 "sealed": sealed,
                 "expires_at": expires_at,
+                "linux_username": target_linux,
             }
 
         record_audit_event(
@@ -17215,7 +17936,11 @@ class PrivilegeManager:
             severity="info",
             metadata={"user": self.current_user(), "ttl_seconds": clamped_ttl},
         )
-        return self.get_status(key)
+        return self.get_status(
+            key,
+            linux_username=target_linux,
+            auth_source="system" if target_linux else "local",
+        )
 
     def drop_elevation(
         self,
@@ -17273,13 +17998,47 @@ class PrivilegeManager:
 
         key = self._normalize_session_key(session_key)
         password: Optional[str] = None
+        entry_linux_user = ""
         with self._lock:
             self._purge_expired_locked()
             entry = self._sessions.get(key)
             if entry is not None:
                 password = self._unseal_secret(entry["nonce"], entry["sealed"])
+                entry_linux_user = str(entry.get("linux_username") or "")
 
         if password is not None:
+            if entry_linux_user and entry_linux_user != self.current_user():
+                rc, out = _run_pty_su_command(
+                    entry_linux_user,
+                    password,
+                    f"sudo -S -p '' -- {shlex.join(cmd)}",
+                    second_password=password,
+                    timeout=timeout,
+                )
+                lower_out = (out or "").lower()
+                if rc != 0 and any(
+                    phrase in lower_out
+                    for phrase in (
+                        "sorry, try again",
+                        "incorrect password",
+                        "not in the sudoers",
+                        "authentication failure",
+                    )
+                ):
+                    with self._lock:
+                        bad_entry = self._sessions.pop(key, None)
+                        self._wipe_entry(bad_entry)
+                    raise PrivilegeRequiredError(
+                        f"Administrative privileges required to execute '{cmd[0]}'. Please re-authenticate with your sudo password.",
+                        action=str(cmd[0]),
+                    )
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=rc,
+                    stdout=out,
+                    stderr="" if rc == 0 else out,
+                )
+
             proc = subprocess.run(
                 ["sudo", "-S", "-p", "", "--"] + cmd,
                 input=f"{password}\n",

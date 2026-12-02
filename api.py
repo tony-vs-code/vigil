@@ -1119,11 +1119,20 @@ def _format_settings_response(settings: dict[str, str]) -> dict[str, Any]:
     }
 
 
+class MigrateLinuxAccountRequest(BaseModel):
+    linux_username: str
+    password: str
+    remove_local_password: bool = False
+
+
 @app.get("/api/auth/status")
 def api_auth_status(request: Request) -> dict[str, Any]:
     token = _extract_session_token(request)
+    session_info: Optional[dict[str, Any]] = None
+    username: Optional[str] = None
     try:
-        username = main.verify_session(token)
+        session_info = main.get_session_info(token)
+        username = session_info["username"] if session_info else None
     except (OSError, sqlite3.Error):
         username = None
 
@@ -1132,13 +1141,67 @@ def api_auth_status(request: Request) -> dict[str, Any]:
     except (OSError, sqlite3.Error):
         setup_required = True
 
+    acct_info: Optional[dict[str, Any]] = None
+    if username:
+        try:
+            acct_info = main.get_user_account_info(username)
+        except (OSError, sqlite3.Error):
+            acct_info = None
+
+    linux_username = str(
+        (acct_info or {}).get("linux_username")
+        or (session_info or {}).get("linux_username")
+        or ""
+    )
+    auth_source = str(
+        (acct_info or {}).get("auth_source")
+        or (session_info or {}).get("auth_source")
+        or "local"
+    )
+    is_sudoer = bool((acct_info or {}).get("is_sudoer", False))
+    host_groups = list((acct_info or {}).get("groups", []))
+    can_migrate = (username is not None) and (auth_source != "system")
+
     settings = main.get_app_settings()
     return {
         "authenticated": username is not None,
         "username": username,
         "setup_required": setup_required,
         "google_client_id": settings.get("google_client_id", ""),
+        "linux_username": linux_username,
+        "auth_source": auth_source,
+        "is_sudoer": is_sudoer,
+        "host_groups": host_groups,
+        "can_migrate": can_migrate,
     }
+
+
+@app.get("/api/auth/linux-users")
+async def api_auth_linux_users(_user: str = Depends(require_auth)) -> dict[str, Any]:
+    users = await asyncio.to_thread(main.list_eligible_linux_login_users)
+    return {"users": users}
+
+
+@app.post("/api/auth/migrate-linux-account")
+async def api_auth_migrate_linux_account(
+    payload: MigrateLinuxAccountRequest,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    token = _extract_session_token(request)
+    try:
+        return await asyncio.to_thread(
+            main.migrate_user_to_linux_account,
+            _user,
+            payload.linux_username,
+            payload.password,
+            session_token=token,
+            remove_local_password=bool(payload.remove_local_password),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/auth/setup")
@@ -1177,7 +1240,26 @@ def api_auth_setup(request: Request, payload: SetupRequest, response: Response) 
 def api_auth_login(request: Request, payload: LoginRequest, response: Response) -> dict[str, Any]:
     username = payload.username.strip()
     client_ip = _get_client_ip(request)
-    if not main.verify_user(username, payload.password):
+    acct = main.get_user_account_info(username)
+    auth_ok = False
+
+    if acct and acct.get("auth_source") == "system" and acct.get("linux_username"):
+        auth_ok = main.verify_linux_user_password(
+            str(acct["linux_username"]), payload.password
+        )
+    elif acct:
+        auth_ok = main.verify_user(username, payload.password)
+    else:
+        host_info = main.get_host_linux_user_info(username)
+        if (
+            host_info
+            and host_info.get("is_login_allowed")
+            and main.verify_linux_user_password(username, payload.password)
+        ):
+            acct = main.ensure_linux_login_user(username)
+            auth_ok = True
+
+    if not auth_ok or not acct:
         main.record_audit_event(
             "auth.login.failure",
             f"Failed login attempt for user '{username}'",
@@ -1188,18 +1270,30 @@ def api_auth_login(request: Request, payload: LoginRequest, response: Response) 
         )
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
-    token = main.create_session(username)
+    login_username = str(acct["username"])
+    linux_username = str(acct.get("linux_username") or "")
+    auth_source = str(acct.get("auth_source") or "local")
+    token = main.create_session(
+        login_username,
+        linux_username=linux_username,
+        auth_source=auth_source,
+    )
     _set_session_cookie(response, token)
     main.record_audit_event(
         "auth.login.success",
-        f"User '{username}' logged in successfully",
-        actor=username,
+        f"User '{login_username}' logged in successfully",
+        actor=login_username,
         ip_address=client_ip,
         severity="info",
+        metadata={"auth_source": auth_source, "linux_username": linux_username},
     )
     return {
         "authenticated": True,
-        "username": username,
+        "username": login_username,
+        "linux_username": linux_username,
+        "auth_source": auth_source,
+        "is_sudoer": bool(acct.get("is_sudoer", False)),
+        "groups": list(acct.get("groups", [])),
         "token": token,
     }
 
@@ -1384,6 +1478,7 @@ class DependencyInstallRequest(BaseModel):
 class PrivilegeElevateRequest(BaseModel):
     password: str
     ttl_minutes: int = 15
+    linux_username: str = ""
 
 
 @app.exception_handler(main.PrivilegeRequiredError)
@@ -1407,6 +1502,21 @@ async def api_get_system_privileges(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     session_key = _extract_session_key(request, _user)
+    token = _extract_session_token(request)
+    session_info = None
+    try:
+        session_info = main.get_session_info(token)
+    except (OSError, sqlite3.Error):
+        session_info = None
+    linux_user = str((session_info or {}).get("linux_username") or "").strip()
+    auth_source = str((session_info or {}).get("auth_source") or "local").strip() or "local"
+    if linux_user or auth_source != "local":
+        return await asyncio.to_thread(
+            main.privilege_manager.get_status,
+            session_key,
+            linux_username=linux_user,
+            auth_source=auth_source,
+        )
     return await asyncio.to_thread(main.privilege_manager.get_status, session_key)
 
 
@@ -1419,14 +1529,28 @@ async def api_elevate_system_privileges(
     session_key = _extract_session_key(request, _user)
     client_ip = _get_client_ip(request)
     ttl_seconds = max(60, min(3600, int(payload.ttl_minutes) * 60))
+    token = _extract_session_token(request)
+    session_info = None
     try:
+        session_info = main.get_session_info(token)
+    except (OSError, sqlite3.Error):
+        session_info = None
+    eff_linux_user = str(
+        payload.linux_username or (session_info or {}).get("linux_username") or ""
+    ).strip()
+    try:
+        kwargs: dict[str, Any] = {
+            "ttl_seconds": ttl_seconds,
+            "actor": _user,
+            "ip_address": client_ip,
+        }
+        if eff_linux_user:
+            kwargs["linux_username"] = eff_linux_user
         return await asyncio.to_thread(
             main.privilege_manager.verify_and_elevate,
             session_key,
             payload.password,
-            ttl_seconds=ttl_seconds,
-            actor=_user,
-            ip_address=client_ip,
+            **kwargs,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
