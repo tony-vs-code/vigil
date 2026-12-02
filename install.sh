@@ -172,11 +172,27 @@ fi
 echo "==> Setting up Python virtual environment and dependencies in $INSTALL_DIR..."
 cd "$INSTALL_DIR"
 
+SYS_PYTHON="$(command -v python3)"
+if [ -z "$VIGIL_SYSROOT" ] && [ -x /usr/bin/python3 ]; then
+    SYS_PYTHON="/usr/bin/python3"
+fi
+SYS_PY_VER=$("$SYS_PYTHON" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "${PY_MAJOR:-3}.${PY_MINOR:-11}")
+SYS_PY_MAJOR=$(echo "$SYS_PY_VER" | cut -d. -f1)
+SYS_PY_MINOR=$(echo "$SYS_PY_VER" | cut -d. -f2)
+
 if [ "$USE_UV" = "true" ]; then
-    uv venv --python python3 "$INSTALL_DIR/.venv"
-    uv pip install --python "$INSTALL_DIR/.venv/bin/python" -e .
+    export UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python"
+    if [ "$SYS_PY_MAJOR" -gt 3 ] || { [ "$SYS_PY_MAJOR" -eq 3 ] && [ "$SYS_PY_MINOR" -ge 11 ]; }; then
+        if ! UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" uv venv --clear --python-preference only-system --python "$SYS_PYTHON" "$INSTALL_DIR/.venv"; then
+            UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" uv venv --clear --python "$SYS_PYTHON" "$INSTALL_DIR/.venv"
+        fi
+    else
+        echo "==> System Python is ${SYS_PY_VER} (< 3.11); provisioning uv-managed Python 3.11 in ${INSTALL_DIR}/.uv-python..."
+        UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" uv venv --clear --python 3.11 "$INSTALL_DIR/.venv"
+    fi
+    UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" uv pip install --python "$INSTALL_DIR/.venv/bin/python" -e .
 else
-    python3 -m venv "$INSTALL_DIR/.venv"
+    "$SYS_PYTHON" -m venv "$INSTALL_DIR/.venv"
     "$INSTALL_DIR/.venv/bin/pip" install --upgrade pip setuptools wheel
     "$INSTALL_DIR/.venv/bin/pip" install -e .
 fi
@@ -227,6 +243,22 @@ ensure_vigil_user_and_dirs() {
         "${VIGIL_SYSROOT}/var/lib/raidcheck" \
         "${VIGIL_SYSROOT}/var/log/vigil" \
         "${target_dir}/stacks"
+
+    chmod a+rX "$target_dir"
+    if [ -d "${target_dir}/.venv" ]; then
+        chmod -R a+rX "${target_dir}/.venv"
+    fi
+    if [ -d "${target_dir}/.uv-python" ]; then
+        chmod -R a+rX "${target_dir}/.uv-python"
+    fi
+    for app_item in "${target_dir}/main.py" "${target_dir}/api.py" "${target_dir}/pyproject.toml"; do
+        if [ -f "$app_item" ]; then
+            chmod a+r "$app_item"
+        fi
+    done
+    if [ -d "${target_dir}/static" ]; then
+        chmod -R a+rX "${target_dir}/static"
+    fi
 
     mkdir -p "${VIGIL_SYSROOT}/etc/vigil"
     chown root:vigil "${VIGIL_SYSROOT}/etc/vigil"
@@ -407,13 +439,62 @@ case "${1:-}" in
             UV_BIN="${VIGIL_SYSROOT}/root/.local/bin/uv"
         fi
 
+        RESOLVED_PY="$(readlink -f "$PYTHON_EXEC" 2>/dev/null || readlink "$PYTHON_EXEC" 2>/dev/null || true)"
+        RAW_LINK_PY="$(readlink "$PYTHON_EXEC" 2>/dev/null || true)"
+        NEEDS_VENV_REBUILD=false
+        if [ -L "$PYTHON_EXEC" ] && [ ! -e "$PYTHON_EXEC" ]; then
+            NEEDS_VENV_REBUILD=true
+        fi
+        case "$RESOLVED_PY" in
+            /root/*|/home/*|"${VIGIL_SYSROOT}/root/"*|"${VIGIL_SYSROOT}/home/"*)
+                NEEDS_VENV_REBUILD=true
+                ;;
+        esac
+        case "$RAW_LINK_PY" in
+            /root/*|/home/*|"${VIGIL_SYSROOT}/root/"*|"${VIGIL_SYSROOT}/home/"*)
+                NEEDS_VENV_REBUILD=true
+                ;;
+        esac
+
+        if [ "$NEEDS_VENV_REBUILD" = "true" ]; then
+            SYS_PYTHON="$(command -v python3)"
+            if [ -z "$VIGIL_SYSROOT" ] && [ -x /usr/bin/python3 ]; then
+                SYS_PYTHON="/usr/bin/python3"
+            fi
+            SYS_PY_VER=$("$SYS_PYTHON" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || echo "3.10")
+            SYS_PY_MAJOR=$(echo "$SYS_PY_VER" | cut -d. -f1)
+            SYS_PY_MINOR=$(echo "$SYS_PY_VER" | cut -d. -f2)
+            echo "==> Detected broken or private venv Python; recreating $INSTALL_DIR/.venv..."
+            if [ -n "$UV_BIN" ]; then
+                export UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python"
+                if [ "$SYS_PY_MAJOR" -gt 3 ] || { [ "$SYS_PY_MAJOR" -eq 3 ] && [ "$SYS_PY_MINOR" -ge 11 ]; }; then
+                    if ! UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" "$UV_BIN" venv --clear --python-preference only-system --python "$SYS_PYTHON" "$INSTALL_DIR/.venv"; then
+                        UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" "$UV_BIN" venv --clear --python "$SYS_PYTHON" "$INSTALL_DIR/.venv"
+                    fi
+                else
+                    UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" "$UV_BIN" venv --clear --python 3.11 "$INSTALL_DIR/.venv"
+                fi
+            else
+                rm -rf "$INSTALL_DIR/.venv"
+                "$SYS_PYTHON" -m venv "$INSTALL_DIR/.venv"
+            fi
+        fi
+
         if [ -n "$UV_BIN" ]; then
-            "$UV_BIN" pip install --python "$PYTHON_EXEC" -e .
+            UV_PYTHON_INSTALL_DIR="${INSTALL_DIR}/.uv-python" "$UV_BIN" pip install --python "$PYTHON_EXEC" -e .
         else
             if ! "$PYTHON_EXEC" -m pip --version >/dev/null 2>&1; then
                 "$PYTHON_EXEC" -m ensurepip --upgrade || true
             fi
             "$PYTHON_EXEC" -m pip install -e .
+        fi
+
+        chmod a+rX "$INSTALL_DIR"
+        if [ -d "${INSTALL_DIR}/.venv" ]; then
+            chmod -R a+rX "${INSTALL_DIR}/.venv"
+        fi
+        if [ -d "${INSTALL_DIR}/.uv-python" ]; then
+            chmod -R a+rX "${INSTALL_DIR}/.uv-python"
         fi
 
         systemctl daemon-reload
