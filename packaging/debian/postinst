@@ -1,6 +1,8 @@
 #!/bin/sh
 set -e
 
+VIGIL_SYSROOT="${VIGIL_SYSROOT:-}"
+
 case "$1" in
     configure)
         if ! getent group vigil >/dev/null 2>&1; then
@@ -14,17 +16,48 @@ case "$1" in
                     --shell /usr/sbin/nologin vigil
         fi
 
-        for grp_name in docker systemd-journal adm; do
+        for grp_name in docker systemd-journal adm disk; do
             if getent group "$grp_name" >/dev/null 2>&1; then
                 usermod -aG "$grp_name" vigil >/dev/null 2>&1 || true
             fi
         done
 
-        install -d -o vigil -g vigil -m 0750 /var/lib/vigil /var/lib/raidcheck /var/log/vigil /opt/vigil/stacks
-        install -d -o root -g vigil -m 0750 /etc/vigil
+        mkdir -p \
+            "${VIGIL_SYSROOT}/var/lib/vigil" \
+            "${VIGIL_SYSROOT}/var/lib/raidcheck" \
+            "${VIGIL_SYSROOT}/var/log/vigil" \
+            "${VIGIL_SYSROOT}/opt/vigil/stacks"
+        chown -R vigil:vigil \
+            "${VIGIL_SYSROOT}/var/lib/vigil" \
+            "${VIGIL_SYSROOT}/var/lib/raidcheck" \
+            "${VIGIL_SYSROOT}/var/log/vigil" \
+            "${VIGIL_SYSROOT}/opt/vigil/stacks"
+        chmod 0750 \
+            "${VIGIL_SYSROOT}/var/lib/vigil" \
+            "${VIGIL_SYSROOT}/var/lib/raidcheck" \
+            "${VIGIL_SYSROOT}/var/log/vigil" \
+            "${VIGIL_SYSROOT}/opt/vigil/stacks"
 
-        if [ ! -d /opt/vigil/.venv ] && command -v python3 >/dev/null 2>&1; then
-            python3 -m venv /opt/vigil/.venv >/dev/null 2>&1 || true
+        mkdir -p "${VIGIL_SYSROOT}/etc/vigil"
+        chown root:vigil "${VIGIL_SYSROOT}/etc/vigil"
+        chmod 0750 "${VIGIL_SYSROOT}/etc/vigil"
+        if [ -f "${VIGIL_SYSROOT}/etc/vigil/vigil.env" ]; then
+            chgrp vigil "${VIGIL_SYSROOT}/etc/vigil/vigil.env"
+            chmod 0640 "${VIGIL_SYSROOT}/etc/vigil/vigil.env"
+        fi
+
+        if [ -f "${VIGIL_SYSROOT}/var/lib/raidcheck/raid_monitor.sqlite3" ] && [ ! -f "${VIGIL_SYSROOT}/var/lib/vigil/raidcheck.sqlite3" ]; then
+            cp -a "${VIGIL_SYSROOT}/var/lib/raidcheck/raid_monitor.sqlite3" "${VIGIL_SYSROOT}/var/lib/vigil/raidcheck.sqlite3"
+            for sidecar in -wal -shm -journal; do
+                if [ -f "${VIGIL_SYSROOT}/var/lib/raidcheck/raid_monitor.sqlite3${sidecar}" ]; then
+                    cp -a "${VIGIL_SYSROOT}/var/lib/raidcheck/raid_monitor.sqlite3${sidecar}" "${VIGIL_SYSROOT}/var/lib/vigil/raidcheck.sqlite3${sidecar}"
+                fi
+            done
+            chown -R vigil:vigil "${VIGIL_SYSROOT}/var/lib/vigil"
+        fi
+
+        if [ ! -d "${VIGIL_SYSROOT}/opt/vigil/.venv" ] && command -v python3 >/dev/null 2>&1; then
+            python3 -m venv "${VIGIL_SYSROOT}/opt/vigil/.venv" >/dev/null 2>&1 || true
         fi
 
         if command -v systemctl >/dev/null 2>&1; then
