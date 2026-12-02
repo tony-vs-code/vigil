@@ -528,6 +528,16 @@
 
             <span id="last-updated" class="last-updated">Never updated</span>
 
+            <div id="nav-privilege-indicator" class="nav-privilege-indicator">
+              <button id="btn-privilege-status" class="btn-privilege-trigger priv-readonly" type="button" title="Session Privilege Mode (Click to unlock administrative access)">
+                <svg class="priv-icon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+                <span id="nav-privilege-label">Read-Only</span>
+              </button>
+            </div>
+
             <div id="nav-dependencies-indicator" class="nav-dependencies-indicator hidden">
               <button id="btn-open-dependencies-modal" class="btn-dependencies-pill" type="button" title="Subsystem Dependency Diagnostics">
                 <span class="dep-indicator-dot" aria-hidden="true"></span>
@@ -5699,6 +5709,67 @@
       <div class="modal-actions">
         <button id="btn-dismiss-dependencies-modal" type="button" class="btn-secondary">Close</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Cockpit-Style Sudo Privilege Elevation Modal (#modal-sudo-elevate) -->
+  <div id="modal-sudo-elevate" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="sudo-modal-title">
+    <div class="modal-card sudo-modal-card">
+      <div class="modal-header">
+        <div class="modal-title-with-icon">
+          <div class="modal-icon-badge sudo-modal-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            </svg>
+          </div>
+          <div>
+            <h3 id="sudo-modal-title" class="modal-title">Administrative Access</h3>
+            <p class="modal-subtitle">Temporary Cockpit-style sudo session elevation</p>
+          </div>
+        </div>
+        <button id="btn-close-sudo-modal" type="button" class="btn-icon-close" aria-label="Close administrative access modal">&times;</button>
+      </div>
+
+      <div id="sudo-modal-reason" class="sudo-reason-banner hidden" role="status">
+        Administrative privileges are required for this action. Enter your sudo password to elevate this session.
+      </div>
+
+      <div id="sudo-modal-user-info" class="sudo-user-info-strip">
+        Checking privilege status...
+      </div>
+
+      <form id="sudo-elevate-form" class="settings-form" onsubmit="return false;">
+        <div class="form-group" id="sudo-password-group">
+          <label for="sudo-password-input">Sudo Password <span class="required-star">*</span></label>
+          <input
+            type="password"
+            id="sudo-password-input"
+            placeholder="Enter password for sudo elevation"
+            autocomplete="current-password"
+          />
+          <small class="form-hint">Validated directly against sudo for this session and never stored or persisted.</small>
+        </div>
+
+        <div class="form-group" id="sudo-ttl-group">
+          <label for="sudo-ttl-select">Elevation Duration</label>
+          <select id="sudo-ttl-select" class="module-interval-select full-width">
+            <option value="5">5 minutes</option>
+            <option value="15" selected>15 minutes (Default)</option>
+            <option value="30">30 minutes</option>
+            <option value="60">60 minutes</option>
+          </select>
+        </div>
+
+        <div id="sudo-modal-feedback" class="auth-alert hidden" role="status"></div>
+
+        <div class="modal-actions modal-actions-spread">
+          <button type="button" id="btn-drop-sudo-privileges" class="btn-danger-outline hidden">Drop Privileges</button>
+          <div class="modal-actions-right">
+            <button type="button" id="btn-cancel-sudo-modal" class="btn-secondary">Cancel</button>
+            <button type="submit" id="btn-submit-sudo-elevate" class="btn-primary">Unlock Administrative Access</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 

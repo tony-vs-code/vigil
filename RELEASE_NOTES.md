@@ -1,27 +1,23 @@
-# Release v1.4.0: Portainer-Style Stack Hierarchy, Dedicated Backups & Cron Pages, Two-Pass CPU Forensics & GHCR Pull Diagnostics
+# Release v1.5.0: Least Privilege Sudo Elevation, Native Debian Packaging & Clean Page Summaries
 
 ## Overview
-Vigil v1.4.0 delivers a major operational upgrade across container stack management, host navigation, incident forensics, and private registry diagnostics. Operators gain a Portainer-style expandable stack hierarchy with inline out-of-date container detection and 1-click redeploy, first-class **Backups** and **Cron Scheduler** sidebar views, accurate two-pass real-time CPU forensics with core-state breakdowns, and smart GHCR image qualification with actionable troubleshooting guidance.
+Vigil v1.5.0 introduces a Principle of Least Privilege (PoLP) security model, native Debian (`.deb`) packaging, and an app-wide typographic UI decluttering pass. The service now runs unprivileged by default under a sandboxed `vigil` system account with Cockpit-style ephemeral in-memory sudo elevation on demand, ships a reproducible `dpkg-deb` package alongside Python wheels and source tarballs, and replaces chunky top summary pill ribbons with sleek borderless typographic strips across every operational view.
 
 ## Highlights & Enhancements
 
-### 1. Portainer-Style Hierarchical Stack View & Inline Update Detection
-- **Stack-to-Container Hierarchy**: Enriched `list_stacks()` / `get_stacks()` (`main.py`) with member `containers`, `services_count`, `running_count`, `updates_available_count`, and `has_updates`, while `get_containers()` now attaches `stack_name`, `service_name`, `update_available`, and `new_digest`.
-- **1-Click Stack Redeploy**: Added `DockerManager.redeploy_stack()` and `POST /api/docker/stacks/{stack_name}/redeploy` (`api.py`) executing registry-authenticated pulls followed by `--force-recreate` and `docker.stack.redeploy` audit logging.
-- **Expandable Stack & Container Controls**: Added expandable Portainer-style stack rows in `#view-containers` displaying member containers, registry pills, and `⚡ Update Available` / `✅ Up to date` badges alongside `#docker-stacks-filter-bar`, `#docker-stacks-updates-banner`, 1-click `⚡ Pull & Redeploy` actions, and `#docker-containers-filter-bar`.
+### 1. Principle of Least Privilege (PoLP) & Cockpit-Style Sudo Elevation
+- **Memory-Sealed Elevation Sessions**: Added `PrivilegeManager` (`main.py`, `api.py`) managing ephemeral privilege sessions (15-minute default TTL) verified via `sudo -S -k -p "" -v`. Passwords are never written to disk or logs and are zero-wiped upon drop or expiry.
+- **Privilege Audit & REST API**: Added `security.privilege.elevated`, `security.privilege.denied`, and `security.privilege.dropped` audit events alongside authenticated `GET /api/system/privileges`, `POST /api/system/privileges/elevate`, and `POST /api/system/privileges/drop` endpoints. Dependency installation raises an HTTP `403` `PRIVILEGE_REQUIRED` error when unprivileged.
+- **Interactive Topbar Status & Elevation Modal**: Added a minimal topbar status indicator (`#nav-privilege-indicator` displaying `Read-Only`, `Admin · Xm`, or `Root`) and `#modal-sudo-elevate` with TTL selection (`5` / `15` / `30` / `60` minutes), immediate password clearing, Drop Privileges control, and automatic `PRIVILEGE_REQUIRED` 403 prompt-and-retry handling for dependency installs and firewall mutations.
 
-### 2. Streamlined Container Navigation & Dedicated Backups / Cron Views
-- **Cleaner Container Workspace**: Removed the redundant top overview stats grid (`docker-stats-grid`) under `#view-containers` to reclaim vertical screen space while retaining live navigation and counts in expanded sidebar sub-menus.
-- **First-Class Backups & Cron Scheduler Pages**: Split **Backups** (`#nav-tab-backups` / `#view-backups`) and **Cron Scheduler** (`#nav-tab-cron` / `#view-cron` with `#cron` hash routing) into dedicated sidebar pages with independent refresh controls and active job count badges.
+### 2. Hardened Non-Root Systemd Unit & Native Debian (`.deb`) Packaging
+- **Sandboxed Systemd Unit**: Updated `systemd/vigil.service` to run as `User=vigil` and `Group=vigil` with `SupplementaryGroups=docker systemd-journal adm` and strict systemd hardening (`ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=true`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`).
+- **Native `.deb` Build & CI Release Pipeline**: Added `packaging/debian/{control.in,postinst,prerm,postrm,vigil.sudoers.example}` and `scripts/build_deb.sh` (`umask 022`, `dpkg-deb --build`) to produce `dist/vigil_<version>_all.deb`, and updated `.github/workflows/ci-release.yml` to build and attach the Debian package to GitHub Releases alongside the Python wheel and sdist.
 
-### 3. Incident Forensics Two-Pass CPU Sampling & Core Breakdown
-- **Accurate Real-Time Process CPU Sampling**: Replaced single-pass `psutil.process_iter` reads (which could report `0.0%` CPU on alerts) with a `0.3s` two-pass measurement window on live `psutil.Process` objects, capturing process `status` (`running`, `disk-sleep`), `num_threads`, and core-normalized `cpu_percent_normalized`.
-- **CPU State Breakdown & Exports**: Added `core_count` and `cpu_breakdown` (`user`, `system`, `iowait`, `idle`, `steal`) to forensic `system_metrics`, Discord alert embeds, the Incident Forensics drawer (`#snapshot-cpu-breakdown`), and Markdown clipboard post-mortem exports.
-
-### 4. GHCR & Private Registry Pull Diagnostics
-- **Automatic Registry Image Qualification**: Unprefixed image tags pulled against non-Docker Hub registries (for example, `tony-vs-code/stock-check` -> `ghcr.io/tony-vs-code/stock-check`) are automatically qualified in both backend and UI without double-prefixing, paired with a dynamic pull input placeholder and `#image-pull-hint`.
-- **Actionable Auth & Error Guidance**: Added smart GHCR owner username inference when username is omitted, a 3-step `denied denied` GHCR troubleshooting guide, an unprefixed Docker Hub pull tip, a GHCR empty-username connection test warning, and multi-line `pre-wrap` error rendering.
+### 3. App-Wide UI Decluttering — Clean Typographic Page Summaries
+- **Borderless Inline Summary Strips**: Replaced chunky bordered pill ribbons (`.overview-status-ribbon`, `.pill-counter`, and `.status-badge` bubbles) across Overview, Probes, Services, Processes, Packages, Security, Users, Groups, Audit Logs, Backups, and Cron Scheduler views with sleek borderless typographic summary strips featuring bottom hairlines and tabular numerals.
+- **Flattened Header & Filter Controls**: Streamlined `.topbar-right`, `.btn-dependencies-pill`, and Docker filter bars while preserving 100% of existing DOM element IDs and semantic state colors.
 
 ## Reliability & Fixes
-- **Expanded Automated Test Coverage**: Added `tests/test_portainer_stack_view.py` and expanded `test_container_registries.py`, `test_incident_forensics.py`, `test_main.py`, and `tests/test_ui_styling_fixes.py`.
-- **100% QA Quality Gate Pass**: Verified with `node --check static/app.js`, cross-tier contract checks (70 frontend API route calls, 784 DOM element IDs, 0 duplicate HTML IDs), and **501/501** passing tests (plus 8 passing subtests) in `pytest`.
+- **Privilege & Packaging Test Suite**: Added `tests/test_privileges_and_packaging.py` covering `PrivilegeManager` lifecycle and zero-wipe semantics, REST privilege routes and `403 PRIVILEGE_REQUIRED` handling, UI modal/retry contracts, hardened systemd directives, and Debian packaging outputs.
+- **100% QA Quality Gate Pass**: Verified with `node --check static/app.js`, cross-tier contract checks (73 frontend API route calls, 799 DOM element IDs, 0 duplicate HTML IDs), and **513/513** passing tests (plus **8/8** passing subtests) in `pytest`.

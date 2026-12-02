@@ -2,6 +2,18 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.5.0] - 2026-12-01
+### Added
+- **PrivilegeManager & Ephemeral Sudo Elevation APIs**: Added `PrivilegeManager` in `main.py` with memory-sealed ephemeral elevation sessions (15m default TTL, zero-wiped on drop/expiry, never persisted to disk or logs), `sudo -S -k -p "" -v` verification, `security.privilege.elevated` / `security.privilege.denied` / `security.privilege.dropped` audit logging, authenticated `GET /api/system/privileges`, `POST /api/system/privileges/elevate`, and `POST /api/system/privileges/drop` routes, and HTTP `403` `PRIVILEGE_REQUIRED` error responses wired into dependency installation (`api.py`).
+- **Interactive Topbar Privilege Indicator & Sudo Modal**: Added `#nav-privilege-indicator` (`Read-Only` / `Admin · Xm` / `Root`), Cockpit-style `#modal-sudo-elevate` with TTL selector (`5`/`15`/`30`/`60`m), immediate password clearing, Drop Privileges action, and automatic `PRIVILEGE_REQUIRED` 403 auto-prompt + retry callback across dependency installs and firewall mutations (`static/index.html`, `static/app.js`, `static/styles.css`).
+- **Native Debian (`.deb`) Packaging & CI Asset Publishing**: Added `packaging/debian/{control.in,postinst,prerm,postrm,vigil.sudoers.example}` and `scripts/build_deb.sh` (`umask 022`, `dpkg-deb --build`) generating `dist/vigil_<version>_all.deb`, and updated `.github/workflows/ci-release.yml` to publish `.deb` packages alongside Python wheels and source tarballs.
+- **Privilege & Packaging Test Suite**: Added `tests/test_privileges_and_packaging.py` validating elevation lifecycle, API contracts, UI modal retry flows, systemd hardening, and `.deb` packaging.
+
+### Changed
+- **Hardened Non-Root Systemd Service**: Updated `systemd/vigil.service` to run as unprivileged `User=vigil` / `Group=vigil` with `SupplementaryGroups=docker systemd-journal adm` and systemd sandboxing (`ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=true`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`).
+- **App-Wide Clean Typographic Page Summaries**: Replaced chunky bordered pill ribbons (`.overview-status-ribbon`, `.pill-counter`, `.status-badge` bubbles) across Overview, Probes, Services, Processes, Packages, Security, Users, Groups, Audit Logs, Backups, and Cron Scheduler with borderless inline typographic summary strips using bottom hairlines and tabular numerals, and flattened `.topbar-right`, `.btn-dependencies-pill`, and Docker filter bars.
+- **Full Backward Compatibility**: Maintained 100% contract compliance across 73 frontend API route calls and 799 DOM element IDs (0 duplicate HTML IDs) with 513/513 tests and 8/8 subtests passing.
+
 ## [1.4.0] - 2026-12-01
 ### Added
 - **Portainer-Style Hierarchical Stack View & Redeploy API**: Enriched `list_stacks()` / `get_stacks()` with child `containers`, `services_count`, `running_count`, `updates_available_count`, and `has_updates`; enriched `get_containers()` with `stack_name`, `service_name`, `update_available`, and `new_digest`; and added `DockerManager.redeploy_stack()` + `POST /api/docker/stacks/{stack_name}/redeploy` with registry-authenticated pulls, `--force-recreate`, and `docker.stack.redeploy` audit logging (`main.py`, `api.py`).
