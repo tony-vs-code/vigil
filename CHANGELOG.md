@@ -2,6 +2,17 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.5.1] - 2026-12-02
+### Fixed
+- **Non-Root Upgrade `status=217/USER` & `status=216/GROUP` Errors**: Updated `install.sh` and `/usr/local/bin/vigil update` to automatically create the unprivileged `vigil:vigil` system user/group if absent, enroll `vigil` only in supplementary groups existing on the host (`docker`, `systemd-journal`, `adm`, `disk`), recursively chown state directories (`/var/lib/vigil`, `/var/lib/raidcheck`, `/var/log/vigil`, `/opt/vigil/stacks`) to `vigil:vigil`, secure `/etc/vigil/vigil.env` (`0640` `root:vigil`), and execute `systemctl daemon-reload` before restarting `vigil.service`.
+- **Docker-Optional Systemd Unit**: Scoped `SupplementaryGroups=systemd-journal adm` in `systemd/vigil.service` so hosts without a `docker` group never hit `status=216/GROUP`, while Docker hosts retain socket access via `usermod -aG docker vigil`.
+- **Automatic Legacy SQLite Migration**: Added automatic copying of `/var/lib/raidcheck/raid_monitor.sqlite3` (including `-wal`, `-shm`, and `-journal` sidecars) to `/var/lib/vigil/raidcheck.sqlite3` when absent in both `install.sh` and `packaging/debian/postinst`, preserving existing users, registries, and schedules.
+- **`sudo vigil update` `No module named pip` Failure**: Exported `PATH="/usr/local/bin:/root/.local/bin:$PATH"` inside `/usr/local/bin/vigil` to reliably locate `uv` under `sudo`'s `secure_path`, and added automatic `ensurepip --upgrade` bootstrapping before `pip install -e .` when `uv` is unavailable.
+
+### Added
+- **End-to-End Install & Upgrade Test Suite (`tests/test_install_and_upgrade.py`)**: Added opt-in `VIGIL_SYSROOT` / `VIGIL_SKIP_*` testability hooks to `install.sh` and `packaging/debian/postinst` along with 5 end-to-end execution tests covering fresh `install.sh`, legacy root-to-non-root `vigil update` with real SQLite row migration, `ensurepip` fallback, `packaging/debian/postinst configure`, and `.deb` archive inspection (`dpkg-deb -c/-I/-e`).
+- **QA Quality Gate**: Verified with `519` passing tests, `8` passing subtests, `0` failures, `0` contract errors, and `0` shell syntax errors.
+
 ## [1.5.0] - 2026-12-01
 ### Added
 - **PrivilegeManager & Ephemeral Sudo Elevation APIs**: Added `PrivilegeManager` in `main.py` with memory-sealed ephemeral elevation sessions (15m default TTL, zero-wiped on drop/expiry, never persisted to disk or logs), `sudo -S -k -p "" -v` verification, `security.privilege.elevated` / `security.privilege.denied` / `security.privilege.dropped` audit logging, authenticated `GET /api/system/privileges`, `POST /api/system/privileges/elevate`, and `POST /api/system/privileges/drop` routes, and HTTP `403` `PRIVILEGE_REQUIRED` error responses wired into dependency installation (`api.py`).

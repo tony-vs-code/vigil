@@ -7,7 +7,7 @@ After=network.target
 Type=simple
 User=vigil
 Group=vigil
-SupplementaryGroups=docker systemd-journal adm
+SupplementaryGroups=systemd-journal adm
 WorkingDirectory=/opt/vigil
 Environment="PYTHONUNBUFFERED=1"
 Environment="RAID_STATE_DB=/var/lib/vigil/raidcheck.sqlite3"

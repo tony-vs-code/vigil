@@ -344,7 +344,7 @@ class HardenedSystemdAndDebianPackagingTests(unittest.TestCase):
         for expected in (
             "User=vigil",
             "Group=vigil",
-            "SupplementaryGroups=docker systemd-journal adm",
+            "SupplementaryGroups=systemd-journal adm",
             "ProtectSystem=strict",
             "ProtectHome=read-only",
             "PrivateTmp=true",
@@ -357,6 +357,39 @@ class HardenedSystemdAndDebianPackagingTests(unittest.TestCase):
             "WantedBy=multi-user.target",
         ):
             self.assertIn(expected, service_text)
+
+    def test_install_sh_and_postinst_upgrade_hardening_and_db_migration(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        install_sh = repo_root / "install.sh"
+        postinst = repo_root / "packaging" / "debian" / "postinst"
+
+        self.assertEqual(subprocess.run(["bash", "-n", str(install_sh)], check=False).returncode, 0)
+        self.assertEqual(subprocess.run(["sh", "-n", str(postinst)], check=False).returncode, 0)
+
+        install_text = install_sh.read_text(encoding="utf-8")
+        for expected in (
+            "ensure_vigil_user_and_dirs",
+            'export PATH="/usr/local/bin:/root/.local/bin:$PATH"',
+            "ensurepip --upgrade",
+            "chown -R vigil:vigil",
+            "/var/lib/raidcheck/raid_monitor.sqlite3",
+            "/var/lib/vigil/raidcheck.sqlite3",
+            "User=vigil",
+            "Group=vigil",
+            "ProtectSystem=strict",
+            "systemctl daemon-reload",
+        ):
+            self.assertIn(expected, install_text)
+
+        postinst_text = postinst.read_text(encoding="utf-8")
+        for expected in (
+            "chown -R vigil:vigil",
+            "chgrp vigil",
+            "chmod 0640",
+            "/var/lib/raidcheck/raid_monitor.sqlite3",
+            "/var/lib/vigil/raidcheck.sqlite3",
+        ):
+            self.assertIn(expected, postinst_text)
 
     def test_debian_packaging_files_syntax_and_ci_integration(self):
         repo_root = Path(__file__).resolve().parent.parent
