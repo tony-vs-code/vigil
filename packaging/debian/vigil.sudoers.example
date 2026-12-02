@@ -1,0 +1,15 @@
+# Example least-privilege sudoers configuration for Vigil (/etc/sudoers.d/vigil)
+# Install with: sudo install -m 0440 /etc/vigil/vigil.sudoers.example /etc/sudoers.d/vigil
+# Always validate with: sudo visudo -cf /etc/sudoers.d/vigil
+#
+# Option A (Recommended): Require interactive JIT sudo password via Vigil UI
+# Add the `vigil` user to the `sudo` group (or grant scoped commands below without NOPASSWD),
+# and unlock elevation temporarily from the Vigil dashboard when performing admin actions.
+#
+# Option B (Optional scoped NOPASSWD for automated diagnostics/package installs):
+Cmnd_Alias VIGIL_APT = /usr/bin/apt-get update -qq, /usr/bin/apt-get install -y smartmontools, /usr/bin/apt-get install -y mdadm, /usr/bin/apt-get install -y ufw
+Cmnd_Alias VIGIL_HARDWARE = /usr/sbin/smartctl, /sbin/mdadm, /usr/sbin/mdadm, /usr/sbin/ufw
+# vigil ALL=(root) NOPASSWD: VIGIL_APT, VIGIL_HARDWARE
+#
+# Default interactive-only scoped rule (requires password via Vigil JIT sudo elevation):
+vigil ALL=(root) PASSWD: ALL

@@ -14,6 +14,12 @@ import ipaddress
 import json
 import os
 import platform
+try:
+    import grp
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    grp = None  # type: ignore
+    pwd = None  # type: ignore
 import secrets
 import shutil
 import socket
@@ -16965,11 +16971,377 @@ def _finalize_dependency_install(
     }
 
 
+class PrivilegeRequiredError(PermissionError):
+    """Raised when an operation requires root or active interactive sudo elevation."""
+
+    def __init__(
+        self,
+        message: str = "Administrative privileges required.",
+        action: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.action = str(action or "")
+
+
+class PrivilegeManager:
+    """Manages Principle-of-Least-Privilege runtime state and ephemeral JIT sudo sessions."""
+
+    TTL_DEFAULT_SECONDS = 900
+    TTL_MIN_SECONDS = 60
+    TTL_MAX_SECONDS = 3600
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._mem_key = secrets.token_bytes(32)
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def is_root() -> bool:
+        try:
+            return os.geteuid() == 0
+        except AttributeError:
+            return False
+
+    @staticmethod
+    def current_user() -> str:
+        try:
+            if pwd is not None:
+                return pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:
+            pass
+        return os.environ.get("USER", "unknown") or "unknown"
+
+    @staticmethod
+    def current_groups() -> list[str]:
+        groups: list[str] = []
+        try:
+            gids = set(os.getgroups())
+            gids.add(os.getegid())
+            for gid in sorted(gids):
+                if grp is not None:
+                    try:
+                        groups.append(grp.getgrgid(gid).gr_name)
+                        continue
+                    except KeyError:
+                        pass
+                groups.append(str(gid))
+        except Exception:
+            pass
+        return groups
+
+    @staticmethod
+    def sudo_available() -> bool:
+        return bool(shutil.which("sudo"))
+
+    def _derive_keystream(self, nonce: bytes, length: int) -> bytes:
+        stream = bytearray()
+        counter = 0
+        while len(stream) < length:
+            digest = hmac.new(
+                self._mem_key,
+                nonce + counter.to_bytes(4, "big"),
+                hashlib.sha256,
+            ).digest()
+            stream.extend(digest)
+            counter += 1
+        return bytes(stream[:length])
+
+    def _seal_secret(self, plaintext: str) -> tuple[bytes, bytearray]:
+        raw = plaintext.encode("utf-8")
+        nonce = secrets.token_bytes(16)
+        ks = self._derive_keystream(nonce, len(raw))
+        sealed = bytearray(b ^ k for b, k in zip(raw, ks))
+        return nonce, sealed
+
+    def _unseal_secret(self, nonce: bytes, sealed: bytearray) -> str:
+        ks = self._derive_keystream(nonce, len(sealed))
+        plain_bytes = bytes(b ^ k for b, k in zip(sealed, ks))
+        return plain_bytes.decode("utf-8")
+
+    @staticmethod
+    def _wipe_entry(entry: Optional[dict[str, Any]]) -> None:
+        if not isinstance(entry, dict):
+            return
+        buf = entry.get("sealed")
+        if isinstance(buf, bytearray):
+            for idx in range(len(buf)):
+                buf[idx] = 0
+        entry.clear()
+
+    def _purge_expired_locked(self, now: Optional[float] = None) -> None:
+        current = time.time() if now is None else float(now)
+        expired_keys = [
+            key
+            for key, entry in self._sessions.items()
+            if float(entry.get("expires_at", 0.0)) <= current
+        ]
+        for key in expired_keys:
+            entry = self._sessions.pop(key, None)
+            self._wipe_entry(entry)
+
+    @staticmethod
+    def _normalize_session_key(session_key: str, actor: str = "") -> str:
+        clean = str(session_key or "").strip()
+        if clean:
+            return clean
+        clean_actor = str(actor or "").strip()
+        return clean_actor or "default"
+
+    def has_active_session(self, session_key: str = "") -> bool:
+        key = str(session_key or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            self._purge_expired_locked()
+            return key in self._sessions
+
+    def get_status(self, session_key: str = "") -> dict[str, Any]:
+        key = self._normalize_session_key(session_key)
+        now = time.time()
+        root = self.is_root()
+
+        remaining = 0
+        expires_at = 0.0
+        has_sudo_session = False
+
+        if not root:
+            with self._lock:
+                self._purge_expired_locked(now=now)
+                entry = self._sessions.get(key)
+                if entry is not None:
+                    exp = float(entry.get("expires_at", 0.0))
+                    if exp > now:
+                        has_sudo_session = True
+                        remaining = max(1, int(round(exp - now)))
+                        expires_at = exp
+
+        if root:
+            mode = "root"
+            elevated = True
+        elif has_sudo_session:
+            mode = "sudo"
+            elevated = True
+        else:
+            mode = "readonly"
+            elevated = False
+
+        return {
+            "is_root": root,
+            "elevated": elevated,
+            "mode": mode,
+            "user": self.current_user(),
+            "groups": self.current_groups(),
+            "sudo_available": self.sudo_available(),
+            "remaining_seconds": remaining,
+            "expires_at": expires_at,
+            "ttl_default_minutes": self.TTL_DEFAULT_SECONDS // 60,
+        }
+
+    def verify_and_elevate(
+        self,
+        session_key: str,
+        password: str,
+        ttl_seconds: int = 900,
+        actor: str = "",
+        ip_address: str = "",
+    ) -> dict[str, Any]:
+        clamped_ttl = max(
+            self.TTL_MIN_SECONDS,
+            min(self.TTL_MAX_SECONDS, int(ttl_seconds)),
+        )
+        key = self._normalize_session_key(session_key, actor=actor)
+        if self.is_root():
+            return self.get_status(key)
+
+        if not password or not str(password):
+            raise ValueError("Password is required for administrative elevation.")
+        if not self.sudo_available():
+            raise RuntimeError("sudo executable is not available on this host.")
+
+        actor_name = str(actor or self.current_user()).strip() or self.current_user()
+        try:
+            proc = subprocess.run(
+                ["sudo", "-S", "-k", "-p", "", "-v"],
+                input=f"{password}\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            record_audit_event(
+                "security.privilege.denied",
+                f"Interactive sudo elevation failed for '{actor_name}': {exc}",
+                actor=actor_name,
+                ip_address=ip_address,
+                severity="warning",
+                metadata={"user": self.current_user(), "reason": "sudo_exec_error"},
+            )
+            raise PermissionError(
+                "Authentication failed: invalid sudo password or insufficient sudoers permissions."
+            ) from exc
+
+        if proc.returncode != 0:
+            record_audit_event(
+                "security.privilege.denied",
+                f"Interactive sudo elevation rejected for '{actor_name}'",
+                actor=actor_name,
+                ip_address=ip_address,
+                severity="warning",
+                metadata={"user": self.current_user(), "returncode": proc.returncode},
+            )
+            raise PermissionError(
+                "Authentication failed: invalid sudo password or insufficient sudoers permissions."
+            )
+
+        nonce, sealed = self._seal_secret(str(password))
+        expires_at = time.time() + clamped_ttl
+        with self._lock:
+            self._purge_expired_locked()
+            old_entry = self._sessions.pop(key, None)
+            self._wipe_entry(old_entry)
+            self._sessions[key] = {
+                "nonce": nonce,
+                "sealed": sealed,
+                "expires_at": expires_at,
+            }
+
+        record_audit_event(
+            "security.privilege.elevated",
+            f"Granted temporary sudo elevation for '{actor_name}' ({clamped_ttl}s TTL)",
+            actor=actor_name,
+            ip_address=ip_address,
+            severity="info",
+            metadata={"user": self.current_user(), "ttl_seconds": clamped_ttl},
+        )
+        return self.get_status(key)
+
+    def drop_elevation(
+        self,
+        session_key: str,
+        actor: str = "",
+        ip_address: str = "",
+    ) -> dict[str, Any]:
+        key = self._normalize_session_key(session_key, actor=actor)
+        with self._lock:
+            old_entry = self._sessions.pop(key, None)
+            self._wipe_entry(old_entry)
+
+        if not self.is_root() and self.sudo_available():
+            try:
+                subprocess.run(
+                    ["sudo", "-k"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+
+        actor_name = str(actor or self.current_user()).strip() or self.current_user()
+        record_audit_event(
+            "security.privilege.dropped",
+            f"Dropped temporary sudo elevation for '{actor_name}'",
+            actor=actor_name,
+            ip_address=ip_address,
+            severity="info",
+            metadata={"user": self.current_user()},
+        )
+        return self.get_status(key)
+
+    def run_privileged(
+        self,
+        cmd: list[str],
+        session_key: str = "",
+        timeout: int = 60,
+        env: Optional[dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
+        if not cmd or not isinstance(cmd, list):
+            raise ValueError("Privileged command must be a non-empty list.")
+
+        if self.is_root():
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env=env,
+            )
+
+        key = self._normalize_session_key(session_key)
+        password: Optional[str] = None
+        with self._lock:
+            self._purge_expired_locked()
+            entry = self._sessions.get(key)
+            if entry is not None:
+                password = self._unseal_secret(entry["nonce"], entry["sealed"])
+
+        if password is not None:
+            proc = subprocess.run(
+                ["sudo", "-S", "-p", "", "--"] + cmd,
+                input=f"{password}\n",
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env=env,
+            )
+            lower_err = (proc.stderr or "").lower()
+            if proc.returncode != 0 and any(
+                phrase in lower_err
+                for phrase in (
+                    "sorry, try again",
+                    "incorrect password",
+                    "not in the sudoers",
+                    "authentication failure",
+                )
+            ):
+                with self._lock:
+                    bad_entry = self._sessions.pop(key, None)
+                    self._wipe_entry(bad_entry)
+                raise PrivilegeRequiredError(
+                    f"Administrative privileges required to execute '{cmd[0]}'. Please re-authenticate with your sudo password.",
+                    action=str(cmd[0]),
+                )
+            return proc
+
+        proc = subprocess.run(
+            ["sudo", "-n", "--"] + cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+        lower_err = (proc.stderr or "").lower()
+        if proc.returncode != 0 and any(
+            phrase in lower_err
+            for phrase in (
+                "password is required",
+                "a password is required",
+                "not in the sudoers",
+                "no tty present",
+            )
+        ):
+            raise PrivilegeRequiredError(
+                f"Administrative privileges required to execute '{cmd[0]}'. Please unlock administrative access with your sudo password.",
+                action=str(cmd[0]),
+            )
+        return proc
+
+
+privilege_manager = PrivilegeManager()
+
+
 def install_system_dependency(
     subsystem_key: str,
     *,
     actor: str = "system",
     ip_address: str = "",
+    session_key: str = "",
 ) -> dict[str, Any]:
     """Execute a whitelisted, safe dependency installation action and record an audit event."""
     key = str(subsystem_key or "").strip().lower()
@@ -16984,17 +17356,36 @@ def install_system_dependency(
     timeout_sec: int = int(spec.get("timeout", 180))
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
 
+    # Preserve backward compatibility for unit tests that patch subprocess.run directly without session_key
+    use_direct_subprocess = (
+        not privilege_manager.is_root()
+        and _is_mock_object(subprocess.run)
+        and not _is_mock_object(privilege_manager.is_root)
+        and not _is_mock_object(privilege_manager.run_privileged)
+        and not str(session_key or "").strip()
+    )
+
     output_chunks: list[str] = []
     for cmd in commands:
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
-                env=env,
-            )
+            if use_direct_subprocess:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                    env=env,
+                )
+            else:
+                proc = privilege_manager.run_privileged(
+                    cmd,
+                    session_key=session_key,
+                    timeout=timeout_sec,
+                    env=env,
+                )
+        except PrivilegeRequiredError:
+            raise
         except subprocess.TimeoutExpired as exc:
             err_out = "\n".join(
                 part

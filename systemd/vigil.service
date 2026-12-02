@@ -5,16 +5,29 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
-Group=root
+User=vigil
+Group=vigil
+SupplementaryGroups=docker systemd-journal adm
 WorkingDirectory=/opt/vigil
 Environment="PYTHONUNBUFFERED=1"
+Environment="RAID_STATE_DB=/var/lib/vigil/raidcheck.sqlite3"
 EnvironmentFile=-/etc/vigil/vigil.env
 ExecStart=/opt/vigil/.venv/bin/python /opt/vigil/main.py web --host 0.0.0.0 --port 8000
 Restart=always
 RestartSec=5
 TimeoutStopSec=10
 LimitNOFILE=65536
+
+# Principle of Least Privilege hardening
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ReadWritePaths=/var/lib/vigil /var/lib/raidcheck /var/log/vigil /opt/vigil/stacks
+# NoNewPrivileges=no is required when using interactive JIT sudo elevation
+NoNewPrivileges=no
 
 [Install]
 WantedBy=multi-user.target

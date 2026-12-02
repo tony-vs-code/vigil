@@ -90,9 +90,11 @@ jobs:
             git push origin main
           fi
 
-          # 1. Build distribution package archives (wheel and sdist)
+          # 1. Build distribution package archives (wheel, sdist, and Debian .deb)
           echo "==> Building release distribution packages with uv build..."
           uv build
+          echo "==> Building Debian (.deb) package..."
+          bash scripts/build_deb.sh
 
           # 2. Create and push annotated tag
           if ! git rev-parse "$TAG" >/dev/null 2>&1; then

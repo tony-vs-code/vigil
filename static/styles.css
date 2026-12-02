@@ -2221,74 +2221,91 @@ hr.overview-flow-divider {
   margin-top: 2px;
 }
 
-/* Overview Health Status Ribbon */
-.overview-status-ribbon {
+/* Clean Typographic Page Summary Strips (Decluttered from Pill Ribbons) */
+.overview-status-ribbon,
+.status-ribbon-compact,
+.status-ribbon-compact.overview-ribbon-flat,
+.probes-status-ribbon,
+.services-status-ribbon,
+.audit-status-ribbon,
+.backups-status-ribbon,
+.cron-status-ribbon {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  gap: 8px 24px;
   background: transparent;
   border: none;
-  padding: 0;
-  margin-bottom: 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  box-shadow: none;
+  padding: 6px 0 12px 0;
+  margin-bottom: 18px;
+  min-height: 36px;
   width: 100%;
 }
 
-.status-ribbon-compact {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-}
-
-/* Flat ribbon variant for overview flow layout — no container chrome */
 .overview-status-ribbon.overview-ribbon-flat {
   background: transparent;
   border: none;
   border-radius: 0;
   box-shadow: none;
-  padding: 0 0 16px 0;
-  margin-bottom: 20px;
+  padding: 6px 0 12px 0;
+  margin-bottom: 18px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-wrap: wrap;
-  align-items: stretch;
-  gap: 10px;
+  align-items: baseline;
+  gap: 8px 24px;
+  min-height: 36px;
   width: 100%;
 }
 
-.status-ribbon-compact.overview-ribbon-flat {
+.status-ribbon-item,
+.overview-ribbon-flat .status-ribbon-item {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+  flex: 0 1 auto;
+  min-width: 0;
   background: transparent;
   border: none;
   border-radius: 0;
+  padding: 0;
   box-shadow: none;
-  padding: 0 0 16px 0;
-  margin-bottom: 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: stretch;
-  gap: 10px;
-  width: 100%;
+  transition: none;
 }
 
-.overview-ribbon-flat .status-ribbon-item {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  flex: 1 1 160px;
-  min-width: 0;
+.status-ribbon-item:hover {
+  border-color: transparent;
 }
 
+.overview-status-ribbon > .status-ribbon-item + .status-ribbon-item,
+.status-ribbon-compact > .status-ribbon-item + .status-ribbon-item {
+  border-left: 1px solid var(--border-subtle);
+  padding-left: 20px;
+}
+
+.status-ribbon-badge-group,
 .overview-ribbon-flat .status-ribbon-badge-group {
-  display: flex;
-  align-items: center;
+  display: inline-flex;
+  align-items: baseline;
   gap: 8px;
   flex-shrink: 0;
 }
 
+.status-ribbon-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.status-ribbon-desc,
 .overview-ribbon-flat .status-ribbon-desc {
   font-size: 0.76rem;
   color: var(--text-muted);
@@ -2298,73 +2315,63 @@ hr.overview-flow-divider {
   text-overflow: unset;
 }
 
+.status-ribbon-divider,
 .overview-ribbon-flat .status-ribbon-divider {
   display: none;
 }
 
-.status-ribbon-item {
-  display: flex;
+/* Tabular Typographic Numerals inside Page Summaries */
+.pill-counter,
+.overview-status-ribbon .pill-counter,
+.overview-status-ribbon .count-number,
+.overview-status-ribbon .status-badge,
+.status-ribbon-compact .pill-counter,
+.status-ribbon-compact .count-number,
+.status-ribbon-compact .status-badge {
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-  flex: 1 1 150px;
-  background: rgba(15, 23, 42, 0.6);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  padding: 8px 14px;
-  transition: border-color var(--transition-fast);
-}
-
-.status-ribbon-item:hover {
-  border-color: rgba(56, 189, 248, 0.35);
-}
-
-.status-ribbon-badge-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.status-ribbon-label {
-  font-size: 0.84rem;
-  font-weight: 700;
+  gap: 5px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  box-shadow: none;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+  font-weight: 600;
+  font-size: 0.92rem;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  text-transform: none;
   color: var(--text-primary);
-  white-space: nowrap;
 }
 
-.status-ribbon-desc {
-  font-size: 0.76rem;
-  color: var(--text-muted);
-  white-space: normal;
-  overflow: visible;
-  line-height: 1.25;
-}
-
-.status-ribbon-divider {
-  display: none;
+.overview-status-ribbon .status-badge .status-dot,
+.status-ribbon-compact .status-badge .status-dot {
+  width: 6px;
+  height: 6px;
 }
 
 .btn-ribbon-nav {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
+  gap: 5px;
+  padding: 2px 6px;
   border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--accent-primary);
   font-size: 0.76rem;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .btn-ribbon-nav:hover {
-  background: rgba(56, 189, 248, 0.12);
-  border-color: rgba(56, 189, 248, 0.35);
-  color: var(--accent-primary);
+  background: rgba(56, 189, 248, 0.1);
+  color: #7dd3fc;
 }
 
 @media (max-width: 900px) {
@@ -2373,13 +2380,18 @@ hr.overview-flow-divider {
   .status-ribbon-compact {
     display: flex;
     flex-wrap: wrap;
-    align-items: stretch;
-    gap: 10px;
+    align-items: baseline;
+    gap: 8px 16px;
   }
   .status-ribbon-item,
   .overview-ribbon-flat .status-ribbon-item {
-    flex: 1 1 140px;
-    min-width: 130px;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .overview-status-ribbon > .status-ribbon-item + .status-ribbon-item,
+  .status-ribbon-compact > .status-ribbon-item + .status-ribbon-item {
+    border-left: none;
+    padding-left: 0;
   }
   .status-ribbon-divider,
   .overview-ribbon-flat .status-ribbon-divider {
@@ -5777,7 +5789,8 @@ hr.overview-flow-divider {
   .smart-modal-card,
   .firewall-modal-card,
   .registry-modal-card,
-  .dependencies-modal-card {
+  .dependencies-modal-card,
+  .sudo-modal-card {
     width: 95vw !important;
     max-width: 95vw !important;
     max-height: 92vh !important;
@@ -9676,22 +9689,28 @@ hr.overview-flow-divider {
 .btn-dependencies-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 12px;
-  border-radius: 999px;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
   font-size: 0.78rem;
   font-weight: 600;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-card-elevated);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
 }
 
+.btn-dependencies-pill:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
 .dep-indicator-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
@@ -9699,24 +9718,24 @@ hr.overview-flow-divider {
 
 .btn-dependencies-pill.dep-healthy {
   color: var(--state-clean);
-  background: rgba(16, 185, 129, 0.1);
-  border-color: rgba(16, 185, 129, 0.28);
+  background: transparent;
+  border-color: transparent;
 }
 
 .btn-dependencies-pill.dep-healthy:hover {
-  background: rgba(16, 185, 129, 0.18);
-  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.25);
 }
 
 .btn-dependencies-pill.dep-warning {
   color: #fbbf24;
-  background: rgba(245, 158, 11, 0.16);
-  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+  border-color: rgba(245, 158, 11, 0.28);
 }
 
 .btn-dependencies-pill.dep-warning:hover {
-  background: rgba(245, 158, 11, 0.24);
-  border-color: rgba(245, 158, 11, 0.7);
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 .dependency-banner {
@@ -9934,43 +9953,47 @@ hr.overview-flow-divider {
   border: 0;
 }
 
-.docker-filter-toolbar {
+.docker-filter-toolbar,
+.docker-filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
   margin-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 6px;
 }
 
 .docker-filter-pills {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
 }
 
 .docker-filter-pill {
-  padding: 5px 12px;
+  padding: 5px 10px;
   font-size: 0.8rem;
   font-weight: 500;
-  color: var(--text-secondary);
-  background: var(--bg-card-elevated);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .docker-filter-pill:hover {
   color: var(--text-primary);
-  border-color: var(--accent-primary);
+  background: rgba(255, 255, 255, 0.04);
 }
 
 .docker-filter-pill.active {
-  color: var(--text-primary);
-  background: rgba(56, 189, 248, 0.16);
-  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  background: rgba(56, 189, 248, 0.08);
+  border-bottom-color: var(--accent-primary);
 }
 
 .docker-updates-inline-banner {
@@ -10229,6 +10252,212 @@ hr.overview-flow-divider {
   color: #fbbf24;
   border-color: rgba(245, 158, 11, 0.45);
 }
+
+/* =========================================================================
+ * Sleek Topbar Controls & Cockpit-Style Sudo Privilege Elevation UI
+ * ========================================================================= */
+
+.topbar-right {
+  gap: 10px;
+}
+
+.topbar-right .taskmgr-speed-control {
+  background: transparent;
+  border-color: transparent;
+  padding: 4px 6px;
+}
+
+.topbar-right .taskmgr-speed-control:hover,
+.topbar-right .taskmgr-speed-control:focus-within {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--border-subtle);
+}
+
+.topbar-right .btn-topbar-notif {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
+}
+
+.topbar-right .btn-topbar-notif:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-subtle);
+}
+
+.nav-privilege-indicator {
+  display: inline-flex;
+  align-items: center;
+}
+
+.btn-privilege-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-privilege-trigger:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-strong, rgba(148, 163, 184, 0.35));
+}
+
+.btn-privilege-trigger.priv-readonly {
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+}
+
+.btn-privilege-trigger.priv-sudo {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.btn-privilege-trigger.priv-sudo:hover {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.btn-privilege-trigger.priv-root {
+  color: var(--accent-primary, #38bdf8);
+  background: rgba(56, 189, 248, 0.06);
+  border-color: rgba(56, 189, 248, 0.25);
+}
+
+.sudo-modal-card {
+  max-width: 480px;
+}
+
+.sudo-modal-icon {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.sudo-reason-banner {
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  color: #fde68a;
+  font-size: 0.83rem;
+  line-height: 1.45;
+}
+
+.sudo-user-info-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.sudo-mode-text {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.sudo-mode-text.priv-sudo {
+  color: #34d399;
+}
+
+.sudo-mode-text.priv-root {
+  color: var(--accent-primary, #38bdf8);
+}
+
+.sudo-mode-text.priv-readonly {
+  color: var(--text-muted);
+}
+
+@media (max-width: 768px) {
+  .topbar-right {
+    gap: 6px;
+  }
+
+  .btn-privilege-trigger {
+    padding: 4px 8px;
+    font-size: 0.74rem;
+  }
+}
+
+/* Typographic Ribbon State Colors (declared after standalone .status-badge definitions) */
+.overview-status-ribbon .status-badge.status-ok,
+.overview-status-ribbon .status-badge.status-clean,
+.overview-status-ribbon .status-badge.status-verified,
+.overview-status-ribbon .count-number.count-ok,
+.status-ribbon-compact .status-badge.status-ok,
+.status-ribbon-compact .status-badge.status-clean,
+.status-ribbon-compact .count-number.count-ok {
+  color: var(--state-clean, #34d399);
+  background: transparent;
+  border: none;
+}
+
+.overview-status-ribbon .status-badge.status-warn,
+.overview-status-ribbon .status-badge.status-degraded,
+.overview-status-ribbon .status-badge.status-recovering,
+.overview-status-ribbon .count-number.count-warn,
+.status-ribbon-compact .status-badge.status-warn,
+.status-ribbon-compact .status-badge.status-degraded,
+.status-ribbon-compact .count-number.count-warn {
+  color: #fbbf24;
+  background: transparent;
+  border: none;
+}
+
+.overview-status-ribbon .status-badge.status-danger,
+.overview-status-ribbon .status-badge.status-crit,
+.overview-status-ribbon .status-badge.status-failed,
+.overview-status-ribbon .status-badge.status-error,
+.overview-status-ribbon .count-number.count-crit,
+.status-ribbon-compact .status-badge.status-danger,
+.status-ribbon-compact .status-badge.status-crit,
+.status-ribbon-compact .status-badge.status-failed,
+.status-ribbon-compact .status-badge.status-error,
+.status-ribbon-compact .count-number.count-crit {
+  color: #f87171;
+  background: transparent;
+  border: none;
+}
+
+.overview-status-ribbon .status-badge.status-info,
+.status-ribbon-compact .status-badge.status-info {
+  color: var(--accent-primary, #38bdf8);
+  background: transparent;
+  border: none;
+}
+
+.overview-status-ribbon .status-badge.status-muted,
+.overview-status-ribbon .status-badge.status-none,
+.overview-status-ribbon .status-badge.status-unknown,
+.overview-status-ribbon .status-badge.status-disabled,
+.status-ribbon-compact .status-badge.status-muted,
+.status-ribbon-compact .status-badge.status-none,
+.status-ribbon-compact .status-badge.status-unknown {
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+}
+
 
 
 

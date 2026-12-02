@@ -25,7 +25,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import psutil
@@ -752,6 +752,27 @@ def _extract_session_token(request: Request) -> Optional[str]:
     return None
 
 
+def _extract_session_key(request: Request, user: str = "") -> str:
+    cookie_token = (
+        request.cookies.get("vigil_session")
+        or request.cookies.get("session_token")
+        or ""
+    ).strip()
+    if cookie_token:
+        return cookie_token
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        bearer = auth_header[7:].strip()
+        if bearer:
+            return bearer
+    query_token = (request.query_params.get("token") or "").strip()
+    if query_token:
+        return query_token
+    if isinstance(user, dict):
+        return str(user.get("username") or "default").strip()
+    return str(user or "default").strip()
+
+
 def require_auth(request: Request) -> str:
     token = _extract_session_token(request)
     try:
@@ -1360,6 +1381,76 @@ class DependencyInstallRequest(BaseModel):
     subsystem: str
 
 
+class PrivilegeElevateRequest(BaseModel):
+    password: str
+    ttl_minutes: int = 15
+
+
+@app.exception_handler(main.PrivilegeRequiredError)
+async def privilege_required_exception_handler(
+    _request: Request, exc: main.PrivilegeRequiredError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=403,
+        content={
+            "detail": str(exc),
+            "code": "PRIVILEGE_REQUIRED",
+            "privilege_required": True,
+            "action": getattr(exc, "action", ""),
+        },
+    )
+
+
+@app.get("/api/system/privileges")
+async def api_get_system_privileges(
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key = _extract_session_key(request, _user)
+    return await asyncio.to_thread(main.privilege_manager.get_status, session_key)
+
+
+@app.post("/api/system/privileges/elevate")
+async def api_elevate_system_privileges(
+    payload: PrivilegeElevateRequest,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key = _extract_session_key(request, _user)
+    client_ip = _get_client_ip(request)
+    ttl_seconds = max(60, min(3600, int(payload.ttl_minutes) * 60))
+    try:
+        return await asyncio.to_thread(
+            main.privilege_manager.verify_and_elevate,
+            session_key,
+            payload.password,
+            ttl_seconds=ttl_seconds,
+            actor=_user,
+            ip_address=client_ip,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/system/privileges/drop")
+async def api_drop_system_privileges(
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key = _extract_session_key(request, _user)
+    client_ip = _get_client_ip(request)
+    return await asyncio.to_thread(
+        main.privilege_manager.drop_elevation,
+        session_key,
+        actor=_user,
+        ip_address=client_ip,
+    )
+
+
 @app.get("/api/system/dependencies")
 async def api_system_dependencies(_user: str = Depends(require_auth)) -> dict[str, Any]:
     try:
@@ -1383,13 +1474,17 @@ async def api_install_system_dependency(
         else (str(_user) if _user else "admin")
     )
     client_ip = request.client.host if request.client else ""
+    session_key = _extract_session_key(request, actor)
     try:
         result = await asyncio.to_thread(
             main.install_system_dependency,
             payload.subsystem,
             actor=actor,
             ip_address=client_ip,
+            session_key=session_key,
         )
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:

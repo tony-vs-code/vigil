@@ -70,6 +70,9 @@ let cachedAppTemplates = [];
 let currentAppCatalogCategory = "All";
 let activeStackEditorTab = "compose";
 let cachedStorageDisks = null;
+let privilegeStatus = null;
+let pendingPrivilegedRetry = null;
+let privilegeCountdownTimer = null;
 
 const MEMORY_HISTORY_LIMIT = 60;
 const memoryHistoryBuffer = [];
@@ -5874,6 +5877,7 @@ function onAuthenticatedSuccess(username) {
   fetchDockerUpdates({ background: true });
   fetchContainerRegistries();
   fetchSystemDependencies({ silent: true });
+  fetchPrivilegeStatus();
   fetchPackageUpdates();
   fetchInstalledPackages("", 1);
   fetchSystemUsers();
@@ -5891,6 +5895,12 @@ function onAuthenticatedSuccess(username) {
 }
 
 async function handleUnauthorized() {
+  if (privilegeCountdownTimer) {
+    window.clearInterval(privilegeCountdownTimer);
+    privilegeCountdownTimer = null;
+  }
+  privilegeStatus = null;
+  pendingPrivilegedRetry = null;
   setStoredToken("");
   await checkAuthStatus();
 }
@@ -6891,6 +6901,319 @@ async function fetchSystemDependencies({ silent = true } = {}) {
   }
 }
 
+/* =========================================================================
+ * Cockpit-Style Interactive Sudo Privilege Elevation UI
+ * ========================================================================= */
+
+function formatPrivilegeRemaining(remainingSeconds) {
+  const secs = Math.max(0, Number(remainingSeconds) || 0);
+  if (secs <= 0) return "<1m";
+  if (secs < 60) return "<1m";
+  return `${Math.ceil(secs / 60)}m`;
+}
+
+function stopPrivilegeCountdownTimer() {
+  if (privilegeCountdownTimer) {
+    window.clearInterval(privilegeCountdownTimer);
+    privilegeCountdownTimer = null;
+  }
+}
+
+function startPrivilegeCountdownTimer() {
+  stopPrivilegeCountdownTimer();
+  if (!privilegeStatus || privilegeStatus.mode !== "sudo" || Number(privilegeStatus.remaining_seconds || 0) <= 0) {
+    return;
+  }
+  privilegeCountdownTimer = window.setInterval(() => {
+    if (!privilegeStatus || privilegeStatus.mode !== "sudo") {
+      stopPrivilegeCountdownTimer();
+      return;
+    }
+    const nextRemaining = Math.max(0, Number(privilegeStatus.remaining_seconds || 0) - 30);
+    privilegeStatus = { ...privilegeStatus, remaining_seconds: nextRemaining };
+    renderPrivilegeStatus(privilegeStatus);
+    if (nextRemaining <= 0) {
+      stopPrivilegeCountdownTimer();
+      fetchPrivilegeStatus();
+    }
+  }, 30000);
+}
+
+function setSudoModalFeedback(message, type = "error") {
+  const feedbackEl = document.getElementById("sudo-modal-feedback");
+  if (!feedbackEl) return;
+  const text = String(message || "").trim();
+  if (!text) {
+    feedbackEl.textContent = "";
+    feedbackEl.className = "auth-alert hidden";
+    return;
+  }
+  feedbackEl.textContent = text;
+  feedbackEl.className = `auth-alert ${type === "success" ? "feedback-success" : "feedback-error"}`;
+  feedbackEl.classList.remove("hidden");
+}
+
+function renderPrivilegeStatus(status = privilegeStatus) {
+  const btn = document.getElementById("btn-privilege-status");
+  const labelEl = document.getElementById("nav-privilege-label");
+  const userInfoEl = document.getElementById("sudo-modal-user-info");
+  const dropBtn = document.getElementById("btn-drop-sudo-privileges");
+  const submitBtn = document.getElementById("btn-submit-sudo-elevate");
+  const passwordGroup = document.getElementById("sudo-password-group");
+  const ttlGroup = document.getElementById("sudo-ttl-group");
+
+  const mode = (status && status.mode) || "readonly";
+  const user = (status && status.user) || "host";
+  const remLabel = formatPrivilegeRemaining(status?.remaining_seconds);
+  const sudoAvailable = status?.sudo_available !== false;
+
+  if (btn) {
+    btn.classList.remove("priv-readonly", "priv-sudo", "priv-root");
+    const iconSvg = btn.querySelector("svg.priv-icon");
+    if (mode === "root") {
+      btn.classList.add("priv-root");
+      btn.setAttribute(
+        "title",
+        "Running as root (full host privileges). For least-privilege hardening, run Vigil as a non-root user with sudo."
+      );
+      if (labelEl) labelEl.textContent = "Root";
+      if (iconSvg) {
+        iconSvg.innerHTML =
+          '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>';
+      }
+    } else if (mode === "sudo") {
+      btn.classList.add("priv-sudo");
+      btn.setAttribute(
+        "title",
+        `Elevated admin session active (${remLabel} remaining). Click to manage or drop privileges.`
+      );
+      if (labelEl) labelEl.textContent = `Admin · ${remLabel}`;
+      if (iconSvg) {
+        iconSvg.innerHTML =
+          '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 9.9-1"></path>';
+      }
+    } else {
+      btn.classList.add("priv-readonly");
+      btn.setAttribute(
+        "title",
+        "Read-Only session. Click to unlock temporary administrative sudo access."
+      );
+      if (labelEl) labelEl.textContent = "Read-Only";
+      if (iconSvg) {
+        iconSvg.innerHTML =
+          '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path>';
+      }
+    }
+  }
+
+  if (userInfoEl) {
+    const safeUser = escapeHtml(user);
+    if (mode === "root") {
+      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeUser}</strong></span><span class="sudo-mode-text priv-root">Root (Full Access)</span>`;
+    } else if (mode === "sudo") {
+      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeUser}</strong></span><span class="sudo-mode-text priv-sudo">Admin Elevated · ${escapeHtml(remLabel)} remaining</span>`;
+    } else {
+      const sudoHint = sudoAvailable ? "Read-Only (sudo available)" : "Read-Only (sudo unavailable)";
+      userInfoEl.innerHTML = `<span>User: <strong class="mono-text">${safeUser}</strong></span><span class="sudo-mode-text priv-readonly">${escapeHtml(sudoHint)}</span>`;
+    }
+  }
+
+  if (dropBtn) {
+    dropBtn.classList.toggle("hidden", mode !== "sudo");
+  }
+
+  const isRoot = mode === "root";
+  if (passwordGroup) passwordGroup.classList.toggle("hidden", isRoot);
+  if (ttlGroup) ttlGroup.classList.toggle("hidden", isRoot);
+  if (submitBtn) {
+    submitBtn.classList.toggle("hidden", isRoot);
+    submitBtn.disabled = !sudoAvailable && !isRoot;
+  }
+}
+
+async function fetchPrivilegeStatus() {
+  try {
+    const resp = await apiFetch("/api/system/privileges");
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    privilegeStatus = data;
+    renderPrivilegeStatus(data);
+    if (data && data.mode === "sudo" && Number(data.remaining_seconds || 0) > 0) {
+      startPrivilegeCountdownTimer();
+    } else {
+      stopPrivilegeCountdownTimer();
+    }
+    return data;
+  } catch (err) {
+    console.debug("Failed to fetch privilege status:", err);
+    return null;
+  }
+}
+
+function openSudoElevateModal(reason = "", retryCallback = null) {
+  const modal = document.getElementById("modal-sudo-elevate");
+  if (!modal) return;
+
+  pendingPrivilegedRetry = typeof retryCallback === "function" ? retryCallback : null;
+  setSudoModalFeedback("");
+
+  const pwdInput = document.getElementById("sudo-password-input");
+  if (pwdInput) pwdInput.value = "";
+
+  const reasonEl = document.getElementById("sudo-modal-reason");
+  if (reasonEl) {
+    const reasonText = String(reason || "").trim();
+    if (reasonText) {
+      reasonEl.textContent = reasonText;
+      reasonEl.classList.remove("hidden");
+    } else if (privilegeStatus?.mode === "root") {
+      reasonEl.textContent =
+        "Vigil is currently running as root. For least-privilege hardening, consider running Vigil under a non-root service user with sudo.";
+      reasonEl.classList.remove("hidden");
+    } else {
+      reasonEl.classList.add("hidden");
+    }
+  }
+
+  renderPrivilegeStatus(privilegeStatus);
+  if (!privilegeStatus) {
+    fetchPrivilegeStatus();
+  }
+
+  modal.classList.remove("hidden");
+  if (privilegeStatus?.mode !== "root") {
+    window.setTimeout(() => pwdInput?.focus(), 40);
+  }
+}
+
+function closeSudoElevateModal({ clearRetry = true } = {}) {
+  const modal = document.getElementById("modal-sudo-elevate");
+  const pwdInput = document.getElementById("sudo-password-input");
+  if (pwdInput) pwdInput.value = "";
+  setSudoModalFeedback("");
+  modal?.classList.add("hidden");
+  if (clearRetry) {
+    pendingPrivilegedRetry = null;
+  }
+}
+
+async function handleSubmitSudoElevate(e) {
+  if (e) e.preventDefault();
+  const pwdInput = document.getElementById("sudo-password-input");
+  const ttlSelect = document.getElementById("sudo-ttl-select");
+  const submitBtn = document.getElementById("btn-submit-sudo-elevate");
+
+  const password = pwdInput?.value || "";
+  const ttlMinutes = parseInt(ttlSelect?.value || "15", 10) || 15;
+
+  if (!password) {
+    setSudoModalFeedback("Please enter your sudo password.", "error");
+    pwdInput?.focus();
+    return;
+  }
+
+  setSudoModalFeedback("");
+  const origText = submitBtn ? submitBtn.textContent : "Unlock Administrative Access";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Unlocking...";
+  }
+
+  try {
+    const resp = await apiFetch("/api/system/privileges/elevate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password, ttl_minutes: ttlMinutes }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      setSudoModalFeedback(data.detail || data.message || "Sudo authentication failed.", "error");
+      return;
+    }
+
+    privilegeStatus = data;
+    renderPrivilegeStatus(data);
+    startPrivilegeCountdownTimer();
+
+    const retryFn = pendingPrivilegedRetry;
+    pendingPrivilegedRetry = null;
+    closeSudoElevateModal({ clearRetry: false });
+
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Administrative Access Unlocked",
+        message: `Sudo session elevated for ${ttlMinutes} minutes.`,
+        type: "success",
+      });
+    }
+
+    if (typeof retryFn === "function") {
+      await retryFn();
+    }
+  } catch (err) {
+    setSudoModalFeedback(err?.message || "Failed to elevate privileges.", "error");
+  } finally {
+    if (pwdInput) pwdInput.value = "";
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText || "Unlock Administrative Access";
+    }
+  }
+}
+
+async function handleDropSudoPrivileges() {
+  const dropBtn = document.getElementById("btn-drop-sudo-privileges");
+  const origText = dropBtn ? dropBtn.textContent : "Drop Privileges";
+  if (dropBtn) {
+    dropBtn.disabled = true;
+    dropBtn.textContent = "Dropping...";
+  }
+  try {
+    const resp = await apiFetch("/api/system/privileges/drop", {
+      method: "POST",
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      setSudoModalFeedback(data.detail || "Failed to drop privileges.", "error");
+      return;
+    }
+    privilegeStatus = data;
+    stopPrivilegeCountdownTimer();
+    renderPrivilegeStatus(data);
+    closeSudoElevateModal();
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Privileges Dropped",
+        message: "Session returned to Read-Only mode.",
+        type: "info",
+      });
+    }
+  } catch (err) {
+    setSudoModalFeedback(err?.message || "Failed to drop privileges.", "error");
+  } finally {
+    if (dropBtn) {
+      dropBtn.disabled = false;
+      dropBtn.textContent = origText || "Drop Privileges";
+    }
+  }
+}
+
+function handlePrivilegeRequiredResponse(resp, data, retryCallback = null) {
+  if (
+    resp &&
+    resp.status === 403 &&
+    data &&
+    (data.code === "PRIVILEGE_REQUIRED" || data.privilege_required === true)
+  ) {
+    openSudoElevateModal(
+      data.detail || "Administrative privileges are required for this action. Enter your sudo password to elevate this session.",
+      retryCallback
+    );
+    return true;
+  }
+  return false;
+}
+
 function openSystemDependenciesModal() {
   const modal = document.getElementById("modal-system-dependencies");
   if (!modal) return;
@@ -6927,6 +7250,13 @@ async function handleInstallDependency(subsystemKey, btnEl = null) {
       body: JSON.stringify({ subsystem: key }),
     });
     const data = await resp.json().catch(() => ({}));
+
+    if (
+      typeof handlePrivilegeRequiredResponse === "function" &&
+      handlePrivilegeRequiredResponse(resp, data, () => handleInstallDependency(key, btnEl))
+    ) {
+      return;
+    }
 
     if (data.dependencies) {
       systemDependencies = data.dependencies;
@@ -17566,6 +17896,12 @@ async function handleFirewallFormSubmit(e) {
       body: JSON.stringify({ action, port, proto, from_ip }),
     });
     const data = await resp.json().catch(() => ({}));
+    if (
+      typeof handlePrivilegeRequiredResponse === "function" &&
+      handlePrivilegeRequiredResponse(resp, data, () => handleFirewallFormSubmit(e))
+    ) {
+      return;
+    }
     if (!resp.ok) {
       throw new Error(data.detail || data.message || `Failed to add firewall rule (HTTP ${resp.status})`);
     }
@@ -17605,6 +17941,12 @@ async function deleteFirewallRule(ruleIndex) {
       method: "DELETE",
     });
     const data = await resp.json().catch(() => ({}));
+    if (
+      typeof handlePrivilegeRequiredResponse === "function" &&
+      handlePrivilegeRequiredResponse(resp, data, () => deleteFirewallRule(ruleIndex))
+    ) {
+      return;
+    }
     if (!resp.ok) {
       throw new Error(data.detail || data.message || `Failed to delete rule #${ruleIndex} (HTTP ${resp.status})`);
     }
@@ -20432,6 +20774,34 @@ function initDashboard() {
     .getElementById("btn-copy-snapshot-summary")
     ?.addEventListener("click", copySnapshotSummaryToClipboard);
 
+  // Cockpit-Style Sudo Privilege Elevation Modal Handlers
+  document
+    .getElementById("btn-privilege-status")
+    ?.addEventListener("click", () => openSudoElevateModal());
+
+  document
+    .getElementById("btn-close-sudo-modal")
+    ?.addEventListener("click", () => closeSudoElevateModal());
+
+  document
+    .getElementById("btn-cancel-sudo-modal")
+    ?.addEventListener("click", () => closeSudoElevateModal());
+
+  document
+    .getElementById("btn-drop-sudo-privileges")
+    ?.addEventListener("click", handleDropSudoPrivileges);
+
+  document
+    .getElementById("sudo-elevate-form")
+    ?.addEventListener("submit", handleSubmitSudoElevate);
+
+  const sudoModal = document.getElementById("modal-sudo-elevate");
+  sudoModal?.addEventListener("click", (e) => {
+    if (e.target === sudoModal) {
+      closeSudoElevateModal();
+    }
+  });
+
   // Subsystem Dependency Diagnostics & Guided Setup Handlers
   document
     .getElementById("btn-open-dependencies-modal")
@@ -20478,6 +20848,11 @@ function initDashboard() {
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      const sudoElevateModal = document.getElementById("modal-sudo-elevate");
+      if (sudoElevateModal && !sudoElevateModal.classList.contains("hidden")) {
+        closeSudoElevateModal();
+        return;
+      }
       const dependenciesModal = document.getElementById("modal-system-dependencies");
       if (dependenciesModal && !dependenciesModal.classList.contains("hidden")) {
         closeSystemDependenciesModal();

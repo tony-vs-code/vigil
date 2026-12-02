@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group vigil >/dev/null 2>&1; then
+            addgroup --system vigil >/dev/null 2>&1 || groupadd --system vigil
+        fi
+
+        if ! id -u vigil >/dev/null 2>&1; then
+            adduser --system --ingroup vigil --home /var/lib/vigil \
+                --no-create-home --shell /usr/sbin/nologin vigil >/dev/null 2>&1 \
+                || useradd --system --gid vigil --home-dir /var/lib/vigil \
+                    --shell /usr/sbin/nologin vigil
+        fi
+
+        for grp_name in docker systemd-journal adm; do
+            if getent group "$grp_name" >/dev/null 2>&1; then
+                usermod -aG "$grp_name" vigil >/dev/null 2>&1 || true
+            fi
+        done
+
+        install -d -o vigil -g vigil -m 0750 /var/lib/vigil /var/lib/raidcheck /var/log/vigil /opt/vigil/stacks
+        install -d -o root -g vigil -m 0750 /etc/vigil
+
+        if [ ! -d /opt/vigil/.venv ] && command -v python3 >/dev/null 2>&1; then
+            python3 -m venv /opt/vigil/.venv >/dev/null 2>&1 || true
+        fi
+
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable vigil.service >/dev/null 2>&1 || true
+            systemctl restart vigil.service >/dev/null 2>&1 || true
+        fi
+        ;;
+esac
+
+exit 0
