@@ -2310,7 +2310,9 @@ def api_update_apply(
         return main.apply_release_update(**kwargs)
     except main.PrivilegeRequiredError:
         raise
-    except (CalledProcessError, OSError) as exc:
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (CalledProcessError, OSError, RuntimeError) as exc:
         detail = (
             exc.output.decode("utf-8", errors="replace")
             if isinstance(exc, CalledProcessError) and exc.output

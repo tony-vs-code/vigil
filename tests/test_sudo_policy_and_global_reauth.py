@@ -221,6 +221,11 @@ class SudoPolicyAndReauthUnitTests(unittest.TestCase):
             self.assertTrue(st["is_sudoer"])
             mock_pty.assert_called_once()
             self.assertEqual(mock_pty.call_args.args[0], "sysadmin")
+            self.assertIn(f"-p '{main._SUDO_PTY_SENTINEL}'", mock_pty.call_args.args[2])
+            self.assertEqual(
+                mock_pty.call_args.kwargs.get("second_prompt_sentinel"),
+                main._SUDO_PTY_SENTINEL,
+            )
 
             proc = self.pm.run_privileged(
                 ["systemctl", "restart", "nginx.service"],
@@ -230,6 +235,11 @@ class SudoPolicyAndReauthUnitTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(mock_pty.call_count, 2)
             self.assertEqual(mock_pty.call_args.args[0], "sysadmin")
+            self.assertIn(f"-p '{main._SUDO_PTY_SENTINEL}'", mock_pty.call_args.args[2])
+            self.assertEqual(
+                mock_pty.call_args.kwargs.get("second_prompt_sentinel"),
+                main._SUDO_PTY_SENTINEL,
+            )
 
             # Verify plaintext secret never leaked into audit logs
             for row in self._get_audit_logs():
@@ -284,6 +294,73 @@ class SudoPolicyAndReauthUnitTests(unittest.TestCase):
                 mock_run.call_args.args[0],
                 ["sudo", "-n", "--", "apt-get", "update"],
             )
+
+    def test_kernel_no_new_privs_blocks_with_actionable_error_and_status_flag(self):
+        with (
+            patch.object(self.pm, "is_root", return_value=False),
+            patch.object(self.pm, "sudo_available", return_value=True),
+            patch.object(self.pm, "has_scoped_sudoers", return_value=False),
+            patch.object(main, "get_host_linux_user_info", side_effect=_fake_linux_user_info),
+            patch.object(main, "_has_kernel_no_new_privs", return_value=True),
+        ):
+            status = self.pm.get_status("sess-nnp")
+            self.assertTrue(status["no_new_privs"])
+
+            with self.assertRaises(PermissionError) as ctx:
+                self.pm.verify_and_elevate(
+                    "sess-nnp",
+                    "SysAdminPass#42",
+                    linux_username="sysadmin",
+                    actor="adminuser",
+                )
+            msg = str(ctx.exception)
+            self.assertIn("NoNewPrivs=1", msg)
+            self.assertIn("ProtectKernelTunables=yes", msg)
+            self.assertIn("systemctl restart vigil.service", msg)
+
+    def test_run_pty_su_command_waits_for_sentinel_after_slow_pam_and_strips_sentinel(self):
+        import sys
+
+        shim_dir = Path(self.temp_dir.name) / "su_shim_bin"
+        shim_dir.mkdir(parents=True)
+        su_shim = shim_dir / "su"
+        su_shim.write_text(
+            "\n".join([
+                f"#!{sys.executable}",
+                "import sys, time",
+                "sys.stdout.write('Password: ')",
+                "sys.stdout.flush()",
+                "pw1 = sys.stdin.readline().rstrip('\\r\\n')",
+                "# Simulate slow PAM authentication (>200ms, well past legacy 80ms blind timer)",
+                "time.sleep(0.25)",
+                "sys.stdout.write('__VIGIL_SUDO_PROMPT__')",
+                "sys.stdout.flush()",
+                "pw2 = sys.stdin.readline().rstrip('\\r\\n')",
+                "if pw1 != 'S3cretOne!' or pw2 != 'S3cretOne!':",
+                "    sys.stderr.write(f'MISMATCH pw1={pw1!r} pw2={pw2!r}\\n')",
+                "    sys.exit(1)",
+                "sys.stdout.write('pty-sentinel-verified\\n')",
+                "sys.stdout.flush()",
+            ]),
+            encoding="utf-8",
+        )
+        os.chmod(su_shim, 0o755)
+
+        orig_path = os.environ.get("PATH", "")
+        with patch.dict(os.environ, {"PATH": f"{shim_dir}{os.pathsep}{orig_path}"}):
+            rc, out = main._run_pty_su_command(
+                "sysadmin",
+                "S3cretOne!",
+                f"sudo -S -k -p '{main._SUDO_PTY_SENTINEL}' -v",
+                second_password="S3cretOne!",
+                timeout=10,
+                second_prompt_sentinel=main._SUDO_PTY_SENTINEL,
+            )
+
+        self.assertEqual(rc, 0, msg=out)
+        self.assertIn("pty-sentinel-verified", out)
+        self.assertNotIn(main._SUDO_PTY_SENTINEL, out)
+        self.assertNotIn("S3cretOne!", out)
 
 
 class SudoPolicyAndEndpointsIntegrationTests(unittest.TestCase):

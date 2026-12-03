@@ -2,6 +2,19 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.7.1] - 2026-12-03
+### Fixed
+- **Non-Root Sudo Unlock on Hardened Systemd Hosts (`systemd/vigil.service`, `install.sh`, `main.py`)**:
+  - Removed `ProtectKernelTunables=yes` and `ProtectKernelModules=yes` from `systemd/vigil.service` and `install.sh` (which silently forced kernel `NoNewPrivs=1` in systemd and stripped setuid-root from `/bin/su` and `/usr/bin/sudo`), while preserving `User=vigil`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=true`, `ProtectControlGroups=yes`, and `NoNewPrivileges=no`.
+  - Upgraded `_run_pty_su_command()` with controlling TTY binding (`TIOCSCTTY`), `LC_ALL=C`, and deterministic `__VIGIL_SUDO_PROMPT__` sentinel synchronization, eliminating the 80ms PAM timing race condition.
+  - Added `/proc/self/status` `NoNewPrivs=1` runtime detection (`_has_kernel_no_new_privs()`) surfacing clear remediation instructions and the `no_new_privs` status flag.
+- **Always-Reliable GitHub Release Detection (`main.py`)**: Updated `check_for_release_update()` to check the read-only GitHub Releases API whenever local `git fetch` fails or local tags do not contain a newer release—working reliably under `User=vigil` + `ProtectSystem=strict` and `.deb` installs without `.git`—and added `update_source` (`"github_api"` | `"git"`) and `release_url` fields.
+- **Hardened 1-Click Self-Update via `systemd-run` (`main.py`, `api.py`)**: Updated `apply_release_update()` to enforce `PrivilegeManager` sudo elevation (`403 PRIVILEGE_REQUIRED`), validate strict semver tags (`400` on invalid tags), record `system.update.apply` audit events, and execute the update script outside `vigil.service`'s read-only `ProtectSystem=strict` mount namespace and cgroup via `systemd-run` (with `/bin/bash -c` fallback), supporting both Git installs (`safe.directory`, `git fetch --tags --force`, `git checkout -f`, `UV_PYTHON_INSTALL_DIR` non-root `uv` install, `chmod -R a+rX`, `vigil` dir permissions, `systemd/vigil.service` sync, `daemon-reload`, delayed restart) and `.deb` installs (`vigil_<ver>_all.deb` + `dpkg -i`).
+
+### Added
+- **Hardened Self-Update & Privilege Test Coverage (`tests/test_self_update_hardened.py`, `tests/test_privileges_and_packaging.py`)**: Added unit and integration tests covering stale git tags, read-only `0555` repository directories, `403 PRIVILEGE_REQUIRED`, semver injection guards, `systemd-run` Git and `.deb` self-update flows, `NoNewPrivs` detection, PTY `su` prompt sentinel synchronization, and audit logging.
+- **QA Quality Gate**: Verified with `547` passing tests, `8` passing subtests, `0` failures, `0` contract errors, `0` shell syntax errors, `0` duplicate HTML IDs, and Public Repo Hygiene audit passing.
+
 ## [1.7.0] - 2026-12-03
 ### Added
 - **18-Endpoint Sudo Action Policy & Diagnostics (`main.py`, `api.py`, `packaging/debian/vigil.sudoers.example`)**: Audited and wired all 18 sudo-required host administration endpoints (`services.action`, `packages.refresh`, `packages.upgrade`, `packages.python.upgrade`, `update.apply`, `dependencies.install`, `docker.install`, `firewall.rule.add`, `firewall.rule.delete`, `ssh.ban`, `users.create`, `users.update`, `users.delete`, `groups.create`, `groups.delete`, `groups.members`, `processes.kill`, `backups.restore`) through `PrivilegeManager` with structured HTTP `403 PRIVILEGE_REQUIRED` diagnostics (`reason: "expired" | "not_elevated" | "not_sudo_user"`) and added `GET /api/system/privileges/policy` while preserving zero-sudo non-root execution for all 7 unprivileged categories (`docker`, `telemetry`, `settings`, `registries`, `probes`, `cron`, `auth`).

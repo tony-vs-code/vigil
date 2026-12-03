@@ -322,11 +322,10 @@ LimitNOFILE=65536
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
 ProtectControlGroups=yes
 ReadWritePaths=${VIGIL_SYSROOT}/var/lib/vigil ${VIGIL_SYSROOT}/var/lib/raidcheck ${VIGIL_SYSROOT}/var/log/vigil ${INSTALL_DIR}/stacks
-# NoNewPrivileges=no is required when using interactive JIT sudo elevation
+# ProtectKernelTunables/ProtectKernelModules are intentionally omitted because systemd
+# implicitly forces NoNewPrivileges=yes when they are enabled, blocking interactive su/sudo elevation.
 NoNewPrivileges=no
 
 [Install]
