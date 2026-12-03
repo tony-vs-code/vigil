@@ -74,7 +74,9 @@ let currentAuthStatus = null;
 let eligibleLinuxUsers = [];
 let privilegeStatus = null;
 let pendingPrivilegedRetry = null;
+let pendingSudoReauthResolver = null;
 let privilegeCountdownTimer = null;
+let cachedPrivilegePolicy = null;
 
 const MEMORY_HISTORY_LIMIT = 60;
 const memoryHistoryBuffer = [];
@@ -469,10 +471,13 @@ function setStoredToken(token) {
 }
 
 /**
- * Wrapper around fetch() that attaches session credentials and handles 401 responses.
+ * Wrapper around fetch() that attaches session credentials, handles 401 responses,
+ * and transparently intercepts HTTP 403 PRIVILEGE_REQUIRED responses for automatic sudo re-auth & replay.
  */
 async function apiFetch(url, options = {}) {
-  const headers = new Headers(options.headers || {});
+  const optsObj = options && typeof options === "object" ? options : {};
+  const { _skipPrivilegeRetry, ...rawFetchOpts } = optsObj;
+  const headers = new Headers(rawFetchOpts.headers || {});
   if (!headers.has("Accept")) {
     headers.set("Accept", "application/json");
   }
@@ -481,15 +486,49 @@ async function apiFetch(url, options = {}) {
     headers.set("Authorization", `Bearer ${token}`);
   }
   const fetchOptions = {
-    ...options,
+    ...rawFetchOpts,
     headers,
     credentials: "same-origin",
   };
 
+  const urlStr = String(url || "");
   const response = await fetch(url, fetchOptions);
-  if (response.status === 401 && !url.startsWith("/api/auth/")) {
+  if (response.status === 401 && !urlStr.startsWith("/api/auth/")) {
     await handleUnauthorized();
+    return response;
   }
+
+  const skipPrivilegeIntercept =
+    Boolean(_skipPrivilegeRetry) ||
+    urlStr.startsWith("/api/system/privileges/elevate") ||
+    urlStr.startsWith("/api/auth/login");
+
+  if (response.status === 403 && !skipPrivilegeIntercept) {
+    let errData = null;
+    try {
+      const cloned = typeof response.clone === "function" ? response.clone() : null;
+      if (cloned && typeof cloned.json === "function") {
+        errData = await cloned.json().catch(() => null);
+      }
+    } catch {
+      errData = null;
+    }
+
+    if (errData && (errData.code === "PRIVILEGE_REQUIRED" || errData.privilege_required === true)) {
+      if (typeof promptSudoReauth === "function") {
+        const unlocked = await promptSudoReauth(errData);
+        if (unlocked === true) {
+          return await apiFetch(url, { ...optsObj, _skipPrivilegeRetry: true });
+        }
+        try {
+          response._privilegePromptHandled = true;
+        } catch {
+          // Ignore non-extensible Response objects
+        }
+      }
+    }
+  }
+
   return response;
 }
 
@@ -7018,6 +7057,21 @@ function startPrivilegeCountdownTimer() {
     renderPrivilegeStatus(privilegeStatus);
     if (nextRemaining <= 0) {
       stopPrivilegeCountdownTimer();
+      privilegeStatus = {
+        ...privilegeStatus,
+        mode: "readonly",
+        elevated: false,
+        remaining_seconds: 0,
+        expired: true,
+      };
+      renderPrivilegeStatus(privilegeStatus);
+      if (typeof showToast === "function") {
+        showToast({
+          title: "Sudo Session Expired",
+          message: "Administrative sudo session expired — switched back to Read-Only mode.",
+          type: "info",
+        });
+      }
       fetchPrivilegeStatus();
     }
   }, 30000);
@@ -7041,6 +7095,7 @@ function renderPrivilegeStatus(status = privilegeStatus) {
   const btn = document.getElementById("btn-privilege-status");
   const labelEl = document.getElementById("nav-privilege-label");
   const userInfoEl = document.getElementById("sudo-modal-user-info");
+  const authModeNoteEl = document.getElementById("sudo-auth-mode-note");
   const reasonEl = document.getElementById("sudo-modal-reason");
   const dropBtn = document.getElementById("btn-drop-sudo-privileges");
   const submitBtn = document.getElementById("btn-submit-sudo-elevate");
@@ -7070,6 +7125,7 @@ function renderPrivilegeStatus(status = privilegeStatus) {
       : authSource === "system"
         ? Boolean(status?.is_sudoer)
         : status?.sudo_available !== false;
+  const canElevateAsAdmin = status?.can_elevate_as_admin === true;
   const isReadOnlyLinuxUser = authSource === "system" && !canElevate;
   const remLabel = formatPrivilegeRemaining(status?.remaining_seconds);
   const sudoAvailable = status?.sudo_available !== false;
@@ -7104,7 +7160,9 @@ function renderPrivilegeStatus(status = privilegeStatus) {
       btn.setAttribute(
         "title",
         isReadOnlyLinuxUser
-          ? `Read-Only session (${linuxUser || user} is not in the host sudo group).`
+          ? canElevateAsAdmin
+            ? `Read-Only session (${linuxUser || user} is not in sudo group). Click to authorize via host sudo admin.`
+            : `Read-Only session (${linuxUser || user} is not in the host sudo group).`
           : "Read-Only session. Click to unlock temporary administrative sudo access."
       );
       if (labelEl) labelEl.textContent = "Read-Only";
@@ -7115,7 +7173,7 @@ function renderPrivilegeStatus(status = privilegeStatus) {
     }
   }
 
-  if (usernameInput && !usernameInput.value && linuxUser) {
+  if (usernameInput && !usernameInput.value && linuxUser && status?.is_sudoer !== false) {
     usernameInput.value = linuxUser;
   }
 
@@ -7127,6 +7185,8 @@ function renderPrivilegeStatus(status = privilegeStatus) {
     } else if (mode === "sudo") {
       const groupsPart = groupsText ? ` · groups: <span class="mono-text">${groupsText}</span>` : "";
       userInfoEl.innerHTML = `<span>Host user: <strong class="mono-text">${safeDisplayUser}</strong>${groupsPart}</span><span class="sudo-mode-text priv-sudo">Admin Elevated · ${escapeHtml(remLabel)} remaining</span>`;
+    } else if (isReadOnlyLinuxUser && canElevateAsAdmin) {
+      userInfoEl.innerHTML = `<span>Signed in as read-only user <strong class="mono-text">${safeDisplayUser}</strong> — enter a host sudo admin's Linux credentials to authorize administrative actions</span><span class="sudo-mode-text priv-readonly">Read-Only</span>`;
     } else if (isReadOnlyLinuxUser) {
       userInfoEl.innerHTML = `<span>Standard Linux user: <strong class="mono-text">${safeDisplayUser}</strong> · not in sudo group</span><span class="sudo-mode-text priv-readonly">Read-Only</span>`;
     } else if (linuxUser) {
@@ -7139,7 +7199,11 @@ function renderPrivilegeStatus(status = privilegeStatus) {
     }
   }
 
-  if (reasonEl && isReadOnlyLinuxUser && reasonEl.classList.contains("hidden")) {
+  if (authModeNoteEl) {
+    authModeNoteEl.classList.toggle("hidden", !(status?.sudoers_scoped === true && mode !== "root"));
+  }
+
+  if (reasonEl && isReadOnlyLinuxUser && !canElevateAsAdmin && reasonEl.classList.contains("hidden")) {
     reasonEl.textContent = `Account "${linuxUser || user}" is a standard Linux user (not in the sudo group). Administrative elevation is disabled in Read-Only mode.`;
     reasonEl.classList.remove("hidden");
   }
@@ -7154,7 +7218,8 @@ function renderPrivilegeStatus(status = privilegeStatus) {
   if (ttlGroup) ttlGroup.classList.toggle("hidden", isRoot);
   if (submitBtn) {
     submitBtn.classList.toggle("hidden", isRoot);
-    submitBtn.disabled = (!sudoAvailable || isReadOnlyLinuxUser) && !isRoot;
+    const cannotElevate = (!sudoAvailable && !canElevateAsAdmin) || (isReadOnlyLinuxUser && !canElevateAsAdmin);
+    submitBtn.disabled = cannotElevate && !isRoot;
   }
 }
 
@@ -7177,7 +7242,79 @@ async function fetchPrivilegeStatus() {
   }
 }
 
-function openSudoElevateModal(reason = "", retryCallback = null) {
+function formatPrivilegeReasonMessage(errData = {}) {
+  const reason = String(errData?.reason || "").trim().toLowerCase();
+  if (reason === "expired") {
+    return "Your administrative sudo session has expired. Re-enter your password to continue.";
+  }
+  if (reason === "not_sudo_user") {
+    return "Your account is read-only (not in the host sudo group). Enter a host sudo administrator's Linux username and password to authorize this action.";
+  }
+  return (
+    errData?.detail ||
+    "Administrative privileges are required for this action. Enter your sudo password to continue."
+  );
+}
+
+function promptSudoReauth(errData = {}) {
+  const modal = document.getElementById("modal-sudo-elevate");
+  if (!modal) return Promise.resolve(false);
+
+  if (typeof pendingSudoReauthResolver === "function") {
+    const prevResolve = pendingSudoReauthResolver;
+    pendingSudoReauthResolver = null;
+    prevResolve(false);
+  }
+
+  return new Promise((resolve) => {
+    pendingSudoReauthResolver = resolve;
+    openSudoElevateModal(formatPrivilegeReasonMessage(errData), null, errData);
+  });
+}
+
+async function fetchPrivilegePolicySummary() {
+  const summaryEl = document.getElementById("sudo-policy-summary");
+  if (!summaryEl || cachedPrivilegePolicy) return cachedPrivilegePolicy;
+
+  try {
+    const resp = await apiFetch("/api/system/privileges/policy");
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    if (!data || typeof data !== "object") return null;
+    cachedPrivilegePolicy = data;
+
+    const sudoItems = Object.values(data.sudo_actions || data.sudo_required || {});
+    const nonSudoItems = Array.isArray(data.non_sudo_categories)
+      ? data.non_sudo_categories
+      : Object.values(data.non_sudo || {});
+    if (sudoItems.length > 0 || nonSudoItems.length > 0) {
+      const formatPolicyItem = (item) => {
+        if (typeof item === "string") {
+          return item.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+        }
+        return item?.label || item?.name || item?.description || String(item || "");
+      };
+      const renderList = (items) =>
+        items.map((item) => `<li>${escapeHtml(formatPolicyItem(item))}</li>`).join("");
+      summaryEl.innerHTML = `
+        <div class="sudo-policy-col">
+          <strong class="sudo-policy-heading">Requires Sudo</strong>
+          <ul>${renderList(sudoItems)}</ul>
+        </div>
+        <div class="sudo-policy-col">
+          <strong class="sudo-policy-heading">No Sudo Required</strong>
+          <ul>${renderList(nonSudoItems)}</ul>
+        </div>
+      `;
+    }
+    return data;
+  } catch (err) {
+    console.debug("Failed to load privilege policy summary:", err);
+    return null;
+  }
+}
+
+function openSudoElevateModal(reason = "", retryCallback = null, errData = null) {
   const modal = document.getElementById("modal-sudo-elevate");
   if (!modal) return;
 
@@ -7191,16 +7328,30 @@ function openSudoElevateModal(reason = "", retryCallback = null) {
     privilegeStatus?.effective_admin_user ||
     authCtx?.linux_username ||
     "";
-  if (usernameInput && mappedUser) {
-    usernameInput.value = mappedUser;
+  const errReason = String(errData?.reason || "").trim().toLowerCase();
+  const isReadOnlyLinuxUser =
+    ((privilegeStatus && privilegeStatus.auth_source) || authCtx?.auth_source) === "system" &&
+    privilegeStatus?.can_elevate === false;
+  const canElevateAsAdmin = privilegeStatus?.can_elevate_as_admin === true;
+  const isNotSudoPrompt =
+    errReason === "not_sudo_user" ||
+    errData?.is_sudoer === false ||
+    (isReadOnlyLinuxUser && canElevateAsAdmin);
+
+  let focusUsername = false;
+  if (usernameInput) {
+    if (isNotSudoPrompt) {
+      usernameInput.value = "";
+      focusUsername = true;
+    } else if (errData?.is_sudoer === true && errData?.linux_username) {
+      usernameInput.value = errData.linux_username;
+    } else if (mappedUser) {
+      usernameInput.value = mappedUser;
+    }
   }
 
   const pwdInput = document.getElementById("sudo-password-input");
   if (pwdInput) pwdInput.value = "";
-
-  const isReadOnlyLinuxUser =
-    ((privilegeStatus && privilegeStatus.auth_source) || authCtx?.auth_source) === "system" &&
-    privilegeStatus?.can_elevate === false;
 
   const reasonEl = document.getElementById("sudo-modal-reason");
   if (reasonEl) {
@@ -7211,6 +7362,10 @@ function openSudoElevateModal(reason = "", retryCallback = null) {
     } else if (privilegeStatus?.mode === "root") {
       reasonEl.textContent =
         "Vigil is currently running as root. For least-privilege hardening, consider running Vigil under a non-root service user with sudo.";
+      reasonEl.classList.remove("hidden");
+    } else if (isReadOnlyLinuxUser && canElevateAsAdmin) {
+      reasonEl.textContent =
+        "Your account is read-only (not in the host sudo group). Enter a host sudo administrator's Linux username and password to authorize administrative actions.";
       reasonEl.classList.remove("hidden");
     } else if (isReadOnlyLinuxUser) {
       reasonEl.textContent = `Account "${mappedUser || privilegeStatus?.user || "user"}" is a standard Linux user (not in the sudo group). Administrative elevation is disabled in Read-Only mode.`;
@@ -7226,8 +7381,14 @@ function openSudoElevateModal(reason = "", retryCallback = null) {
   }
 
   modal.classList.remove("hidden");
-  if (privilegeStatus?.mode !== "root" && !isReadOnlyLinuxUser) {
-    window.setTimeout(() => pwdInput?.focus(), 40);
+  if (privilegeStatus?.mode !== "root" && (!isReadOnlyLinuxUser || canElevateAsAdmin)) {
+    window.setTimeout(() => {
+      if (focusUsername && usernameInput) {
+        usernameInput.focus();
+      } else {
+        pwdInput?.focus();
+      }
+    }, 40);
   }
 }
 
@@ -7239,6 +7400,11 @@ function closeSudoElevateModal({ clearRetry = true } = {}) {
   modal?.classList.add("hidden");
   if (clearRetry) {
     pendingPrivilegedRetry = null;
+    if (typeof pendingSudoReauthResolver === "function") {
+      const resolveReauth = pendingSudoReauthResolver;
+      pendingSudoReauthResolver = null;
+      resolveReauth(false);
+    }
   }
 }
 
@@ -7266,7 +7432,7 @@ async function handleSubmitSudoElevate(e) {
     submitBtn.textContent = "Unlocking...";
   }
 
-  const payload = { password, ttl_minutes: ttlMinutes };
+  const payload = { password, ttl_minutes: ttlMinutes, auth_method: "auto" };
   if (linuxUsername) {
     payload.linux_username = linuxUsername;
   }
@@ -7287,6 +7453,9 @@ async function handleSubmitSudoElevate(e) {
     renderPrivilegeStatus(data);
     startPrivilegeCountdownTimer();
 
+    const reauthResolve =
+      typeof pendingSudoReauthResolver === "function" ? pendingSudoReauthResolver : null;
+    pendingSudoReauthResolver = null;
     const retryFn = pendingPrivilegedRetry;
     pendingPrivilegedRetry = null;
     closeSudoElevateModal({ clearRetry: false });
@@ -7297,6 +7466,10 @@ async function handleSubmitSudoElevate(e) {
         message: `Sudo session elevated for ${ttlMinutes} minutes.`,
         type: "success",
       });
+    }
+
+    if (reauthResolve) {
+      reauthResolve(true);
     }
 
     if (typeof retryFn === "function") {
@@ -7351,16 +7524,20 @@ async function handleDropSudoPrivileges() {
 }
 
 function handlePrivilegeRequiredResponse(resp, data, retryCallback = null) {
+  if (resp && resp._privilegePromptHandled) {
+    return false;
+  }
   if (
     resp &&
     resp.status === 403 &&
     data &&
     (data.code === "PRIVILEGE_REQUIRED" || data.privilege_required === true)
   ) {
-    openSudoElevateModal(
-      data.detail || "Administrative privileges are required for this action. Enter your sudo password to elevate this session.",
-      retryCallback
-    );
+    const reasonMsg =
+      typeof formatPrivilegeReasonMessage === "function"
+        ? formatPrivilegeReasonMessage(data)
+        : data.detail || "Administrative privileges are required for this action. Enter your sudo password to elevate this session.";
+    openSudoElevateModal(reasonMsg, retryCallback, data);
     return true;
   }
   return false;
@@ -21108,6 +21285,14 @@ function initDashboard() {
   document
     .getElementById("sudo-elevate-form")
     ?.addEventListener("submit", handleSubmitSudoElevate);
+
+  document
+    .getElementById("sudo-policy-details")
+    ?.addEventListener("toggle", (e) => {
+      if (e.target && e.target.open) {
+        fetchPrivilegePolicySummary();
+      }
+    });
 
   document
     .getElementById("linux-account-migration-form")

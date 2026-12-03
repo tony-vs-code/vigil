@@ -2,6 +2,17 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.7.0] - 2026-12-03
+### Added
+- **18-Endpoint Sudo Action Policy & Diagnostics (`main.py`, `api.py`, `packaging/debian/vigil.sudoers.example`)**: Audited and wired all 18 sudo-required host administration endpoints (`services.action`, `packages.refresh`, `packages.upgrade`, `packages.python.upgrade`, `update.apply`, `dependencies.install`, `docker.install`, `firewall.rule.add`, `firewall.rule.delete`, `ssh.ban`, `users.create`, `users.update`, `users.delete`, `groups.create`, `groups.delete`, `groups.members`, `processes.kill`, `backups.restore`) through `PrivilegeManager` with structured HTTP `403 PRIVILEGE_REQUIRED` diagnostics (`reason: "expired" | "not_elevated" | "not_sudo_user"`) and added `GET /api/system/privileges/policy` while preserving zero-sudo non-root execution for all 7 unprivileged categories (`docker`, `telemetry`, `settings`, `registries`, `probes`, `cron`, `auth`).
+- **Polkit/UAC Admin Credential Elevation & Scoped Sudoers Fallback**: Added support for non-sudo/read-only operators to elevate via a host sudo administrator's Linux username and password, plus optional `vigil_reauth` scoped `/etc/sudoers.d/vigil` fallback for passwordless hosts.
+- **Global `apiFetch()` Automatic Sudo Re-Auth & Transparent Replay (`static/index.html`, `static/app.js`, `static/styles.css`)**: Intercepted HTTP `403 PRIVILEGE_REQUIRED` globally in `apiFetch()` with `#modal-sudo-elevate` tailored messaging, transparent request replay (with `_skipPrivilegeRetry` loop guard), clean `403` cancellation handling, automatic sudo session countdown expiry toast, `#sudo-auth-mode-note`, and collapsible `<details id="sudo-policy-details">` policy summary.
+- **Public Hygiene & Global Re-Auth Test Suite (`tests/test_sudo_policy_and_global_reauth.py`)**: Added permanent `PublicRepoHygieneTests` and comprehensive backend + Node VM regression tests covering all 18 sudo actions, expiry diagnostics, Polkit/UAC elevation, and global UI replay.
+
+### Changed
+- **Public Repository Hygiene Scrub**: Replaced personal identifiers and private host/repo examples in `static/index.html`, `main.py`, and `packaging/debian/vigil.sudoers.example` with generic public placeholders (`sysadmin`, `ubuntu`, `ghcr.io/owner/app:latest`, `/srv/appdata`, `/var/lib/vigil/backups`).
+- **QA Quality Gate**: Verified with `540` passing tests, `8` passing subtests, `0` failures, `0` contract errors, `0` duplicate HTML IDs, `76` API routes / `814` DOM IDs aligned, and Public Repo Hygiene audit passing.
+
 ## [1.6.0] - 2026-12-02
 ### Added
 - **Cockpit-Style Local Linux Account Authentication & Migration (`main.py`, `api.py`)**: Added non-root `/bin/su` PTY authentication (`verify_linux_user_password`), `/etc/passwd` + `/etc/group` role resolution (`get_host_linux_user_info`, `list_eligible_linux_login_users`), `users` & `sessions` schema migration (`auth_source`, `linux_username`), and `GET /api/auth/linux-users` + `POST /api/auth/migrate-linux-account` (`migrate_user_to_linux_account`).

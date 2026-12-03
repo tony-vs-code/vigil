@@ -1615,6 +1615,7 @@ class FastAPIEndpointTests(unittest.TestCase):
                 return_value={"version": "0.1.0", "commit": "abc1234"},
             ),
             patch.object(main, "check_output", side_effect=fake_check_output),
+            patch.object(main.privilege_manager, "is_root", return_value=True),
         ):
             check_resp = asgi_get(api.app, "/api/update/check", cookies=self.auth_cookies)
             self.assertEqual(check_resp.status_code, 200)
@@ -1657,6 +1658,7 @@ class FastAPIEndpointTests(unittest.TestCase):
                 return_value={"version": "0.1.0", "commit": "abc1234"},
             ),
             patch.object(main, "check_output", side_effect=fake_check_output_no_uv),
+            patch.object(main.privilege_manager, "is_root", return_value=True),
             patch("main.subprocess.Popen") as mock_popen,
         ):
             no_uv_resp = asgi_post(
@@ -7373,6 +7375,7 @@ class TestSystemServicesEndpoints(unittest.TestCase):
 
         # Successful restart execution
         with (
+            patch.object(main.privilege_manager, "is_root", return_value=True),
             patch("shutil.which", return_value="/bin/systemctl"),
             patch(
                 "subprocess.run",
@@ -7801,6 +7804,7 @@ class TestSystemUserGroupEndpoints(unittest.TestCase):
         self.assertEqual(resp_inv.status_code, 400)
 
         with (
+            patch.object(main.privilege_manager, "is_root", return_value=True),
             patch("shutil.which", return_value="/usr/sbin/useradd"),
             patch(
                 "subprocess.run",
@@ -7866,6 +7870,7 @@ class TestSystemUserGroupEndpoints(unittest.TestCase):
 
         # Membership action
         with (
+            patch.object(main.privilege_manager, "is_root", return_value=True),
             patch("shutil.which", side_effect=lambda cmd: "/usr/bin/gpasswd" if cmd == "gpasswd" else None),
             patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")),
         ):
@@ -11884,12 +11889,13 @@ class TestBackupsAndCronScheduler(unittest.TestCase):
         # 5. POST /api/backups/archives/{filename}/restore
         restore_dest = Path(self.temp_dir.name) / "api_restored"
         restore_dest.mkdir(parents=True, exist_ok=True)
-        rest_resp = asgi_post(
-            api.app,
-            f"/api/backups/archives/{filename}/restore",
-            json_body={"destination_path": str(restore_dest)},
-            cookies=self.auth_cookies,
-        )
+        with patch.object(main.privilege_manager, "is_root", return_value=True):
+            rest_resp = asgi_post(
+                api.app,
+                f"/api/backups/archives/{filename}/restore",
+                json_body={"destination_path": str(restore_dest)},
+                cookies=self.auth_cookies,
+            )
         self.assertEqual(rest_resp.status_code, 200)
         self.assertTrue(rest_resp.json()["success"])
 
@@ -15448,12 +15454,13 @@ class TestOutboundNotificationDeliveryLog(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "test_notification_log.sqlite3"
         self.db_patcher = patch.object(main, "RAID_STATE_DB", self.db_path)
+        self.state_db_patcher = patch.object(main, "STATE_DB_PATH", self.db_path)
         self.db_patcher.start()
-        main.STATE_DB_PATH = self.db_path
-        main.DEFAULT_STATE_DB_PATH = self.db_path
+        self.state_db_patcher.start()
         main.init_db(self.db_path)
 
     def tearDown(self):
+        self.state_db_patcher.stop()
         self.db_patcher.stop()
         self.temp_dir.cleanup()
 

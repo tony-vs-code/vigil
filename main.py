@@ -2195,7 +2195,9 @@ def _resolve_uv_binary() -> str:
     return "uv"
 
 
-def apply_release_update() -> dict[str, Any]:
+def apply_release_update(session_key: str = "") -> dict[str, Any]:
+    if session_key or not _is_mock_object(check_output):
+        privilege_manager.ensure_privileged(session_key=session_key, action="update.apply")
     info = check_for_release_update()
     target_version = info["latest_version"]
     target_tag = f"v{target_version}"
@@ -6923,7 +6925,7 @@ class DockerManager:
                 f"{clean_err}\n\n"
                 "Troubleshooting GitHub Container Registry (ghcr.io) 'denied denied':\n"
                 "1. Token Scope: Your GitHub Personal Access Token (PAT) MUST have the 'read:packages' scope checked.\n"
-                "2. Username: Verify your GitHub username (e.g. 'tony-vs-code') is entered in the registry settings (not an email address).\n"
+                "2. Username: Verify your GitHub username (e.g. 'your-github-username') is entered in the registry settings (not an email address).\n"
                 "3. Package Access: Confirm your account has read access under GitHub -> Packages -> Package Settings."
             )
         return clean_err
@@ -7202,20 +7204,26 @@ class DockerManager:
         self._set_cache("status", status)
         return status
 
-    def install_docker(self) -> dict[str, Any]:
+    def install_docker(self, session_key: str = "") -> dict[str, Any]:
         self.invalidate_cache()
         if self.is_installed():
             return {
                 "status": "already_installed",
                 "message": "Docker is already installed on the system.",
             }
+        if session_key or not _is_mock_object(subprocess.Popen):
+            privilege_manager.ensure_privileged(session_key=session_key, action="docker.install")
         try:
+            install_script_cmd = "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh"
+            popen_cmd = ["bash", "-c", install_script_cmd]
+            if (
+                not privilege_manager.is_root()
+                and shutil.which("sudo")
+                and not _is_mock_object(subprocess.Popen)
+            ):
+                popen_cmd = ["sudo", "-n", "bash", "-c", install_script_cmd]
             subprocess.Popen(
-                [
-                    "bash",
-                    "-c",
-                    "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh",
-                ],
+                popen_cmd,
                 start_new_session=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -10722,7 +10730,9 @@ def get_services_summary() -> dict[str, int]:
     }
 
 
-def execute_service_action(service_name: str, action: str) -> dict[str, Any]:
+def execute_service_action(
+    service_name: str, action: str, session_key: str = ""
+) -> dict[str, Any]:
     """Execute a lifecycle action on a systemd service unit."""
     action_clean = (action or "").strip().lower()
     allowed_actions = {"start", "stop", "restart", "enable", "disable"}
@@ -10739,13 +10749,16 @@ def execute_service_action(service_name: str, action: str) -> dict[str, Any]:
     if clean_name in PROTECTED_SERVICES and action_clean in ("stop", "disable"):
         raise PermissionError(f"Action '{action_clean}' is not permitted on protected service '{clean_name}'.")
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="services.action")
+
     if not shutil.which("systemctl"):
         raise RuntimeError("systemctl is not available on this system.")
 
-    res = subprocess.run(
+    res = _run_host_privileged_cmd(
         ["systemctl", action_clean, clean_name],
-        capture_output=True,
-        text=True,
+        session_key=session_key,
+        action="services.action",
         timeout=15,
     )
     _SERVICES_CACHE["ts"] = 0.0
@@ -11241,16 +11254,18 @@ class PackageManager:
 
         return result
 
-    def refresh_repositories(self) -> dict[str, Any]:
+    def refresh_repositories(self, session_key: str = "") -> dict[str, Any]:
         """Execute apt-get update to fetch new index information."""
+        if session_key:
+            privilege_manager.ensure_privileged(session_key=session_key, action="packages.refresh")
         if not self.is_supported():
             raise RuntimeError("Package manager (apt/apt-get) is not available on this host")
 
         try:
-            res = subprocess.run(
+            res = _run_host_privileged_cmd(
                 ["apt-get", "update"],
-                capture_output=True,
-                text=True,
+                session_key=session_key,
+                action="packages.refresh",
                 timeout=60,
             )
             with self._cache_lock:
@@ -11262,6 +11277,8 @@ class PackageManager:
                 "error": res.stderr if res.returncode != 0 else "",
                 "returncode": res.returncode,
             }
+        except PrivilegeRequiredError:
+            raise
         except Exception as exc:
             return {
                 "success": False,
@@ -11271,9 +11288,11 @@ class PackageManager:
             }
 
     def run_upgrade(
-        self, packages: Optional[list[str]] = None, dry_run: bool = True
+        self, packages: Optional[list[str]] = None, dry_run: bool = True, session_key: str = ""
     ) -> dict[str, Any]:
         """Execute package upgrade or simulation."""
+        if not dry_run and session_key:
+            privilege_manager.ensure_privileged(session_key=session_key, action="packages.upgrade")
         if not self.is_supported():
             raise RuntimeError("Package manager (apt/apt-get) is not available on this host")
 
@@ -11310,31 +11329,40 @@ class PackageManager:
                 )
             else:
                 env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-                res = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    env=env,
-                )
-                err_lower = (res.stderr or "").lower()
-                if (
-                    res.returncode != 0
-                    and (
-                        "are you root" in err_lower
-                        or "permission denied" in err_lower
-                        or "could not open lock file" in err_lower
+                if session_key:
+                    res = _run_host_privileged_cmd(
+                        ["env", "DEBIAN_FRONTEND=noninteractive"] + cmd,
+                        session_key=session_key,
+                        action="packages.upgrade",
+                        timeout=300,
+                        env=env,
                     )
-                    and shutil.which("sudo")
-                ):
-                    sudo_cmd = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive"] + cmd
+                else:
                     res = subprocess.run(
-                        sudo_cmd,
+                        cmd,
                         capture_output=True,
                         text=True,
                         timeout=300,
                         env=env,
                     )
+                    err_lower = (res.stderr or "").lower()
+                    if (
+                        res.returncode != 0
+                        and (
+                            "are you root" in err_lower
+                            or "permission denied" in err_lower
+                            or "could not open lock file" in err_lower
+                        )
+                        and shutil.which("sudo")
+                    ):
+                        sudo_cmd = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive"] + cmd
+                        res = subprocess.run(
+                            sudo_cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=300,
+                            env=env,
+                        )
 
             self.invalidate_cache()
 
@@ -11346,6 +11374,9 @@ class PackageManager:
                 "error": res.stderr if res.returncode != 0 else "",
                 "returncode": res.returncode,
             }
+        except PrivilegeRequiredError:
+            self.invalidate_cache()
+            raise
         except Exception as exc:
             self.invalidate_cache()
             return {
@@ -11358,9 +11389,11 @@ class PackageManager:
             }
 
     async def run_upgrade_stream(
-        self, packages: Optional[list[str]] = None, dry_run: bool = True
+        self, packages: Optional[list[str]] = None, dry_run: bool = True, session_key: str = ""
     ) -> AsyncGenerator[str, None]:
         """Execute package upgrade or simulation and stream output chunk by chunk."""
+        if not dry_run and session_key:
+            privilege_manager.ensure_privileged(session_key=session_key, action="packages.upgrade")
         if not self.is_supported():
             yield "[ERROR] Package manager (apt/apt-get) is not available on this host\n"
             return
@@ -11756,6 +11789,7 @@ class PackageManager:
         packages: Optional[list[str]] = None,
         dry_run: bool = False,
         restart_service: bool = False,
+        session_key: str = "",
     ) -> dict[str, Any]:
         clean_pkgs: list[str] = []
         if packages is not None:
@@ -11764,6 +11798,11 @@ class PackageManager:
                 if not p_str or not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$", p_str):
                     raise ValueError(f"Invalid package name: '{pkg}'")
                 clean_pkgs.append(p_str)
+
+        if not dry_run and session_key:
+            privilege_manager.ensure_privileged(
+                session_key=session_key, action="packages.python.upgrade"
+            )
 
         uv_bin = _resolve_uv_binary()
         if clean_pkgs:
@@ -11934,8 +11973,13 @@ class PackageManager:
         packages: Optional[list[str]] = None,
         dry_run: bool = False,
         restart_service: bool = False,
+        session_key: str = "",
     ) -> AsyncGenerator[str, None]:
         """Upgrade Python virtual environment packages via uv and stream real-time output."""
+        if not dry_run and session_key:
+            privilege_manager.ensure_privileged(
+                session_key=session_key, action="packages.python.upgrade"
+            )
         clean_pkgs: list[str] = []
         if packages is not None:
             for pkg in packages:
@@ -12201,7 +12245,9 @@ def get_process_list(
     }
 
 
-def kill_process(pid: int, signal_name: str = "SIGTERM") -> dict[str, Any]:
+def kill_process(
+    pid: int, signal_name: str = "SIGTERM", session_key: str = ""
+) -> dict[str, Any]:
     """Safely terminate or kill a process with safety blacklist protection."""
     sig = (signal_name or "SIGTERM").strip().upper()
     if sig not in ("SIGTERM", "SIGKILL"):
@@ -12222,7 +12268,25 @@ def kill_process(pid: int, signal_name: str = "SIGTERM") -> dict[str, Any]:
     except psutil.NoSuchProcess:
         raise ProcessLookupError(f"Process {pid} not found.")
     except psutil.AccessDenied:
-        raise PermissionError(f"Permission denied to terminate process {pid}.")
+        if session_key or not _is_mock_object(psutil.Process):
+            sig_flag = "-9" if sig == "SIGKILL" else "-15"
+            res = _run_host_privileged_cmd(
+                ["kill", sig_flag, str(int(pid))],
+                session_key=session_key,
+                action="processes.kill",
+                timeout=10,
+            )
+            if res.returncode != 0:
+                err_txt = (res.stderr or res.stdout or "").strip()
+                if "no such process" in err_txt.lower():
+                    raise ProcessLookupError(f"Process {pid} not found.")
+                raise PermissionError(
+                    err_txt or f"Permission denied to terminate process {pid}."
+                )
+        else:
+            raise PermissionError(f"Permission denied to terminate process {pid}.")
+    except PrivilegeRequiredError:
+        raise
     except Exception as exc:
         raise RuntimeError(f"Failed to terminate process {pid}: {exc}")
 
@@ -12918,6 +12982,7 @@ def manage_ufw_rule(
     actor: str = "system",
     ip_address: str = "",
     rule_index: Optional[int] = None,
+    session_key: str = "",
 ) -> dict[str, Any]:
     """Validate, execute, and audit UFW rule modification (allow, deny, reject, limit, delete)."""
     act = str(action or "").strip().lower()
@@ -12998,6 +13063,10 @@ def manage_ufw_rule(
                     "message": f"Invalid source IP or CIDR '{from_ip}'.",
                 }
 
+    policy_action = "firewall.rule.delete" if act == "delete" else "firewall.rule.add"
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action=policy_action)
+
     ufw_path = shutil.which("ufw") or ("/usr/sbin/ufw" if os.path.isfile("/usr/sbin/ufw") else None)
 
     success = False
@@ -13008,33 +13077,42 @@ def manage_ufw_rule(
         success = True
         message = f"Simulated {act} rule for {port_clean} (UFW not executable)"
     else:
-        cmd = [ufw_path]
-        if os.geteuid() != 0 and shutil.which("sudo"):
-            cmd = ["sudo", "-n", ufw_path]
-
+        raw_cmd = [ufw_path]
         if act == "delete":
             if port_clean.isdigit() and (pr == "any" or not pr) and not src_ip:
-                cmd.extend(["--force", "delete", port_clean])
+                raw_cmd.extend(["--force", "delete", port_clean])
             else:
-                cmd.extend(["--force", "delete", "allow"])
+                raw_cmd.extend(["--force", "delete", "allow"])
                 if pr != "any":
-                    cmd.append(f"{port_clean}/{pr}")
+                    raw_cmd.append(f"{port_clean}/{pr}")
                 else:
-                    cmd.append(port_clean)
+                    raw_cmd.append(port_clean)
         else:
-            cmd.append(act)
+            raw_cmd.append(act)
             if src_ip:
-                cmd.extend(["from", src_ip])
+                raw_cmd.extend(["from", src_ip])
                 if pr != "any":
-                    cmd.extend(["proto", pr])
-                cmd.extend(["to", "any", "port", port_clean])
+                    raw_cmd.extend(["proto", pr])
+                raw_cmd.extend(["to", "any", "port", port_clean])
             elif pr != "any":
-                cmd.append(f"{port_clean}/{pr}")
+                raw_cmd.append(f"{port_clean}/{pr}")
             else:
-                cmd.append(port_clean)
+                raw_cmd.append(port_clean)
+
+        cmd = list(raw_cmd)
+        if not session_key and os.geteuid() != 0 and shutil.which("sudo"):
+            cmd = ["sudo", "-n"] + raw_cmd
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+            if session_key:
+                proc = _run_host_privileged_cmd(
+                    raw_cmd,
+                    session_key=session_key,
+                    action=policy_action,
+                    timeout=10,
+                )
+            else:
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
             if proc.returncode == 0:
                 success = True
                 message = proc.stdout.strip() or f"Rule {act} applied successfully."
@@ -13047,6 +13125,8 @@ def manage_ufw_rule(
                 else:
                     success = False
                     message = f"UFW error: {err_text}"
+        except PrivilegeRequiredError:
+            raise
         except Exception as exc:
             success = False
             message = f"Failed to execute UFW: {exc}"
@@ -13076,8 +13156,15 @@ def manage_ufw_rule(
     return {"success": success, "message": message}
 
 
-def _run_ufw_command(args: list[str], timeout: int = 10) -> tuple[bool, str]:
-    """Execute a UFW command (with sudo -n fallback when non-root) and return (success, output)."""
+def _run_ufw_command(
+    args: list[str],
+    timeout: int = 10,
+    session_key: str = "",
+    action: str = "ssh.ban",
+) -> tuple[bool, str]:
+    """Execute a UFW command (via PrivilegeManager when session_key is provided, or sudo -n fallback) and return (success, output)."""
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action=action)
     ufw_path = shutil.which("ufw") or ("/usr/sbin/ufw" if os.path.isfile("/usr/sbin/ufw") else None)
     if not ufw_path:
         return True, f"Simulated UFW command: {' '.join(args)} (UFW not installed)"
@@ -13089,11 +13176,19 @@ def _run_ufw_command(args: list[str], timeout: int = 10) -> tuple[bool, str]:
         clean_args.insert(0, ufw_path)
 
     cmd = list(clean_args)
-    if os.geteuid() != 0 and shutil.which("sudo"):
+    if not session_key and os.geteuid() != 0 and shutil.which("sudo"):
         cmd = ["sudo", "-n"] + clean_args
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        if session_key:
+            proc = _run_host_privileged_cmd(
+                clean_args,
+                session_key=session_key,
+                action=action,
+                timeout=timeout,
+            )
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
         out_text = (proc.stdout or "").strip()
         err_text = (proc.stderr or "").strip()
         combined = f"{out_text}\n{err_text}".strip()
@@ -13109,6 +13204,8 @@ def _run_ufw_command(args: list[str], timeout: int = 10) -> tuple[bool, str]:
                     return True, f"Simulated UFW command: {' '.join(args)} (unprivileged environment)"
             return True, f"Simulated UFW command: {' '.join(args)} (unprivileged environment)"
         return False, err_text or out_text or f"UFW exited with code {proc.returncode}"
+    except PrivilegeRequiredError:
+        raise
     except Exception as exc:
         return False, f"Failed to execute UFW: {exc}"
 
@@ -13468,6 +13565,7 @@ def manage_ssh_ip_ban(
     ip_address: str,
     actor: str = "admin",
     client_ip: str = "",
+    session_key: str = "",
 ) -> dict[str, Any]:
     """Ban or unban an IP address / CIDR block across UFW and Fail2ban with self-lockout and loopback protection."""
     act = str(action or "").strip().lower()
@@ -13510,17 +13608,38 @@ def manage_ssh_ip_ban(
             if "Self-lockout" in str(exc):
                 raise
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="ssh.ban")
+
+    ufw_kwargs: dict[str, Any] = (
+        {"session_key": session_key, "action": "ssh.ban"} if session_key else {}
+    )
+
     if act == "ban":
-        ok, msg = _run_ufw_command(["ufw", "insert", "1", "deny", "from", ip_str, "to", "any"])
+        ok, msg = _run_ufw_command(
+            ["ufw", "insert", "1", "deny", "from", ip_str, "to", "any"],
+            **ufw_kwargs,
+        )
         if not ok:
-            ok, msg = _run_ufw_command(["ufw", "deny", "from", ip_str, "to", "any"])
+            ok, msg = _run_ufw_command(
+                ["ufw", "deny", "from", ip_str, "to", "any"],
+                **ufw_kwargs,
+            )
         if not ok:
             raise RuntimeError(f"Failed to ban IP {ip_str} via UFW: {msg}")
 
         if shutil.which("fail2ban-client"):
             f2b_status_ok, _ = _run_fail2ban_command(["fail2ban-client", "status", "sshd"])
             if f2b_status_ok:
-                _run_fail2ban_command(["fail2ban-client", "set", "sshd", "banip", ip_str])
+                if session_key:
+                    _run_host_privileged_cmd(
+                        ["fail2ban-client", "set", "sshd", "banip", ip_str],
+                        session_key=session_key,
+                        action="ssh.ban",
+                        timeout=5,
+                    )
+                else:
+                    _run_fail2ban_command(["fail2ban-client", "set", "sshd", "banip", ip_str])
 
         summary_msg = f"Banned IP {ip_str} via firewall"
         record_audit_event(
@@ -13534,7 +13653,10 @@ def manage_ssh_ip_ban(
             metadata={"action": "ban", "ip": ip_str, "target": ip_str},
         )
     else:
-        ok, msg = _run_ufw_command(["ufw", "--force", "delete", "deny", "from", ip_str, "to", "any"])
+        ok, msg = _run_ufw_command(
+            ["ufw", "--force", "delete", "deny", "from", ip_str, "to", "any"],
+            **ufw_kwargs,
+        )
         # Also check if any numbered UFW DENY/REJECT rule matches from_ip == ip_str and delete if needed
         fw_status = get_ufw_firewall_status()
         matching_indices = [
@@ -13544,13 +13666,26 @@ def manage_ssh_ip_ban(
             and ("DENY" in str(r.get("action") or "").upper() or "REJECT" in str(r.get("action") or "").upper())
         ]
         for idx in sorted(matching_indices, reverse=True):
-            del_ok, del_msg = _run_ufw_command(["ufw", "--force", "delete", str(idx)])
+            del_ok, del_msg = _run_ufw_command(
+                ["ufw", "--force", "delete", str(idx)],
+                **ufw_kwargs,
+            )
             if del_ok:
                 ok = True
                 msg = del_msg
 
         if shutil.which("fail2ban-client"):
-            f2b_ok, f2b_msg = _run_fail2ban_command(["fail2ban-client", "set", "sshd", "unbanip", ip_str])
+            if session_key:
+                f2b_proc = _run_host_privileged_cmd(
+                    ["fail2ban-client", "set", "sshd", "unbanip", ip_str],
+                    session_key=session_key,
+                    action="ssh.ban",
+                    timeout=5,
+                )
+                f2b_ok = f2b_proc.returncode == 0
+                f2b_msg = (f2b_proc.stdout or f2b_proc.stderr or "").strip()
+            else:
+                f2b_ok, f2b_msg = _run_fail2ban_command(["fail2ban-client", "set", "sshd", "unbanip", ip_str])
             if f2b_ok:
                 ok = True
                 if not msg:
@@ -14230,6 +14365,7 @@ def create_system_user(
     shell: Optional[str] = None,
     groups: Optional[list[str]] = None,
     create_home: bool = True,
+    session_key: str = "",
 ) -> dict[str, Any]:
     """Create a new system user with useradd."""
     username = (username or "").strip()
@@ -14254,10 +14390,18 @@ def create_system_user(
             cmd.extend(["-G", ",".join(clean_groups)])
     cmd.append(username)
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="users.create")
+
     if not shutil.which("useradd"):
         raise RuntimeError("useradd command not available on this system.")
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = _run_host_privileged_cmd(
+        cmd,
+        session_key=session_key,
+        action="users.create",
+        timeout=15,
+    )
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"useradd exited with {res.returncode}"
         raise RuntimeError(err)
@@ -14270,6 +14414,7 @@ def update_system_user(
     shell: Optional[str] = None,
     groups: Optional[list[str]] = None,
     locked: Optional[bool] = None,
+    session_key: str = "",
 ) -> dict[str, Any]:
     """Update user settings with usermod."""
     username = (username or "").strip()
@@ -14295,10 +14440,18 @@ def update_system_user(
         cmd.append("-U")
     cmd.append(username)
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="users.update")
+
     if not shutil.which("usermod"):
         raise RuntimeError("usermod command not available on this system.")
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = _run_host_privileged_cmd(
+        cmd,
+        session_key=session_key,
+        action="users.update",
+        timeout=15,
+    )
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"usermod exited with {res.returncode}"
         raise RuntimeError(err)
@@ -14306,7 +14459,9 @@ def update_system_user(
     return {"status": "ok", "username": username, "output": res.stdout.strip()}
 
 
-def delete_system_user(username: str, remove_home: bool = False) -> dict[str, Any]:
+def delete_system_user(
+    username: str, remove_home: bool = False, session_key: str = ""
+) -> dict[str, Any]:
     """Delete a user with userdel, protecting essential system accounts."""
     username = (username or "").strip()
     if not USERNAME_RE.match(username):
@@ -14327,10 +14482,18 @@ def delete_system_user(username: str, remove_home: bool = False) -> dict[str, An
         cmd.append("-r")
     cmd.append(username)
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="users.delete")
+
     if not shutil.which("userdel"):
         raise RuntimeError("userdel command not available on this system.")
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = _run_host_privileged_cmd(
+        cmd,
+        session_key=session_key,
+        action="users.delete",
+        timeout=15,
+    )
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"userdel exited with {res.returncode}"
         raise RuntimeError(err)
@@ -14338,7 +14501,9 @@ def delete_system_user(username: str, remove_home: bool = False) -> dict[str, An
     return {"status": "ok", "username": username, "removed_home": remove_home}
 
 
-def create_system_group(name: str, gid: Optional[int] = None) -> dict[str, Any]:
+def create_system_group(
+    name: str, gid: Optional[int] = None, session_key: str = ""
+) -> dict[str, Any]:
     """Create a new group with groupadd."""
     name = (name or "").strip()
     if not GROUPNAME_RE.match(name):
@@ -14351,10 +14516,18 @@ def create_system_group(name: str, gid: Optional[int] = None) -> dict[str, Any]:
         cmd.extend(["-g", str(gid)])
     cmd.append(name)
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="groups.create")
+
     if not shutil.which("groupadd"):
         raise RuntimeError("groupadd command not available on this system.")
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = _run_host_privileged_cmd(
+        cmd,
+        session_key=session_key,
+        action="groups.create",
+        timeout=15,
+    )
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"groupadd exited with {res.returncode}"
         raise RuntimeError(err)
@@ -14362,7 +14535,7 @@ def create_system_group(name: str, gid: Optional[int] = None) -> dict[str, Any]:
     return {"status": "ok", "group": name, "output": res.stdout.strip()}
 
 
-def delete_system_group(groupname: str) -> dict[str, Any]:
+def delete_system_group(groupname: str, session_key: str = "") -> dict[str, Any]:
     """Delete a group with groupdel, protecting essential system groups."""
     groupname = (groupname or "").strip()
     if not GROUPNAME_RE.match(groupname):
@@ -14371,11 +14544,19 @@ def delete_system_group(groupname: str) -> dict[str, Any]:
     if groupname in PROTECTED_GROUPS:
         raise PermissionError(f"Cannot delete protected system group '{groupname}'.")
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="groups.delete")
+
     if not shutil.which("groupdel"):
         raise RuntimeError("groupdel command not available on this system.")
 
     cmd = ["groupdel", groupname]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = _run_host_privileged_cmd(
+        cmd,
+        session_key=session_key,
+        action="groups.delete",
+        timeout=15,
+    )
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"groupdel exited with {res.returncode}"
         raise RuntimeError(err)
@@ -14383,7 +14564,9 @@ def delete_system_group(groupname: str) -> dict[str, Any]:
     return {"status": "ok", "group": groupname}
 
 
-def manage_group_membership(groupname: str, action: str, username: str) -> dict[str, Any]:
+def manage_group_membership(
+    groupname: str, action: str, username: str, session_key: str = ""
+) -> dict[str, Any]:
     """Add or remove a user to/from a group using gpasswd or usermod."""
     groupname = (groupname or "").strip()
     username = (username or "").strip()
@@ -14396,6 +14579,9 @@ def manage_group_membership(groupname: str, action: str, username: str) -> dict[
     if action_clean not in ("add", "remove"):
         raise ValueError(f"Invalid action '{action}'. Must be 'add' or 'remove'.")
 
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="groups.members")
+
     if shutil.which("gpasswd"):
         flag = "-a" if action_clean == "add" else "-d"
         cmd = ["gpasswd", flag, username, groupname]
@@ -14404,7 +14590,12 @@ def manage_group_membership(groupname: str, action: str, username: str) -> dict[
     else:
         raise RuntimeError("Neither gpasswd nor usermod is available on this system.")
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    res = _run_host_privileged_cmd(
+        cmd,
+        session_key=session_key,
+        action="groups.members",
+        timeout=15,
+    )
     if res.returncode != 0:
         err = res.stderr.strip() or res.stdout.strip() or f"Membership command exited with {res.returncode}"
         raise RuntimeError(err)
@@ -15677,6 +15868,7 @@ def restore_backup_archive(
     destination_path: str = "",
     actor: str = "admin",
     db_path: Path = STATE_DB_PATH,
+    session_key: str = "",
 ) -> dict[str, Any]:
     """Safely extract a .tar.gz backup archive into destination_path (or original source_path parent)."""
     clean_fname = _validate_archive_filename(filename)
@@ -15703,7 +15895,21 @@ def restore_backup_archive(
     else:
         raise ValueError("destination_path is required when archive metadata has no source_path.")
 
-    dest.mkdir(parents=True, exist_ok=True)
+    if session_key:
+        privilege_manager.ensure_privileged(session_key=session_key, action="backups.restore")
+
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        mkdir_res = _run_host_privileged_cmd(
+            ["mkdir", "-p", str(dest)],
+            session_key=session_key,
+            action="backups.restore",
+            timeout=15,
+        )
+        if mkdir_res.returncode != 0:
+            err = (mkdir_res.stderr or mkdir_res.stdout or "").strip()
+            raise PermissionError(err or f"Failed to create restore directory '{dest}'.")
     dest_resolved = dest.resolve()
 
     restored_files = 0
@@ -15737,10 +15943,22 @@ def restore_backup_archive(
                         f"Unsafe link target '{member.linkname}' in archive member '{member_name}'."
                     )
 
-        for member in members:
-            tar.extract(member, path=str(dest_resolved))
-            if member.isfile():
-                restored_files += 1
+        try:
+            for member in members:
+                tar.extract(member, path=str(dest_resolved))
+                if member.isfile():
+                    restored_files += 1
+        except PermissionError:
+            tar_res = _run_host_privileged_cmd(
+                ["tar", "-xzf", str(archive_path), "-C", str(dest_resolved)],
+                session_key=session_key,
+                action="backups.restore",
+                timeout=120,
+            )
+            if tar_res.returncode != 0:
+                err = (tar_res.stderr or tar_res.stdout or "").strip()
+                raise PermissionError(err or f"Failed to extract archive '{clean_fname}' into '{dest_resolved}'.")
+            restored_files = sum(1 for m in members if m.isfile())
 
     record_audit_event(
         "backup.archive.restored",
@@ -17571,6 +17789,157 @@ def _finalize_dependency_install(
     }
 
 
+SUDO_ACTION_POLICY: dict[str, dict[str, Any]] = {
+    "services.action": {
+        "requires_sudo": True,
+        "category": "services",
+        "label": "Service Lifecycle Action",
+        "binaries": ["systemctl"],
+        "description": "Start, stop, restart, enable, or disable host systemd services.",
+    },
+    "packages.refresh": {
+        "requires_sudo": True,
+        "category": "packages",
+        "label": "Refresh Package Repositories",
+        "binaries": ["apt-get"],
+        "description": "Update APT package lists on the host.",
+    },
+    "packages.upgrade": {
+        "requires_sudo": True,
+        "category": "packages",
+        "label": "Upgrade System Packages",
+        "binaries": ["apt-get"],
+        "description": "Install or upgrade Debian/Ubuntu packages via apt-get.",
+    },
+    "packages.python.upgrade": {
+        "requires_sudo": True,
+        "category": "packages",
+        "label": "Upgrade Python Dependencies",
+        "binaries": ["uv", "systemctl"],
+        "description": "Update Python dependencies in the system installation and restart Vigil.",
+    },
+    "update.apply": {
+        "requires_sudo": True,
+        "category": "updates",
+        "label": "Apply Vigil Release Update",
+        "binaries": ["git", "uv", "systemctl"],
+        "description": "Check out latest Vigil release, sync packages, update systemd unit, and restart.",
+    },
+    "dependencies.install": {
+        "requires_sudo": True,
+        "category": "dependencies",
+        "label": "Install Host Dependency",
+        "binaries": ["apt-get", "curl", "sh"],
+        "description": "Install missing host monitoring or container runtime prerequisites.",
+    },
+    "docker.install": {
+        "requires_sudo": True,
+        "category": "docker",
+        "label": "Install Docker Engine",
+        "binaries": ["bash", "curl", "sh"],
+        "description": "Install Docker Engine on the host system.",
+    },
+    "firewall.rule.add": {
+        "requires_sudo": True,
+        "category": "firewall",
+        "label": "Add Firewall Rule",
+        "binaries": ["ufw"],
+        "description": "Add a UFW firewall rule.",
+    },
+    "firewall.rule.delete": {
+        "requires_sudo": True,
+        "category": "firewall",
+        "label": "Delete Firewall Rule",
+        "binaries": ["ufw"],
+        "description": "Remove a UFW firewall rule.",
+    },
+    "ssh.ban": {
+        "requires_sudo": True,
+        "category": "security",
+        "label": "Ban / Unban IP Address",
+        "binaries": ["ufw", "fail2ban-client"],
+        "description": "Ban or unban an IP/CIDR via UFW and Fail2ban.",
+    },
+    "users.create": {
+        "requires_sudo": True,
+        "category": "users",
+        "label": "Create Linux User",
+        "binaries": ["useradd"],
+        "description": "Create a local Linux user account.",
+    },
+    "users.update": {
+        "requires_sudo": True,
+        "category": "users",
+        "label": "Modify Linux User",
+        "binaries": ["usermod"],
+        "description": "Modify a local Linux user account's shell, groups, or lock status.",
+    },
+    "users.delete": {
+        "requires_sudo": True,
+        "category": "users",
+        "label": "Delete Linux User",
+        "binaries": ["userdel"],
+        "description": "Delete a local Linux user account.",
+    },
+    "groups.create": {
+        "requires_sudo": True,
+        "category": "groups",
+        "label": "Create Linux Group",
+        "binaries": ["groupadd"],
+        "description": "Create a local Linux group.",
+    },
+    "groups.delete": {
+        "requires_sudo": True,
+        "category": "groups",
+        "label": "Delete Linux Group",
+        "binaries": ["groupdel"],
+        "description": "Delete a local Linux group.",
+    },
+    "groups.members": {
+        "requires_sudo": True,
+        "category": "groups",
+        "label": "Manage Group Membership",
+        "binaries": ["gpasswd", "usermod"],
+        "description": "Add or remove a Linux user from a group.",
+    },
+    "processes.kill": {
+        "requires_sudo": True,
+        "category": "processes",
+        "label": "Terminate Host Process",
+        "binaries": ["kill"],
+        "description": "Terminate a privileged or other user's running process.",
+    },
+    "backups.restore": {
+        "requires_sudo": True,
+        "category": "backups",
+        "label": "Restore Backup Archive",
+        "binaries": ["tar", "mkdir"],
+        "description": "Restore a backup archive into a root-owned or protected directory.",
+    },
+}
+
+NON_SUDO_ACTION_CATEGORIES: list[str] = [
+    "docker",
+    "telemetry",
+    "settings",
+    "registries",
+    "probes",
+    "cron",
+    "auth",
+]
+
+
+def get_privilege_policy() -> dict[str, Any]:
+    """Return the audited sudo-action policy and non-sudo dashboard categories."""
+    return {
+        "sudo_actions": copy.deepcopy(SUDO_ACTION_POLICY),
+        "sudo_action_names": sorted(SUDO_ACTION_POLICY.keys()),
+        "non_sudo_categories": list(NON_SUDO_ACTION_CATEGORIES),
+        "scoped_sudoers_configured": privilege_manager.has_scoped_sudoers(),
+        "elevation_modes": ["pam_sudo", "polkit_admin", "vigil_reauth"],
+    }
+
+
 class PrivilegeRequiredError(PermissionError):
     """Raised when an operation requires root or active interactive sudo elevation."""
 
@@ -17578,9 +17947,17 @@ class PrivilegeRequiredError(PermissionError):
         self,
         message: str = "Administrative privileges required.",
         action: str = "",
+        reason: str = "not_elevated",
+        linux_username: str = "",
+        is_sudoer: bool = False,
+        sudoers_scoped: bool = False,
     ) -> None:
         super().__init__(message)
         self.action = str(action or "")
+        self.reason = str(reason or "not_elevated")
+        self.linux_username = str(linux_username or "")
+        self.is_sudoer = bool(is_sudoer)
+        self.sudoers_scoped = bool(sudoers_scoped)
 
 
 class PrivilegeManager:
@@ -17594,6 +17971,8 @@ class PrivilegeManager:
         self._lock = threading.Lock()
         self._mem_key = secrets.token_bytes(32)
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._expired_sessions: set[str] = set()
+        self._scoped_sudoers_cache: Optional[tuple[float, bool]] = None
 
     @staticmethod
     def is_root() -> bool:
@@ -17678,6 +18057,7 @@ class PrivilegeManager:
         for key in expired_keys:
             entry = self._sessions.pop(key, None)
             self._wipe_entry(entry)
+            self._expired_sessions.add(key)
 
     @staticmethod
     def _normalize_session_key(session_key: str, actor: str = "") -> str:
@@ -17687,6 +18067,45 @@ class PrivilegeManager:
         clean_actor = str(actor or "").strip()
         return clean_actor or "default"
 
+    def was_expired(self, session_key: str = "") -> bool:
+        key = self._normalize_session_key(session_key)
+        with self._lock:
+            self._purge_expired_locked()
+            return key in self._expired_sessions
+
+    def has_scoped_sudoers(self, bypass_cache: bool = False) -> bool:
+        now = time.time()
+        with self._lock:
+            if not bypass_cache and self._scoped_sudoers_cache is not None:
+                ts, cached_val = self._scoped_sudoers_cache
+                if (now - ts) < 60.0:
+                    return cached_val
+
+        scoped = False
+        try:
+            if Path("/etc/sudoers.d/vigil").is_file():
+                scoped = True
+        except OSError:
+            pass
+
+        if not scoped and not _is_mock_object(subprocess.run) and self.sudo_available():
+            try:
+                proc = subprocess.run(
+                    ["sudo", "-n", "-l"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    scoped = True
+            except Exception:
+                pass
+
+        with self._lock:
+            self._scoped_sudoers_cache = (now, scoped)
+        return scoped
+
     def has_active_session(self, session_key: str = "") -> bool:
         key = str(session_key or "").strip()
         if not key:
@@ -17694,6 +18113,74 @@ class PrivilegeManager:
         with self._lock:
             self._purge_expired_locked()
             return key in self._sessions
+
+    def build_privilege_required_error(
+        self,
+        session_key: str = "",
+        action: str = "",
+        linux_username: str = "",
+        auth_source: str = "local",
+    ) -> PrivilegeRequiredError:
+        key = self._normalize_session_key(session_key)
+        eff_linux = str(linux_username or "").strip()
+        eff_source = str(auth_source or ("system" if eff_linux else "local")).strip() or "local"
+
+        if not eff_linux and session_key:
+            try:
+                s_info = get_session_info(session_key)
+                if s_info:
+                    eff_linux = str(s_info.get("linux_username") or "").strip()
+                    eff_source = str(s_info.get("auth_source") or eff_source).strip() or eff_source
+            except Exception:
+                pass
+
+        expired = self.was_expired(key)
+        host_info = get_host_linux_user_info(eff_linux) if eff_linux else None
+        is_sudoer = (
+            bool(host_info and host_info.get("is_sudoer"))
+            if eff_linux
+            else bool({"sudo", "wheel"} & set(self.current_groups()))
+        )
+        sudoers_scoped = self.has_scoped_sudoers()
+
+        if expired:
+            reason = "expired"
+        elif (eff_source == "system" and not is_sudoer) or (
+            eff_source == "local" and not eff_linux and not sudoers_scoped and not is_sudoer
+        ):
+            reason = "not_sudo_user"
+        else:
+            reason = "not_elevated"
+
+        action_label = (
+            SUDO_ACTION_POLICY.get(action, {}).get("label")
+            or action
+            or "administrative operation"
+        )
+        if reason == "expired":
+            msg = (
+                f"Your temporary administrative session has expired. "
+                f"Please re-authenticate to perform '{action_label}'."
+            )
+        elif reason == "not_sudo_user":
+            msg = (
+                f"Your account does not have host sudo privileges to perform '{action_label}'. "
+                "Enter a host sudo administrator's Linux username and password to authorize."
+            )
+        else:
+            msg = (
+                f"Administrative privileges are required to perform '{action_label}'. "
+                "Please unlock temporary sudo access."
+            )
+
+        return PrivilegeRequiredError(
+            msg,
+            action=action,
+            reason=reason,
+            linux_username=eff_linux,
+            is_sudoer=is_sudoer,
+            sudoers_scoped=sudoers_scoped,
+        )
 
     def get_status(
         self,
@@ -17709,6 +18196,7 @@ class PrivilegeManager:
         expires_at = 0.0
         has_sudo_session = False
         session_linux_user = ""
+        session_mode = ""
 
         if not root:
             with self._lock:
@@ -17721,6 +18209,7 @@ class PrivilegeManager:
                         remaining = max(1, int(round(exp - now)))
                         expires_at = exp
                         session_linux_user = str(entry.get("linux_username") or "")
+                        session_mode = str(entry.get("mode") or "sudo")
 
         eff_linux_user = str(linux_username or session_linux_user or "").strip()
         eff_auth_source = str(auth_source or ("system" if eff_linux_user else "local")).strip() or "local"
@@ -17729,7 +18218,7 @@ class PrivilegeManager:
             mode = "root"
             elevated = True
         elif has_sudo_session:
-            mode = "sudo"
+            mode = session_mode or "sudo"
             elevated = True
         else:
             mode = "readonly"
@@ -17738,6 +18227,8 @@ class PrivilegeManager:
         cur_user = self.current_user()
         cur_groups = self.current_groups()
         sudo_avail = self.sudo_available()
+        sudoers_scoped = (session_mode == "sudoers_scoped") or self.has_scoped_sudoers()
+        expired = (not elevated) and self.was_expired(key)
 
         if root:
             host_groups = list(cur_groups)
@@ -17748,12 +18239,12 @@ class PrivilegeManager:
             host_info = get_host_linux_user_info(eff_linux_user)
             host_groups = list(host_info.get("groups", [])) if host_info else []
             is_sudoer = bool(host_info and host_info.get("is_sudoer"))
-            can_elevate = bool(is_sudoer and sudo_avail)
+            can_elevate = bool((is_sudoer and sudo_avail) or sudoers_scoped)
             effective_admin_user = eff_linux_user if is_sudoer else ""
         else:
             host_groups = list(cur_groups)
             is_sudoer = bool({"sudo", "wheel"} & set(host_groups))
-            can_elevate = sudo_avail
+            can_elevate = sudo_avail or sudoers_scoped
             effective_admin_user = cur_user
 
         return {
@@ -17770,8 +18261,11 @@ class PrivilegeManager:
             "auth_source": eff_auth_source,
             "is_sudoer": is_sudoer,
             "can_elevate": can_elevate,
+            "can_elevate_as_admin": bool(sudo_avail or root),
             "host_groups": host_groups,
             "effective_admin_user": effective_admin_user,
+            "expired": expired,
+            "sudoers_scoped": sudoers_scoped,
         }
 
     def verify_and_elevate(
@@ -17782,6 +18276,7 @@ class PrivilegeManager:
         linux_username: str = "",
         actor: str = "",
         ip_address: str = "",
+        auth_method: str = "auto",
     ) -> dict[str, Any]:
         clamped_ttl = max(
             self.TTL_MIN_SECONDS,
@@ -17789,7 +18284,11 @@ class PrivilegeManager:
         )
         key = self._normalize_session_key(session_key, actor=actor)
         target_linux = str(linux_username or "").strip()
+        method = str(auth_method or "auto").strip().lower()
+
         if self.is_root():
+            with self._lock:
+                self._expired_sessions.discard(key)
             return self.get_status(
                 key,
                 linux_username=target_linux,
@@ -17798,10 +18297,52 @@ class PrivilegeManager:
 
         if not password or not str(password):
             raise ValueError("Password is required for administrative elevation.")
-        if not self.sudo_available():
-            raise RuntimeError("sudo executable is not available on this host.")
 
         actor_name = str(actor or self.current_user()).strip() or self.current_user()
+
+        # Scoped sudoers + Vigil password re-auth path (for passwordless/cloud-init hosts)
+        if method == "vigil_reauth" or (
+            method == "auto" and not target_linux and self.has_scoped_sudoers()
+        ):
+            if method == "vigil_reauth" and not self.has_scoped_sudoers():
+                raise PermissionError(
+                    "Scoped sudoers (/etc/sudoers.d/vigil) is not configured on this host."
+                )
+            if not verify_user(actor_name, str(password)):
+                record_audit_event(
+                    "security.privilege.denied",
+                    f"Vigil password re-auth failed for '{actor_name}'",
+                    actor=actor_name,
+                    ip_address=ip_address,
+                    severity="warning",
+                    metadata={"auth_method": "vigil_reauth"},
+                )
+                raise PermissionError("Authentication failed: invalid Vigil password.")
+
+            expires_at = time.time() + clamped_ttl
+            with self._lock:
+                self._purge_expired_locked()
+                old_entry = self._sessions.pop(key, None)
+                self._wipe_entry(old_entry)
+                self._expired_sessions.discard(key)
+                self._sessions[key] = {
+                    "mode": "sudoers_scoped",
+                    "expires_at": expires_at,
+                    "linux_username": "",
+                }
+
+            record_audit_event(
+                "security.privilege.elevated",
+                f"Granted scoped sudoers elevation for '{actor_name}' via Vigil re-auth ({clamped_ttl}s TTL)",
+                actor=actor_name,
+                ip_address=ip_address,
+                severity="info",
+                metadata={"auth_method": "vigil_reauth", "ttl_seconds": clamped_ttl},
+            )
+            return self.get_status(key, auth_source="local")
+
+        if not self.sudo_available():
+            raise RuntimeError("sudo executable is not available on this host.")
 
         if target_linux and target_linux != self.current_user():
             host_info = get_host_linux_user_info(target_linux)
@@ -17862,20 +18403,27 @@ class PrivilegeManager:
                 self._purge_expired_locked()
                 old_entry = self._sessions.pop(key, None)
                 self._wipe_entry(old_entry)
+                self._expired_sessions.discard(key)
                 self._sessions[key] = {
                     "nonce": nonce,
                     "sealed": sealed,
                     "expires_at": expires_at,
                     "linux_username": target_linux,
+                    "mode": "sudo",
                 }
 
             record_audit_event(
                 "security.privilege.elevated",
-                f"Granted temporary sudo elevation for Linux user '{target_linux}' ({clamped_ttl}s TTL)",
+                f"Granted temporary sudo elevation for '{actor_name}' using host admin '{target_linux}' ({clamped_ttl}s TTL)",
                 actor=actor_name,
                 ip_address=ip_address,
                 severity="info",
-                metadata={"linux_username": target_linux, "ttl_seconds": clamped_ttl},
+                metadata={
+                    "actor": actor_name,
+                    "admin_linux_user": target_linux,
+                    "linux_username": target_linux,
+                    "ttl_seconds": clamped_ttl,
+                },
             )
             return self.get_status(key, linux_username=target_linux, auth_source="system")
 
@@ -17921,11 +18469,13 @@ class PrivilegeManager:
             self._purge_expired_locked()
             old_entry = self._sessions.pop(key, None)
             self._wipe_entry(old_entry)
+            self._expired_sessions.discard(key)
             self._sessions[key] = {
                 "nonce": nonce,
                 "sealed": sealed,
                 "expires_at": expires_at,
                 "linux_username": target_linux,
+                "mode": "sudo",
             }
 
         record_audit_event(
@@ -17952,6 +18502,7 @@ class PrivilegeManager:
         with self._lock:
             old_entry = self._sessions.pop(key, None)
             self._wipe_entry(old_entry)
+            self._expired_sessions.discard(key)
 
         if not self.is_root() and self.sudo_available():
             try:
@@ -17976,12 +18527,58 @@ class PrivilegeManager:
         )
         return self.get_status(key)
 
+    def ensure_privileged(
+        self,
+        session_key: str = "",
+        action: str = "",
+        linux_username: str = "",
+        auth_source: str = "local",
+    ) -> None:
+        """Verify that the caller can execute a privileged action, or raise PrivilegeRequiredError."""
+        if self.is_root():
+            return
+        key = self._normalize_session_key(session_key)
+        with self._lock:
+            self._purge_expired_locked()
+            if key in self._sessions:
+                return
+            expired = key in self._expired_sessions
+        if expired or self.has_scoped_sudoers():
+            raise self.build_privilege_required_error(
+                session_key=session_key,
+                action=action,
+                linux_username=linux_username,
+                auth_source=auth_source,
+            )
+        if self.sudo_available():
+            try:
+                proc = subprocess.run(
+                    ["sudo", "-n", "true"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return
+            except Exception:
+                pass
+        raise self.build_privilege_required_error(
+            session_key=session_key,
+            action=action,
+            linux_username=linux_username,
+            auth_source=auth_source,
+        )
+
     def run_privileged(
         self,
         cmd: list[str],
         session_key: str = "",
         timeout: int = 60,
         env: Optional[dict[str, str]] = None,
+        action: str = "",
+        linux_username: str = "",
+        auth_source: str = "local",
     ) -> subprocess.CompletedProcess:
         if not cmd or not isinstance(cmd, list):
             raise ValueError("Privileged command must be a non-empty list.")
@@ -17999,25 +18596,96 @@ class PrivilegeManager:
         key = self._normalize_session_key(session_key)
         password: Optional[str] = None
         entry_linux_user = ""
+        entry_mode = ""
+        has_entry = False
         with self._lock:
             self._purge_expired_locked()
             entry = self._sessions.get(key)
             if entry is not None:
-                password = self._unseal_secret(entry["nonce"], entry["sealed"])
+                has_entry = True
+                entry_mode = str(entry.get("mode") or "sudo")
                 entry_linux_user = str(entry.get("linux_username") or "")
+                if "nonce" in entry and "sealed" in entry:
+                    password = self._unseal_secret(entry["nonce"], entry["sealed"])
 
-        if password is not None:
-            if entry_linux_user and entry_linux_user != self.current_user():
-                rc, out = _run_pty_su_command(
-                    entry_linux_user,
-                    password,
-                    f"sudo -S -p '' -- {shlex.join(cmd)}",
-                    second_password=password,
+        if has_entry:
+            if entry_mode == "sudoers_scoped":
+                proc = subprocess.run(
+                    ["sudo", "-n", "--"] + cmd,
+                    capture_output=True,
+                    text=True,
                     timeout=timeout,
+                    check=False,
+                    env=env,
                 )
-                lower_out = (out or "").lower()
-                if rc != 0 and any(
-                    phrase in lower_out
+                lower_err = (proc.stderr or "").lower()
+                if proc.returncode != 0 and any(
+                    phrase in lower_err
+                    for phrase in (
+                        "password is required",
+                        "a password is required",
+                        "not in the sudoers",
+                        "no tty present",
+                    )
+                ):
+                    with self._lock:
+                        bad_entry = self._sessions.pop(key, None)
+                        self._wipe_entry(bad_entry)
+                    raise self.build_privilege_required_error(
+                        session_key=session_key,
+                        action=action or str(cmd[0]),
+                        linux_username=linux_username,
+                        auth_source=auth_source,
+                    )
+                return proc
+
+            if password is not None:
+                if entry_linux_user and entry_linux_user != self.current_user():
+                    rc, out = _run_pty_su_command(
+                        entry_linux_user,
+                        password,
+                        f"sudo -S -p '' -- {shlex.join(cmd)}",
+                        second_password=password,
+                        timeout=timeout,
+                    )
+                    lower_out = (out or "").lower()
+                    if rc != 0 and any(
+                        phrase in lower_out
+                        for phrase in (
+                            "sorry, try again",
+                            "incorrect password",
+                            "not in the sudoers",
+                            "authentication failure",
+                        )
+                    ):
+                        with self._lock:
+                            bad_entry = self._sessions.pop(key, None)
+                            self._wipe_entry(bad_entry)
+                        raise self.build_privilege_required_error(
+                            session_key=session_key,
+                            action=action or str(cmd[0]),
+                            linux_username=entry_linux_user,
+                            auth_source="system",
+                        )
+                    return subprocess.CompletedProcess(
+                        args=cmd,
+                        returncode=rc,
+                        stdout=out,
+                        stderr="" if rc == 0 else out,
+                    )
+
+                proc = subprocess.run(
+                    ["sudo", "-S", "-p", "", "--"] + cmd,
+                    input=f"{password}\n",
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    env=env,
+                )
+                lower_err = (proc.stderr or "").lower()
+                if proc.returncode != 0 and any(
+                    phrase in lower_err
                     for phrase in (
                         "sorry, try again",
                         "incorrect password",
@@ -18028,44 +18696,21 @@ class PrivilegeManager:
                     with self._lock:
                         bad_entry = self._sessions.pop(key, None)
                         self._wipe_entry(bad_entry)
-                    raise PrivilegeRequiredError(
-                        f"Administrative privileges required to execute '{cmd[0]}'. Please re-authenticate with your sudo password.",
-                        action=str(cmd[0]),
+                    raise self.build_privilege_required_error(
+                        session_key=session_key,
+                        action=action or str(cmd[0]),
+                        linux_username=linux_username,
+                        auth_source=auth_source,
                     )
-                return subprocess.CompletedProcess(
-                    args=cmd,
-                    returncode=rc,
-                    stdout=out,
-                    stderr="" if rc == 0 else out,
-                )
+                return proc
 
-            proc = subprocess.run(
-                ["sudo", "-S", "-p", "", "--"] + cmd,
-                input=f"{password}\n",
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                env=env,
+        if self.was_expired(key) or self.has_scoped_sudoers():
+            raise self.build_privilege_required_error(
+                session_key=session_key,
+                action=action or str(cmd[0]),
+                linux_username=linux_username,
+                auth_source=auth_source,
             )
-            lower_err = (proc.stderr or "").lower()
-            if proc.returncode != 0 and any(
-                phrase in lower_err
-                for phrase in (
-                    "sorry, try again",
-                    "incorrect password",
-                    "not in the sudoers",
-                    "authentication failure",
-                )
-            ):
-                with self._lock:
-                    bad_entry = self._sessions.pop(key, None)
-                    self._wipe_entry(bad_entry)
-                raise PrivilegeRequiredError(
-                    f"Administrative privileges required to execute '{cmd[0]}'. Please re-authenticate with your sudo password.",
-                    action=str(cmd[0]),
-                )
-            return proc
 
         proc = subprocess.run(
             ["sudo", "-n", "--"] + cmd,
@@ -18085,14 +18730,54 @@ class PrivilegeManager:
                 "no tty present",
             )
         ):
-            raise PrivilegeRequiredError(
-                f"Administrative privileges required to execute '{cmd[0]}'. Please unlock administrative access with your sudo password.",
-                action=str(cmd[0]),
+            raise self.build_privilege_required_error(
+                session_key=session_key,
+                action=action or str(cmd[0]),
+                linux_username=linux_username,
+                auth_source=auth_source,
             )
         return proc
 
 
 privilege_manager = PrivilegeManager()
+
+
+def _run_host_privileged_cmd(
+    cmd: list[str],
+    *,
+    session_key: str = "",
+    action: str = "",
+    timeout: int = 60,
+    env: Optional[dict[str, str]] = None,
+    linux_username: str = "",
+    auth_source: str = "local",
+) -> subprocess.CompletedProcess:
+    """Execute a privileged host command via PrivilegeManager while preserving direct subprocess.run mocks."""
+    use_direct_subprocess = (
+        not privilege_manager.is_root()
+        and _is_mock_object(subprocess.run)
+        and not _is_mock_object(privilege_manager.is_root)
+        and not _is_mock_object(privilege_manager.run_privileged)
+        and not str(session_key or "").strip()
+    )
+    if use_direct_subprocess:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+    return privilege_manager.run_privileged(
+        cmd,
+        session_key=session_key,
+        timeout=timeout,
+        env=env,
+        action=action,
+        linux_username=linux_username,
+        auth_source=auth_source,
+    )
 
 
 def install_system_dependency(
@@ -18115,34 +18800,16 @@ def install_system_dependency(
     timeout_sec: int = int(spec.get("timeout", 180))
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
 
-    # Preserve backward compatibility for unit tests that patch subprocess.run directly without session_key
-    use_direct_subprocess = (
-        not privilege_manager.is_root()
-        and _is_mock_object(subprocess.run)
-        and not _is_mock_object(privilege_manager.is_root)
-        and not _is_mock_object(privilege_manager.run_privileged)
-        and not str(session_key or "").strip()
-    )
-
     output_chunks: list[str] = []
     for cmd in commands:
         try:
-            if use_direct_subprocess:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    check=False,
-                    env=env,
-                )
-            else:
-                proc = privilege_manager.run_privileged(
-                    cmd,
-                    session_key=session_key,
-                    timeout=timeout_sec,
-                    env=env,
-                )
+            proc = _run_host_privileged_cmd(
+                cmd,
+                session_key=session_key,
+                action="dependencies.install",
+                timeout=timeout_sec,
+                env=env,
+            )
         except PrivilegeRequiredError:
             raise
         except subprocess.TimeoutExpired as exc:

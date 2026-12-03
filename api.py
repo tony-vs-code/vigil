@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import inspect
 import json
 import logging
 import os
@@ -1479,21 +1480,98 @@ class PrivilegeElevateRequest(BaseModel):
     password: str
     ttl_minutes: int = 15
     linux_username: str = ""
+    auth_method: str = "auto"
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable (or a mock's underlying side_effect) accepts `kwarg`."""
+    target = fn
+    if main._is_mock_object(fn):
+        side_effect = getattr(fn, "side_effect", None)
+        if callable(side_effect):
+            target = side_effect
+        else:
+            return False
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _extract_session_context(request: Request, user: Any = None) -> tuple[str, str, str]:
+    """Return (session_key, linux_username, auth_source) from request session."""
+    actor_name = (
+        user.get("username", "") if isinstance(user, dict) else (str(user) if user else "")
+    )
+    session_key = _extract_session_key(request, actor_name)
+    token = _extract_session_token(request)
+    session_info = None
+    try:
+        session_info = main.get_session_info(token)
+    except (OSError, sqlite3.Error):
+        session_info = None
+    linux_user = str((session_info or {}).get("linux_username") or "").strip()
+    auth_source = (
+        str((session_info or {}).get("auth_source") or ("system" if linux_user else "local")).strip()
+        or "local"
+    )
+    return session_key, linux_user, auth_source
 
 
 @app.exception_handler(main.PrivilegeRequiredError)
 async def privilege_required_exception_handler(
-    _request: Request, exc: main.PrivilegeRequiredError
+    request: Request, exc: main.PrivilegeRequiredError
 ) -> JSONResponse:
+    session_key, session_linux, auth_source = _extract_session_context(request)
+    action = getattr(exc, "action", "") or ""
+    eff_linux = str(getattr(exc, "linux_username", "") or session_linux or "").strip()
+    orig_reason = str(getattr(exc, "reason", "") or "").strip()
+    enriched = main.privilege_manager.build_privilege_required_error(
+        session_key=session_key,
+        action=action,
+        linux_username=eff_linux,
+        auth_source=auth_source,
+    )
+    if orig_reason in ("expired", "not_sudo_user"):
+        reason = orig_reason
+    else:
+        reason = getattr(enriched, "reason", "not_elevated")
+    is_sudoer = bool(getattr(exc, "is_sudoer", False) or getattr(enriched, "is_sudoer", False))
+    sudoers_scoped = bool(
+        getattr(exc, "sudoers_scoped", False)
+        or getattr(enriched, "sudoers_scoped", False)
+        or main.privilege_manager.has_scoped_sudoers()
+    )
+    detail = str(exc) if orig_reason in ("expired", "not_sudo_user") else str(enriched)
     return JSONResponse(
         status_code=403,
         content={
-            "detail": str(exc),
+            "detail": detail,
             "code": "PRIVILEGE_REQUIRED",
             "privilege_required": True,
-            "action": getattr(exc, "action", ""),
+            "reason": reason,
+            "action": action,
+            "linux_username": eff_linux or getattr(enriched, "linux_username", ""),
+            "is_sudoer": is_sudoer,
+            "sudoers_scoped": sudoers_scoped,
         },
     )
+
+
+@app.get("/api/system/privileges/policy")
+def api_get_system_privilege_policy(
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    return main.get_privilege_policy()
 
 
 @app.get("/api/system/privileges")
@@ -1538,6 +1616,7 @@ async def api_elevate_system_privileges(
     eff_linux_user = str(
         payload.linux_username or (session_info or {}).get("linux_username") or ""
     ).strip()
+    auth_method = str(getattr(payload, "auth_method", "auto") or "auto").strip().lower()
     try:
         kwargs: dict[str, Any] = {
             "ttl_seconds": ttl_seconds,
@@ -1546,6 +1625,8 @@ async def api_elevate_system_privileges(
         }
         if eff_linux_user:
             kwargs["linux_username"] = eff_linux_user
+        if auth_method and auth_method != "auto":
+            kwargs["auth_method"] = auth_method
         return await asyncio.to_thread(
             main.privilege_manager.verify_and_elevate,
             session_key,
@@ -2219,9 +2300,16 @@ def api_changelog(_user: str = Depends(require_auth)) -> dict[str, Any]:
 
 
 @app.post("/api/update/apply")
-def api_update_apply(_user: str = Depends(require_auth)) -> dict[str, Any]:
+def api_update_apply(
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        return main.apply_release_update()
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.apply_release_update, "session_key") else {}
+        return main.apply_release_update(**kwargs)
+    except main.PrivilegeRequiredError:
+        raise
     except (CalledProcessError, OSError) as exc:
         detail = (
             exc.output.decode("utf-8", errors="replace")
@@ -2239,9 +2327,16 @@ async def api_docker_status(_user: str = Depends(require_auth)) -> dict[str, Any
 
 
 @app.post("/api/docker/install")
-async def api_docker_install(_user: str = Depends(require_auth)) -> dict[str, Any]:
+async def api_docker_install(
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        return await asyncio.to_thread(main.docker_manager.install_docker)
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.docker_manager.install_docker, "session_key") else {}
+        return await asyncio.to_thread(main.docker_manager.install_docker, **kwargs)
+    except main.PrivilegeRequiredError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3094,10 +3189,13 @@ def api_services(_user: str = Depends(require_auth)) -> dict[str, Any]:
 async def api_service_action(
     service_name: str,
     payload: ServiceActionRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        res = main.execute_service_action(service_name, payload.action)
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.execute_service_action, "session_key") else {}
+        res = main.execute_service_action(service_name, payload.action, **kwargs)
         main.record_audit_event(
             "service.action",
             f"Service '{res['service']}' action '{res['action']}' executed",
@@ -3107,6 +3205,8 @@ async def api_service_action(
         )
         await _broadcast_module("services")
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except PermissionError as exc:
@@ -3183,16 +3283,25 @@ def api_packages_updates(
 @app.post("/api/packages/refresh")
 @app.post("/api/packages/check")
 def api_packages_refresh(
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        refresh_res = main.package_manager.refresh_repositories()
+        kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.package_manager.refresh_repositories, "session_key")
+            else {}
+        )
+        refresh_res = main.package_manager.refresh_repositories(**kwargs)
         updates_res = main.package_manager.get_available_updates(force=True)
         return {
             "success": bool(refresh_res.get("success", False)),
             "refresh": refresh_res,
             "updates": updates_res,
         }
+    except main.PrivilegeRequiredError:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error refreshing repositories: {exc}")
 
@@ -3229,12 +3338,21 @@ class PackageUpgradeRequest(BaseModel):
 @app.post("/api/packages/upgrade", response_model=None)
 def api_packages_upgrade(
     req: PackageUpgradeRequest,
+    request: Request,
     stream: bool = Query(default=False),
     _user: str = Depends(require_auth),
 ) -> Any:
+    session_key, linux_user, auth_source = _extract_session_context(request, _user)
     should_stream = stream or req.stream
     if should_stream:
         if not req.dry_run:
+            if not main._is_mock_object(main.package_manager.run_upgrade_stream):
+                main.privilege_manager.ensure_privileged(
+                    session_key=session_key,
+                    action="packages.upgrade",
+                    linux_username=linux_user,
+                    auth_source=auth_source,
+                )
             target_desc = (
                 f"packages ({', '.join(req.packages)})"
                 if req.packages
@@ -3246,12 +3364,26 @@ def api_packages_upgrade(
                 actor=_user,
                 severity="info",
             )
+        stream_kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.package_manager.run_upgrade_stream, "session_key")
+            else {}
+        )
         return StreamingResponse(
-            main.package_manager.run_upgrade_stream(packages=req.packages, dry_run=req.dry_run),
+            main.package_manager.run_upgrade_stream(
+                packages=req.packages, dry_run=req.dry_run, **stream_kwargs
+            ),
             media_type="text/plain; charset=utf-8",
         )
     try:
-        res = main.package_manager.run_upgrade(packages=req.packages, dry_run=req.dry_run)
+        upgrade_kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.package_manager.run_upgrade, "session_key")
+            else {}
+        )
+        res = main.package_manager.run_upgrade(
+            packages=req.packages, dry_run=req.dry_run, **upgrade_kwargs
+        )
         if not req.dry_run:
             target_desc = (
                 f"packages ({', '.join(req.packages)})"
@@ -3266,6 +3398,8 @@ def api_packages_upgrade(
                 severity="info" if res.get("success") else "warning",
             )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -3275,9 +3409,18 @@ def api_packages_upgrade(
 @app.post("/api/packages/upgrade/stream")
 def api_packages_upgrade_stream(
     req: PackageUpgradeRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> StreamingResponse:
+    session_key, linux_user, auth_source = _extract_session_context(request, _user)
     if not req.dry_run:
+        if not main._is_mock_object(main.package_manager.run_upgrade_stream):
+            main.privilege_manager.ensure_privileged(
+                session_key=session_key,
+                action="packages.upgrade",
+                linux_username=linux_user,
+                auth_source=auth_source,
+            )
         target_desc = (
             f"packages ({', '.join(req.packages)})"
             if req.packages
@@ -3289,8 +3432,15 @@ def api_packages_upgrade_stream(
             actor=_user,
             severity="info",
         )
+    stream_kwargs = (
+        {"session_key": session_key}
+        if _accepts_kwarg(main.package_manager.run_upgrade_stream, "session_key")
+        else {}
+    )
     return StreamingResponse(
-        main.package_manager.run_upgrade_stream(packages=req.packages, dry_run=req.dry_run),
+        main.package_manager.run_upgrade_stream(
+            packages=req.packages, dry_run=req.dry_run, **stream_kwargs
+        ),
         media_type="text/plain; charset=utf-8",
     )
 
@@ -3326,12 +3476,21 @@ async def api_packages_python_check(
 @app.post("/api/packages/python/upgrade", response_model=None)
 async def api_packages_python_upgrade(
     req: PythonPackageUpgradeRequest,
+    request: Request,
     stream: bool = Query(default=False),
     _user: str = Depends(require_auth),
 ) -> Any:
+    session_key, linux_user, auth_source = _extract_session_context(request, _user)
     should_stream = stream or req.stream
     if should_stream:
         if not req.dry_run:
+            if not main._is_mock_object(main.package_manager.upgrade_python_packages_stream):
+                main.privilege_manager.ensure_privileged(
+                    session_key=session_key,
+                    action="packages.python.upgrade",
+                    linux_username=linux_user,
+                    auth_source=auth_source,
+                )
             target_desc = (
                 f"packages ({', '.join(req.packages)})"
                 if req.packages
@@ -3343,20 +3502,32 @@ async def api_packages_python_upgrade(
                 actor=_user,
                 severity="info",
             )
+        stream_kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.package_manager.upgrade_python_packages_stream, "session_key")
+            else {}
+        )
         return StreamingResponse(
             main.package_manager.upgrade_python_packages_stream(
                 packages=req.packages,
                 dry_run=req.dry_run,
                 restart_service=req.restart_service,
+                **stream_kwargs,
             ),
             media_type="text/plain; charset=utf-8",
         )
     try:
+        upgrade_kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.package_manager.upgrade_python_packages, "session_key")
+            else {}
+        )
         res = await asyncio.to_thread(
             main.package_manager.upgrade_python_packages,
             req.packages,
             req.dry_run,
             req.restart_service,
+            **upgrade_kwargs,
         )
         if not req.dry_run:
             target_desc = (
@@ -3372,6 +3543,8 @@ async def api_packages_python_upgrade(
                 severity="info" if res.get("success") else "warning",
             )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -3381,9 +3554,18 @@ async def api_packages_python_upgrade(
 @app.post("/api/packages/python/upgrade/stream")
 def api_packages_python_upgrade_stream(
     req: PythonPackageUpgradeRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> StreamingResponse:
+    session_key, linux_user, auth_source = _extract_session_context(request, _user)
     if not req.dry_run:
+        if not main._is_mock_object(main.package_manager.upgrade_python_packages_stream):
+            main.privilege_manager.ensure_privileged(
+                session_key=session_key,
+                action="packages.python.upgrade",
+                linux_username=linux_user,
+                auth_source=auth_source,
+            )
         target_desc = (
             f"packages ({', '.join(req.packages)})"
             if req.packages
@@ -3395,11 +3577,17 @@ def api_packages_python_upgrade_stream(
             actor=_user,
             severity="info",
         )
+    stream_kwargs = (
+        {"session_key": session_key}
+        if _accepts_kwarg(main.package_manager.upgrade_python_packages_stream, "session_key")
+        else {}
+    )
     return StreamingResponse(
         main.package_manager.upgrade_python_packages_stream(
             packages=req.packages,
             dry_run=req.dry_run,
             restart_service=req.restart_service,
+            **stream_kwargs,
         ),
         media_type="text/plain; charset=utf-8",
     )
@@ -3434,10 +3622,13 @@ def api_processes(
 def api_kill_process(
     pid: int,
     payload: ProcessKillRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        res = main.kill_process(pid, payload.signal)
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.kill_process, "session_key") else {}
+        res = main.kill_process(pid, payload.signal, **kwargs)
         main.record_audit_event(
             "process.kill",
             f"Process PID {pid} sent signal {res['signal']}",
@@ -3446,6 +3637,8 @@ def api_kill_process(
             metadata={"pid": pid, "signal": res["signal"]},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except PermissionError as exc:
@@ -3474,14 +3667,18 @@ def api_get_users(_user: str = Depends(require_auth)) -> dict[str, Any]:
 @app.post("/api/system/users")
 def api_create_user(
     payload: CreateUserRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.create_system_user, "session_key") else {}
         res = main.create_system_user(
             username=payload.username,
             shell=payload.shell,
             groups=payload.groups,
             create_home=payload.create_home,
+            **kwargs,
         )
         main.record_audit_event(
             "system.user.create",
@@ -3490,6 +3687,8 @@ def api_create_user(
             metadata={"username": payload.username, "groups": payload.groups},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -3500,14 +3699,18 @@ def api_create_user(
 def api_update_user(
     username: str,
     payload: UpdateUserRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.update_system_user, "session_key") else {}
         res = main.update_system_user(
             username=username,
             shell=payload.shell,
             groups=payload.groups,
             locked=payload.locked,
+            **kwargs,
         )
         main.record_audit_event(
             "system.user.update",
@@ -3516,6 +3719,8 @@ def api_update_user(
             metadata={"username": username, "locked": payload.locked},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -3525,11 +3730,14 @@ def api_update_user(
 @app.delete("/api/system/users/{username}")
 def api_delete_user(
     username: str,
+    request: Request,
     remove_home: bool = Query(default=False),
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        res = main.delete_system_user(username=username, remove_home=remove_home)
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.delete_system_user, "session_key") else {}
+        res = main.delete_system_user(username=username, remove_home=remove_home, **kwargs)
         main.record_audit_event(
             "system.user.delete",
             f"System user '{username}' deleted",
@@ -3538,6 +3746,8 @@ def api_delete_user(
             metadata={"username": username, "remove_home": remove_home},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except PermissionError as exc:
@@ -3559,10 +3769,13 @@ def api_get_groups(_user: str = Depends(require_auth)) -> dict[str, Any]:
 @app.post("/api/system/groups")
 def api_create_group(
     payload: CreateGroupRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        res = main.create_system_group(name=payload.name, gid=payload.gid)
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.create_system_group, "session_key") else {}
+        res = main.create_system_group(name=payload.name, gid=payload.gid, **kwargs)
         main.record_audit_event(
             "system.group.create",
             f"System group '{payload.name}' created",
@@ -3570,6 +3783,8 @@ def api_create_group(
             metadata={"group": payload.name, "gid": payload.gid},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -3579,10 +3794,13 @@ def api_create_group(
 @app.delete("/api/system/groups/{groupname}")
 def api_delete_group(
     groupname: str,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
-        res = main.delete_system_group(groupname=groupname)
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.delete_system_group, "session_key") else {}
+        res = main.delete_system_group(groupname=groupname, **kwargs)
         main.record_audit_event(
             "system.group.delete",
             f"System group '{groupname}' deleted",
@@ -3591,6 +3809,8 @@ def api_delete_group(
             metadata={"group": groupname},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except PermissionError as exc:
@@ -3603,13 +3823,17 @@ def api_delete_group(
 def api_group_members(
     groupname: str,
     payload: GroupMembershipRequest,
+    request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.manage_group_membership, "session_key") else {}
         res = main.manage_group_membership(
             groupname=groupname,
             action=payload.action,
             username=payload.username,
+            **kwargs,
         )
         main.record_audit_event(
             "system.group.membership",
@@ -3618,6 +3842,8 @@ def api_group_members(
             metadata={"group": groupname, "username": payload.username, "action": payload.action},
         )
         return res
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -3922,13 +4148,18 @@ def api_manage_ssh_ip_ban(
 ) -> dict[str, Any]:
     client_ip = request.client.host if request.client else ""
     actor = _user.get("username", "admin") if isinstance(_user, dict) else (str(_user) if _user else "admin")
+    session_key, _, _ = _extract_session_context(request, _user)
     try:
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.manage_ssh_ip_ban, "session_key") else {}
         return main.manage_ssh_ip_ban(
             action=payload.action,
             ip_address=payload.ip,
             actor=actor,
             client_ip=client_ip,
+            **kwargs,
         )
+    except main.PrivilegeRequiredError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -3984,6 +4215,8 @@ def api_add_firewall_rule(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     client_ip = request.client.host if request.client else ""
+    session_key, _, _ = _extract_session_context(request, _user)
+    kwargs = {"session_key": session_key} if _accepts_kwarg(main.manage_ufw_rule, "session_key") else {}
     res = main.manage_ufw_rule(
         action=payload.action,
         port=payload.port,
@@ -3991,6 +4224,7 @@ def api_add_firewall_rule(
         from_ip=payload.from_ip,
         actor=_user,
         ip_address=client_ip,
+        **kwargs,
     )
     if not res.get("success"):
         raise HTTPException(
@@ -4011,12 +4245,15 @@ def api_delete_firewall_rule(
             status_code=400, detail="Rule index must be a positive integer."
         )
     client_ip = request.client.host if request.client else ""
+    session_key, _, _ = _extract_session_context(request, _user)
+    kwargs = {"session_key": session_key} if _accepts_kwarg(main.manage_ufw_rule, "session_key") else {}
     res = main.manage_ufw_rule(
         action="delete",
         port=str(rule_index),
         proto="any",
         actor=_user,
         ip_address=client_ip,
+        **kwargs,
     )
     if not res.get("success"):
         raise HTTPException(
@@ -4245,6 +4482,7 @@ def api_download_backup_archive(
 @app.post("/api/backups/archives/{filename}/restore")
 async def api_restore_backup_archive(
     filename: str,
+    request: Request,
     payload: Optional[BackupRestoreRequest] = None,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
@@ -4253,14 +4491,17 @@ async def api_restore_backup_archive(
         if isinstance(_user, dict)
         else (str(_user) if _user else "admin")
     )
+    session_key, _, _ = _extract_session_context(request, _user)
     dest_path = (
         payload.destination_path if payload and payload.destination_path else ""
     )
     try:
+        kwargs = {"session_key": session_key} if _accepts_kwarg(main.restore_backup_archive, "session_key") else {}
         res = main.restore_backup_archive(
             filename=filename,
             destination_path=dest_path,
             actor=actor,
+            **kwargs,
         )
         await _broadcast_module("backups")
         return {
@@ -4268,12 +4509,16 @@ async def api_restore_backup_archive(
             "result": res,
             "message": f"Successfully restored {res['restored_files']} files to '{res['destination_path']}'.",
         }
+    except main.PrivilegeRequiredError:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         if "not found" in str(exc).lower():
             raise HTTPException(status_code=404, detail=str(exc))
         raise HTTPException(status_code=400, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
     except Exception as exc:

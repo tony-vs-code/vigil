@@ -3,13 +3,21 @@
 # Always validate with: sudo visudo -cf /etc/sudoers.d/vigil
 #
 # Option A (Recommended): Require interactive JIT sudo password via Vigil UI
-# Add the `vigil` user to the `sudo` group (or grant scoped commands below without NOPASSWD),
-# and unlock elevation temporarily from the Vigil dashboard when performing admin actions.
+# Authorize elevated actions from the Vigil dashboard using a host sudo administrator's
+# Linux credentials (Polkit / UAC style) or the `vigil` user's own sudo password.
 #
-# Option B (Optional scoped NOPASSWD for automated diagnostics/package installs):
-Cmnd_Alias VIGIL_APT = /usr/bin/apt-get update -qq, /usr/bin/apt-get install -y smartmontools, /usr/bin/apt-get install -y mdadm, /usr/bin/apt-get install -y ufw
-Cmnd_Alias VIGIL_HARDWARE = /usr/sbin/smartctl, /sbin/mdadm, /usr/sbin/mdadm, /usr/sbin/ufw
-# vigil ALL=(root) NOPASSWD: VIGIL_APT, VIGIL_HARDWARE
-#
-# Default interactive-only scoped rule (requires password via Vigil JIT sudo elevation):
+# Option B (Optional scoped NOPASSWD + Vigil password re-auth for passwordless/cloud-init hosts):
+# Uncomment the Cmnd_Alias definitions and NOPASSWD line below when using `vigil_reauth` mode.
+# Vigil still requires re-authenticating your Vigil dashboard password before executing any action.
+
+Cmnd_Alias VIGIL_SERVICES = /bin/systemctl, /usr/bin/systemctl
+Cmnd_Alias VIGIL_PACKAGES = /usr/bin/apt-get, /usr/bin/env
+Cmnd_Alias VIGIL_FIREWALL = /usr/sbin/ufw, /usr/bin/ufw, /usr/bin/fail2ban-client
+Cmnd_Alias VIGIL_ACCOUNTS = /usr/sbin/useradd, /usr/sbin/usermod, /usr/sbin/userdel, /usr/sbin/chpasswd, /usr/sbin/groupadd, /usr/sbin/groupdel, /usr/bin/gpasswd
+Cmnd_Alias VIGIL_STORAGE_HW = /usr/sbin/smartctl, /sbin/mdadm, /usr/sbin/mdadm
+Cmnd_Alias VIGIL_HOST_OPS = /bin/kill, /usr/bin/kill, /bin/tar, /usr/bin/tar, /bin/mkdir, /usr/bin/mkdir
+
+# vigil ALL=(root) NOPASSWD: VIGIL_SERVICES, VIGIL_PACKAGES, VIGIL_FIREWALL, VIGIL_ACCOUNTS, VIGIL_STORAGE_HW, VIGIL_HOST_OPS
+
+# Default interactive-only rule (requires password via Vigil JIT sudo elevation):
 vigil ALL=(root) PASSWD: ALL
