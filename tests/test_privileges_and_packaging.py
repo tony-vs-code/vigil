@@ -341,6 +341,7 @@ class HardenedSystemdAndDebianPackagingTests(unittest.TestCase):
     def test_systemd_service_hardening_directives(self):
         repo_root = Path(__file__).resolve().parent.parent
         service_text = (repo_root / "systemd" / "vigil.service").read_text(encoding="utf-8")
+        install_text = (repo_root / "install.sh").read_text(encoding="utf-8")
         for expected in (
             "User=vigil",
             "Group=vigil",
@@ -348,8 +349,6 @@ class HardenedSystemdAndDebianPackagingTests(unittest.TestCase):
             "ProtectSystem=strict",
             "ProtectHome=read-only",
             "PrivateTmp=true",
-            "ProtectKernelTunables=yes",
-            "ProtectKernelModules=yes",
             "ProtectControlGroups=yes",
             "ReadWritePaths=/var/lib/vigil /var/lib/raidcheck /var/log/vigil /opt/vigil/stacks",
             "NoNewPrivileges=no",
@@ -357,6 +356,16 @@ class HardenedSystemdAndDebianPackagingTests(unittest.TestCase):
             "WantedBy=multi-user.target",
         ):
             self.assertIn(expected, service_text)
+
+        # Directives that implicitly force kernel NoNewPrivileges=yes break su/sudo JIT elevation
+        for forbidden in (
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectClock=yes",
+            "ProtectKernelLogs=yes",
+        ):
+            self.assertNotIn(forbidden, service_text)
+            self.assertNotIn(forbidden, install_text)
 
     def test_install_sh_and_postinst_upgrade_hardening_and_db_migration(self):
         repo_root = Path(__file__).resolve().parent.parent

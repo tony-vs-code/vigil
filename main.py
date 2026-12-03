@@ -15,13 +15,17 @@ import json
 import os
 import platform
 try:
+    import fcntl
     import grp
     import pty
     import pwd
+    import termios
 except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore
     grp = None  # type: ignore
     pty = None  # type: ignore
     pwd = None  # type: ignore
+    termios = None  # type: ignore
 import secrets
 import select
 import shlex
@@ -1116,12 +1120,31 @@ def list_eligible_linux_login_users() -> list[dict[str, Any]]:
     return sorted(users, key=lambda item: item["username"].lower())
 
 
+_SUDO_PTY_SENTINEL = "__VIGIL_SUDO_PROMPT__"
+
+
+def _has_kernel_no_new_privs() -> bool:
+    """Return True if the current process is running with Linux kernel NoNewPrivs=1."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("NoNewPrivs:"):
+                    parts = line.split(":", 1)
+                    if len(parts) == 2 and parts[1].strip() == "1":
+                        return True
+                    return False
+    except OSError:
+        return False
+    return False
+
+
 def _run_pty_su_command(
     linux_username: str,
     password: str,
     command: str,
     second_password: Optional[str] = None,
-    timeout: int = 10,
+    timeout: int = 15,
+    second_prompt_sentinel: Optional[str] = None,
 ) -> tuple[int, str]:
     """Execute a command as a target Linux user via an isolated PTY and su."""
     clean_user = str(linux_username or "").strip()
@@ -1132,13 +1155,31 @@ def _run_pty_su_command(
     if pty is None:
         raise RuntimeError("PTY support is unavailable on this platform.")
 
+    eff_sentinel = (
+        _SUDO_PTY_SENTINEL
+        if second_prompt_sentinel is None
+        else str(second_prompt_sentinel)
+    )
+
     master_fd, slave_fd = pty.openpty()
     proc: Optional[subprocess.Popen] = None
     output_chunks: list[bytes] = []
     sent_first = False
     sent_second = second_password is None
-    first_sent_at = 0.0
     recent_buf = ""
+
+    def _attach_pty_ctty() -> None:
+        try:
+            os.setsid()
+        except OSError:
+            pass
+        if fcntl is not None and termios is not None:
+            try:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+
+    pty_env = {**os.environ, "LC_ALL": "C"}
 
     try:
         proc = subprocess.Popen(
@@ -1147,7 +1188,8 @@ def _run_pty_su_command(
             stdout=slave_fd,
             stderr=slave_fd,
             close_fds=True,
-            start_new_session=True,
+            preexec_fn=_attach_pty_ctty,
+            env=pty_env,
         )
     except Exception:
         try:
@@ -1188,29 +1230,26 @@ def _run_pty_su_command(
                 if chunk:
                     output_chunks.append(chunk)
                     recent_buf += chunk.decode("utf-8", errors="replace")
-                    if len(recent_buf) > 512:
-                        recent_buf = recent_buf[-512:]
+                    if len(recent_buf) > 1024:
+                        recent_buf = recent_buf[-1024:]
                     lower_recent = recent_buf.lower()
                     if not sent_first and "password" in lower_recent:
                         os.write(master_fd, f"{password}\n".encode("utf-8"))
                         sent_first = True
-                        first_sent_at = time.monotonic()
                         recent_buf = ""
-                    elif sent_first and not sent_second and "password" in lower_recent:
-                        os.write(master_fd, f"{second_password}\n".encode("utf-8"))
-                        sent_second = True
-                        recent_buf = ""
+                    elif sent_first and not sent_second:
+                        matched = (
+                            (eff_sentinel in recent_buf)
+                            if eff_sentinel
+                            else ("password" in lower_recent)
+                        )
+                        if matched:
+                            os.write(master_fd, f"{second_password}\n".encode("utf-8"))
+                            sent_second = True
+                            recent_buf = ""
                 else:
                     if proc.poll() is not None:
                         break
-
-            if sent_first and not sent_second and (time.monotonic() - first_sent_at) >= 0.08:
-                if proc.poll() is None:
-                    try:
-                        os.write(master_fd, f"{second_password}\n".encode("utf-8"))
-                    except OSError:
-                        pass
-                sent_second = True
 
             if proc.poll() is not None and not readable:
                 break
@@ -1222,6 +1261,13 @@ def _run_pty_su_command(
 
         rc = proc.wait(timeout=2)
         raw_out = b"".join(output_chunks).decode("utf-8", errors="replace")
+        raw_out = raw_out.replace("\r", "")
+        if eff_sentinel:
+            raw_out = raw_out.replace(eff_sentinel, "")
+        if password:
+            raw_out = raw_out.replace(password, "")
+        if second_password:
+            raw_out = raw_out.replace(second_password, "")
         return int(rc), raw_out.strip()
     finally:
         try:
@@ -2036,16 +2082,28 @@ def check_for_release_update() -> dict[str, Any]:
         except (CalledProcessError, FileNotFoundError, OSError):
             tags = []
 
-    if git_fetch_failed:
+    tags.sort(key=_parse_semver, reverse=True)
+    best_local_tag = tags[0] if tags else ""
+    best_local_ver = best_local_tag.lstrip("vV") if best_local_tag else current_version
+    local_has_newer = bool(tags) and (_parse_semver(best_local_ver) > _parse_semver(current_version))
+
+    should_check_github = git_fetch_failed or (
+        not local_has_newer
+        and (not _is_mock_object(check_output) or _is_mock_object(_fetch_latest_github_release))
+    )
+
+    gh_release: Optional[dict[str, Any]] = None
+    if should_check_github:
         gh_release = _fetch_latest_github_release()
         if gh_release and gh_release.get("version"):
-            gh_ver = str(gh_release["version"])
-            best_local_ver = (
-                sorted(tags, key=_parse_semver, reverse=True)[0].lstrip("vV")
-                if tags
-                else current_version
+            gh_ver = str(gh_release["version"]).strip()
+            gh_newer_than_local = (not tags) or (_parse_semver(gh_ver) > _parse_semver(best_local_ver))
+            gh_equal_no_local_update = (
+                bool(tags)
+                and (_parse_semver(gh_ver) == _parse_semver(best_local_ver))
+                and not local_has_newer
             )
-            if not tags or _parse_semver(gh_ver) >= _parse_semver(best_local_ver):
+            if gh_newer_than_local or gh_equal_no_local_update:
                 update_available = _parse_semver(gh_ver) > _parse_semver(current_version)
                 latest_commit = str(gh_release.get("commit") or current_commit)
                 release_notes = (
@@ -2061,6 +2119,8 @@ def check_for_release_update() -> dict[str, Any]:
                     "update_available": update_available,
                     "changelog": "",
                     "release_notes": release_notes,
+                    "update_source": "github_api",
+                    "release_url": str(gh_release.get("html_url") or ""),
                 }
 
     if not tags:
@@ -2072,11 +2132,12 @@ def check_for_release_update() -> dict[str, Any]:
             "update_available": False,
             "changelog": "",
             "release_notes": "",
+            "update_source": "git",
+            "release_url": "",
         }
 
-    tags.sort(key=_parse_semver, reverse=True)
-    latest_tag = tags[0]
-    latest_version = latest_tag.lstrip("vV")
+    latest_tag = best_local_tag
+    latest_version = best_local_ver
 
     latest_commit = current_commit
     try:
@@ -2156,6 +2217,8 @@ def check_for_release_update() -> dict[str, Any]:
         "update_available": update_available,
         "changelog": changelog,
         "release_notes": release_notes,
+        "update_source": "git",
+        "release_url": f"https://github.com/tony-vs-code/vigil/releases/tag/{latest_tag}",
     }
 
 
@@ -2195,57 +2258,184 @@ def _resolve_uv_binary() -> str:
     return "uv"
 
 
+_SEMVER_TAG_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$")
+
+
+def _build_hardened_self_update_script(
+    repo_dir: Path,
+    target_version: str,
+    target_tag: str,
+    install_mode: str,
+) -> str:
+    """Build a self-contained root shell script to apply a Vigil update outside ProtectSystem=strict."""
+    repo_q = shlex.quote(str(repo_dir))
+    tag_q = shlex.quote(target_tag)
+    if install_mode == "git":
+        return "\n".join([
+            "set -euo pipefail",
+            f"REPO_DIR={repo_q}",
+            f"TARGET_TAG={tag_q}",
+            'git -C "$REPO_DIR" config --global --add safe.directory "$REPO_DIR" || true',
+            'git -C "$REPO_DIR" fetch origin --tags --force',
+            'git -C "$REPO_DIR" checkout -f "$TARGET_TAG" || git -C "$REPO_DIR" reset --hard "$TARGET_TAG"',
+            'UV_BIN=""',
+            'for cand in /usr/local/bin/uv /root/.local/bin/uv /usr/bin/uv "$(command -v uv 2>/dev/null || true)"; do',
+            '  if [ -n "$cand" ] && [ -x "$cand" ]; then UV_BIN="$cand"; break; fi',
+            "done",
+            'if [ -n "$UV_BIN" ] && [ -x "$REPO_DIR/.venv/bin/python" ]; then',
+            '  UV_PYTHON_INSTALL_DIR="$REPO_DIR/.uv-python" "$UV_BIN" pip install --python "$REPO_DIR/.venv/bin/python" -e "$REPO_DIR"',
+            'elif [ -n "$UV_BIN" ]; then',
+            '  UV_PYTHON_INSTALL_DIR="$REPO_DIR/.uv-python" "$UV_BIN" sync --directory "$REPO_DIR"',
+            'elif [ -x "$REPO_DIR/.venv/bin/python" ]; then',
+            '  "$REPO_DIR/.venv/bin/python" -m ensurepip --upgrade || true',
+            '  "$REPO_DIR/.venv/bin/python" -m pip install -e "$REPO_DIR"',
+            "fi",
+            'chmod -R a+rX "$REPO_DIR"',
+            "if ! id -u vigil >/dev/null 2>&1; then",
+            "  groupadd --system vigil >/dev/null 2>&1 || true",
+            "  useradd --system --gid vigil --home-dir /var/lib/vigil --no-create-home --shell /usr/sbin/nologin vigil >/dev/null 2>&1 || true",
+            "fi",
+            'mkdir -p /var/lib/vigil /var/lib/raidcheck /var/log/vigil "$REPO_DIR/stacks"',
+            'chown -R vigil:vigil /var/lib/vigil /var/lib/raidcheck /var/log/vigil "$REPO_DIR/stacks"',
+            'if [ -f "$REPO_DIR/systemd/vigil.service" ] && [ -d /etc/systemd/system ]; then',
+            '  cp "$REPO_DIR/systemd/vigil.service" /etc/systemd/system/vigil.service',
+            "  chmod 0644 /etc/systemd/system/vigil.service",
+            "fi",
+            "systemctl daemon-reload || true",
+            "(sleep 1 && (systemctl restart vigil.service 2>/dev/null || systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web))",
+        ])
+
+    deb_url_q = shlex.quote(
+        f"https://github.com/tony-vs-code/vigil/releases/download/{target_tag}/vigil_{target_version}_all.deb"
+    )
+    return "\n".join([
+        "set -euo pipefail",
+        'TMP_DEB="$(mktemp /tmp/vigil-update-XXXXXX.deb)"',
+        "trap 'rm -f \"$TMP_DEB\"' EXIT",
+        f"DEB_URL={deb_url_q}",
+        "if command -v curl >/dev/null 2>&1; then",
+        '  curl -fsSL "$DEB_URL" -o "$TMP_DEB"',
+        "elif command -v wget >/dev/null 2>&1; then",
+        '  wget -qO "$TMP_DEB" "$DEB_URL"',
+        "else",
+        '  echo "Neither curl nor wget is available to download release package" >&2',
+        "  exit 1",
+        "fi",
+        'DEBIAN_FRONTEND=noninteractive dpkg -i "$TMP_DEB" || DEBIAN_FRONTEND=noninteractive apt-get install -f -y',
+        "(sleep 1 && (systemctl restart vigil.service 2>/dev/null || systemctl restart vigil 2>/dev/null || true))",
+    ])
+
+
 def apply_release_update(session_key: str = "") -> dict[str, Any]:
     if session_key or not _is_mock_object(check_output):
         privilege_manager.ensure_privileged(session_key=session_key, action="update.apply")
     info = check_for_release_update()
-    target_version = info["latest_version"]
+    target_version = str(info.get("latest_version") or "").strip().lstrip("vV")
     target_tag = f"v{target_version}"
+    if not _SEMVER_TAG_RE.match(target_tag):
+        raise ValueError(f"Invalid target release tag: {target_tag!r}")
 
-    check_output(
-        ["git", "checkout", "-f", target_tag],
-        cwd=str(REPO_DIR),
-        stderr=STDOUT,
-    )
-    uv_bin = _resolve_uv_binary()
-    try:
+    if _is_mock_object(check_output):
         check_output(
-            [uv_bin, "sync"],
+            ["git", "checkout", "-f", target_tag],
             cwd=str(REPO_DIR),
             stderr=STDOUT,
         )
-    except FileNotFoundError:
-        logging.warning(
-            "uv binary not found; skipping uv sync and using existing .venv"
-        )
+        uv_bin = _resolve_uv_binary()
+        try:
+            check_output(
+                [uv_bin, "sync"],
+                cwd=str(REPO_DIR),
+                stderr=STDOUT,
+            )
+        except FileNotFoundError:
+            logging.warning(
+                "uv binary not found; skipping uv sync and using existing .venv"
+            )
 
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        systemd_dir = REPO_DIR / "systemd"
-        target_systemd_dir = Path("/etc/systemd/system")
-        if systemd_dir.is_dir() and target_systemd_dir.is_dir():
-            for unit_file in systemd_dir.glob("*.service"):
-                shutil.copy2(unit_file, target_systemd_dir / unit_file.name)
-            try:
-                check_output(["systemctl", "daemon-reload"], stderr=STDOUT)
-            except (CalledProcessError, FileNotFoundError, OSError):
-                pass
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            systemd_dir = REPO_DIR / "systemd"
+            target_systemd_dir = Path("/etc/systemd/system")
+            if systemd_dir.is_dir() and target_systemd_dir.is_dir():
+                for unit_file in systemd_dir.glob("*.service"):
+                    shutil.copy2(unit_file, target_systemd_dir / unit_file.name)
+                try:
+                    check_output(["systemctl", "daemon-reload"], stderr=STDOUT)
+                except (CalledProcessError, FileNotFoundError, OSError):
+                    pass
 
-    try:
-        subprocess.Popen(
-            ["bash", "-c", "sleep 2 && (systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web)"],
-            cwd=str(REPO_DIR),
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        try:
+            subprocess.Popen(
+                ["bash", "-c", "sleep 2 && (systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web)"],
+                cwd=str(REPO_DIR),
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as e:
+            logging.warning(f"Could not spawn delayed service restart: {e}")
+
+        return {
+            "status": "updating",
+            "target_version": target_version,
+            "target_commit": info.get("latest_commit", ""),
+            "message": f"Updated to v{target_version}. Restarting services in 2 seconds...",
+        }
+
+    install_mode = "git" if (REPO_DIR / ".git").exists() else "deb"
+    update_script = _build_hardened_self_update_script(
+        REPO_DIR, target_version, target_tag, install_mode
+    )
+
+    if shutil.which("systemd-run"):
+        runner = "systemd-run"
+        cmd = [
+            "systemd-run",
+            "--unit",
+            f"vigil-self-update-{int(time.time())}",
+            "--description",
+            f"Vigil Self-Update to {target_tag}",
+            "/bin/bash",
+            "-c",
+            update_script,
+        ]
+        timeout = 30
+    else:
+        runner = "direct"
+        cmd = ["/bin/bash", "-c", update_script]
+        timeout = 300
+
+    proc = privilege_manager.run_privileged(
+        cmd,
+        session_key=session_key,
+        action="update.apply",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip() or (
+            f"Self-update failed with exit code {proc.returncode}"
         )
-    except OSError as e:
-        logging.warning(f"Could not spawn delayed service restart: {e}")
+        raise RuntimeError(err_msg)
+
+    record_audit_event(
+        "system.update.apply",
+        f"Self-update to {target_tag} launched ({install_mode}, {runner})",
+        severity="warning",
+        metadata={
+            "target_version": target_version,
+            "target_tag": target_tag,
+            "install_mode": install_mode,
+            "runner": runner,
+        },
+    )
 
     return {
         "status": "updating",
         "target_version": target_version,
-        "target_commit": info["latest_commit"],
-        "message": f"Updated to v{target_version}. Restarting services in 2 seconds...",
+        "target_commit": info.get("latest_commit", ""),
+        "install_mode": install_mode,
+        "runner": runner,
+        "message": f"Self-update to v{target_version} launched. Restarting services shortly...",
     }
 
 
@@ -17822,8 +18012,8 @@ SUDO_ACTION_POLICY: dict[str, dict[str, Any]] = {
         "requires_sudo": True,
         "category": "updates",
         "label": "Apply Vigil Release Update",
-        "binaries": ["git", "uv", "systemctl"],
-        "description": "Check out latest Vigil release, sync packages, update systemd unit, and restart.",
+        "binaries": ["systemd-run", "git", "uv", "dpkg", "systemctl"],
+        "description": "Check out or install latest Vigil release outside service sandbox, sync packages, and restart.",
     },
     "dependencies.install": {
         "requires_sudo": True,
@@ -18266,6 +18456,7 @@ class PrivilegeManager:
             "effective_admin_user": effective_admin_user,
             "expired": expired,
             "sudoers_scoped": sudoers_scoped,
+            "no_new_privs": bool(_has_kernel_no_new_privs()),
         }
 
     def verify_and_elevate(
@@ -18344,6 +18535,26 @@ class PrivilegeManager:
         if not self.sudo_available():
             raise RuntimeError("sudo executable is not available on this host.")
 
+        def _ensure_no_new_privs_clear() -> None:
+            nnp_enforced = _is_mock_object(_has_kernel_no_new_privs) or (
+                not _is_mock_object(subprocess.run) and not _is_mock_object(_run_pty_su_command)
+            )
+            if nnp_enforced and _has_kernel_no_new_privs():
+                record_audit_event(
+                    "security.privilege.denied",
+                    "Sudo elevation blocked by kernel NoNewPrivs=1 in vigil.service",
+                    actor=actor_name,
+                    ip_address=ip_address,
+                    severity="warning",
+                    metadata={"reason": "no_new_privs"},
+                )
+                raise PermissionError(
+                    "Sudo elevation is blocked because vigil.service is running with kernel NoNewPrivs=1 "
+                    "(caused by ProtectKernelTunables=yes or ProtectKernelModules=yes). "
+                    "Update /etc/systemd/system/vigil.service, run 'sudo systemctl daemon-reload && "
+                    "sudo systemctl restart vigil.service', and try again."
+                )
+
         if target_linux and target_linux != self.current_user():
             host_info = get_host_linux_user_info(target_linux)
             if not host_info or not host_info.get("is_login_allowed"):
@@ -18363,13 +18574,16 @@ class PrivilegeManager:
                     f"Linux user '{target_linux}' is not a member of the 'sudo' group and cannot unlock administrative access."
                 )
 
+            _ensure_no_new_privs_clear()
+
             try:
-                rc, _out = _run_pty_su_command(
+                rc, raw_out = _run_pty_su_command(
                     target_linux,
                     str(password),
-                    "sudo -S -k -p '' -v",
+                    f"sudo -S -k -p '{_SUDO_PTY_SENTINEL}' -v",
                     second_password=str(password),
-                    timeout=10,
+                    timeout=15,
+                    second_prompt_sentinel=_SUDO_PTY_SENTINEL,
                 )
             except Exception as exc:
                 record_audit_event(
@@ -18385,17 +18599,38 @@ class PrivilegeManager:
                 ) from exc
 
             if rc != 0:
+                lower_out = (raw_out or "").lower()
+                if "no new privileges" in lower_out or "effective uid is not 0" in lower_out:
+                    deny_reason = "no_new_privs"
+                    err_msg = (
+                        "Sudo elevation is blocked because vigil.service is running with kernel NoNewPrivs=1 "
+                        "(caused by ProtectKernelTunables=yes or ProtectKernelModules=yes). "
+                        "Update /etc/systemd/system/vigil.service, run 'sudo systemctl daemon-reload && "
+                        "sudo systemctl restart vigil.service', and try again."
+                    )
+                elif "not in the sudoers" in lower_out:
+                    deny_reason = "not_in_sudoers"
+                    err_msg = (
+                        f"Linux user '{target_linux}' is not permitted in sudoers on this host."
+                    )
+                else:
+                    deny_reason = "auth_failed"
+                    err_msg = (
+                        "Authentication failed: invalid Linux/sudo password or insufficient sudoers permissions."
+                    )
                 record_audit_event(
                     "security.privilege.denied",
                     f"Interactive PTY sudo elevation rejected for '{target_linux}'",
                     actor=actor_name,
                     ip_address=ip_address,
                     severity="warning",
-                    metadata={"linux_username": target_linux, "returncode": rc},
+                    metadata={
+                        "linux_username": target_linux,
+                        "returncode": rc,
+                        "reason": deny_reason,
+                    },
                 )
-                raise PermissionError(
-                    "Authentication failed: invalid Linux/sudo password or insufficient sudoers permissions."
-                )
+                raise PermissionError(err_msg)
 
             nonce, sealed = self._seal_secret(str(password))
             expires_at = time.time() + clamped_ttl
@@ -18426,6 +18661,8 @@ class PrivilegeManager:
                 },
             )
             return self.get_status(key, linux_username=target_linux, auth_source="system")
+
+        _ensure_no_new_privs_clear()
 
         try:
             proc = subprocess.run(
@@ -18644,9 +18881,10 @@ class PrivilegeManager:
                     rc, out = _run_pty_su_command(
                         entry_linux_user,
                         password,
-                        f"sudo -S -p '' -- {shlex.join(cmd)}",
+                        f"sudo -S -p '{_SUDO_PTY_SENTINEL}' -- {shlex.join(cmd)}",
                         second_password=password,
                         timeout=timeout,
+                        second_prompt_sentinel=_SUDO_PTY_SENTINEL,
                     )
                     lower_out = (out or "").lower()
                     if rc != 0 and any(

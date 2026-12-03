@@ -256,9 +256,10 @@ class LinuxAccountAuthAndMigrationTests(unittest.TestCase):
             mock_pty.assert_called_once_with(
                 "anthony",
                 "anthony-pw",
-                "sudo -S -k -p '' -v",
+                f"sudo -S -k -p '{main._SUDO_PTY_SENTINEL}' -v",
                 second_password="anthony-pw",
-                timeout=10,
+                timeout=15,
+                second_prompt_sentinel=main._SUDO_PTY_SENTINEL,
             )
 
             # 3. run_privileged executes via PTY su + sudo with shlex-escaped command
@@ -269,9 +270,10 @@ class LinuxAccountAuthAndMigrationTests(unittest.TestCase):
             mock_exec.assert_called_once_with(
                 "anthony",
                 "anthony-pw",
-                "sudo -S -p '' -- apt-get install -y smartmontools",
+                f"sudo -S -p '{main._SUDO_PTY_SENTINEL}' -- apt-get install -y smartmontools",
                 second_password="anthony-pw",
                 timeout=60,
+                second_prompt_sentinel=main._SUDO_PTY_SENTINEL,
             )
 
             # 4. API GET /api/system/privileges reflects non-sudoer session flags
