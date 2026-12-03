@@ -75,7 +75,7 @@
         </button>
 
         <p id="login-linux-hint" class="auth-linux-hint">
-          Sign in with your <strong>local Linux host account</strong> (e.g. <code>anthony</code>) or existing Vigil credentials.
+          Sign in with your <strong>local Linux host account</strong> (e.g. <code>ubuntu</code> or <code>sysadmin</code>) or existing Vigil credentials.
         </p>
 
         <div id="google-auth-section" class="google-auth-section hidden">
@@ -1454,7 +1454,7 @@
                   Prune Unused
                 </button>
                 <small id="image-pull-hint" class="form-hint image-pull-hint">
-                  💡 Private images require full registry prefix (e.g. <code>ghcr.io/tony-vs-code/stock-check</code>) or select target registry above.
+                  💡 Private images require full registry prefix (e.g. <code>ghcr.io/owner/app:latest</code>) or select target registry above.
                 </small>
               </div>
             </div>
@@ -3119,7 +3119,7 @@
                         id="backup-source-path"
                         type="text"
                         class="mono-input"
-                        placeholder="/home/anthony/appdata or /home/anthony/docker/plex"
+                        placeholder="/srv/appdata or /opt/docker/app"
                       />
                     </div>
 
@@ -3212,7 +3212,7 @@
                         id="backup-dir-input"
                         type="text"
                         class="mono-input backup-dir-input"
-                        placeholder="/home/anthony/.vigil/backups or custom path"
+                        placeholder="/var/lib/vigil/backups or custom path"
                       />
                       <button id="backup-dir-save-btn" type="button" class="btn-secondary btn-sm">
                         Save Archive Path
@@ -3346,7 +3346,7 @@
                         id="cron-config-source-path"
                         type="text"
                         class="mono-input"
-                        placeholder="/home/anthony/appdata"
+                        placeholder="/srv/appdata or /etc/nginx"
                       />
                     </div>
 
@@ -5791,13 +5791,17 @@
         Checking privilege status...
       </div>
 
+      <div id="sudo-auth-mode-note" class="sudo-auth-mode-note hidden" role="status">
+        Scoped <code>/etc/sudoers.d/vigil</code> detected — you may also re-authenticate with your Vigil password.
+      </div>
+
       <form id="sudo-elevate-form" class="settings-form" onsubmit="return false;">
         <div class="form-group" id="sudo-username-group">
           <label for="sudo-username-input">Linux Admin Username</label>
           <input
             type="text"
             id="sudo-username-input"
-            placeholder="e.g. anthony"
+            placeholder="e.g. sysadmin or ubuntu"
             autocomplete="username"
           />
         </div>
@@ -5833,6 +5837,29 @@
           </div>
         </div>
       </form>
+
+      <details id="sudo-policy-details" class="sudo-policy-details">
+        <summary class="sudo-policy-toggle">Which actions require sudo?</summary>
+        <div id="sudo-policy-summary" class="sudo-policy-summary">
+          <div class="sudo-policy-col">
+            <strong class="sudo-policy-heading">Requires Sudo</strong>
+            <ul>
+              <li>Systemctl services &amp; dependencies</li>
+              <li>APT package &amp; Vigil updates</li>
+              <li>UFW firewall rules &amp; SSH bans</li>
+              <li>Linux users/groups &amp; system restores</li>
+            </ul>
+          </div>
+          <div class="sudo-policy-col">
+            <strong class="sudo-policy-heading">No Sudo Required</strong>
+            <ul>
+              <li>Docker stacks, containers &amp; registries</li>
+              <li>Live telemetry, alerts &amp; snapshots</li>
+              <li>Sentinel probes &amp; host backups</li>
+            </ul>
+          </div>
+        </div>
+      </details>
     </div>
   </div>
 

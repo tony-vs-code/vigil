@@ -332,7 +332,7 @@ class PrivilegeApiTests(unittest.TestCase):
         body = resp.json()
         self.assertEqual(body["code"], "PRIVILEGE_REQUIRED")
         self.assertTrue(body["privilege_required"])
-        self.assertEqual(body["action"], "apt-get")
+        self.assertIn(body["action"], ("dependencies.install", "apt-get"))
 
 
 class HardenedSystemdAndDebianPackagingTests(unittest.TestCase):

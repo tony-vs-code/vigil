@@ -10557,6 +10557,76 @@ hr.overview-flow-divider {
   }
 }
 
+.sudo-auth-mode-note {
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #bae6fd;
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.sudo-auth-mode-note code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  color: var(--accent-primary);
+}
+
+.sudo-policy-details {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sudo-policy-toggle {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.sudo-policy-toggle:hover {
+  color: var(--accent-primary);
+}
+
+.sudo-policy-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.sudo-policy-heading {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-primary);
+}
+
+.sudo-policy-col ul {
+  margin: 0;
+  padding-left: 16px;
+  line-height: 1.5;
+}
+
+@media (max-width: 600px) {
+  .sudo-policy-summary {
+    grid-template-columns: 1fr;
+  }
+}
+
+
 
 
 
