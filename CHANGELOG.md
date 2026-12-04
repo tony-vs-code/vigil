@@ -2,6 +2,12 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.7.2] - 2026-12-03
+### Added
+- **Allowlistable Trunk-Based Release Script (`scripts/trunk_release.sh`, `tests/test_trunk_release_script.py`)**: Added a single fixed, executable CLI release entrypoint (`./scripts/trunk_release.sh <branch> <version> "<summary>" [--dry-run]`) enforcing trunk-based branch naming (`feat/*`, `fix/*`, `chore/*`, `refactor/*`, `docs/*`, `perf/*` — rejecting `release/*` and `main`), `pyproject.toml`/`uv.lock` version parity, `RELEASE_NOTES.md` and `CHANGELOG.md` checks, and secret/artifact staging exclusions (`.env`, `.agents/`, `dist/`, `*.sqlite3`, `*.key`), backed by 5 E2E tests.
+- **Actionable Sudo Denial Diagnostics (`main.py`)**: Enriched `security.privilege.denied` audit log metadata in `PrivilegeManager` with a sanitized `detail_snippet` (<= 160 chars, password and prompt lines stripped) so operators can inspect non-sensitive `su`/`sudo` failure reasons.
+- **QA Quality Gate**: Verified with `552` passing tests, `8` passing subtests, `0` failures, `0` contract errors, `0` shell syntax errors, and `0` personal identifiers.
+
 ## [1.7.1] - 2026-12-03
 ### Fixed
 - **Non-Root Sudo Unlock on Hardened Systemd Hosts (`systemd/vigil.service`, `install.sh`, `main.py`)**:
