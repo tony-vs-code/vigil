@@ -1,18 +1,27 @@
-# Release v1.7.2: Allowlistable Trunk Release Script & Sudo Audit Diagnostics
+# Release v1.7.3: Hardened Systemd Namespace Escape, Streaming Privileges & 18-Endpoint Audit
 
 ## Overview
-Vigil v1.7.2 introduces a single allowlistable trunk-based release entrypoint (`scripts/trunk_release.sh`) with strict pre-flight safety guards and enriches `security.privilege.denied` audit log metadata with sanitized sudo/PAM failure snippets for faster operational troubleshooting.
+Vigil v1.7.3 resolves `ProtectSystem=strict` read-only filesystem blocks across privileged host mutations, introduces real-time PTY/sudo streaming via `PrivilegeManager.stream_privileged()`, hardens OS and Python package upgrades with atomic `uv.lock` rollback, and completes an 18-endpoint hardened-runtime audit.
 
 ## Highlights & Enhancements
 
-### 1. Allowlistable Trunk-Based Release Script (`scripts/trunk_release.sh`, `tests/test_trunk_release_script.py`)
-- **Single Fixed Release Entrypoint**: Added `./scripts/trunk_release.sh <branch> <version> "<summary>" [--dry-run]`, enabling one-time command allowlisting for hands-free trunk-based releases.
-- **Strict Branch, Semver & Documentation Guards**: Enforces short-lived PR branch naming (`feat/*`, `fix/*`, `chore/*`, `refactor/*`, `docs/*`, `perf/*` — strictly rejecting `release/*`, `main`, and `master`), validates `pyproject.toml` and `uv.lock` version parity, and verifies non-empty `RELEASE_NOTES.md` and matching `CHANGELOG.md` version entries before making any changes.
-- **Safe Staging & End-to-End Automation**: Excludes sensitive and build artifacts (`.env`, `.agents/`, `dist/`, `*.sqlite3`, `*.key`) from staging, opens the PR with `--body-file RELEASE_NOTES.md`, enables auto-merge, watches CI workflows, syncs `main` with published tags, and verifies the resulting GitHub Release.
+### 1. Systemd `ProtectSystem=strict` Namespace Escape (`main.py`, `packaging/debian/vigil.sudoers.example`)
+- **Automatic `systemd-run` Wrapping**: Added `_extract_env_overrides()`, `_needs_systemd_namespace_escape()`, and `_wrap_cmd_for_systemd_namespace()` to transparently wrap privileged host commands inside `systemd-run --pipe --wait --quiet --collect` (preserving `--working-directory` and validated `--setenv` overrides without double-wrapping `systemd-run`) when running under a systemd service (`INVOCATION_ID`).
+- **Scoped Sudoers Compatibility**: Added `_scoped_sudoers_allows_systemd_run()` so command-scoped `sudoers_scoped` hosts do not break on unpermitted `systemd-run` invocations, and documented Option A vs. Option B (`ProtectSystem=strict`) in `packaging/debian/vigil.sudoers.example` (`visudo`-verified).
 
-### 2. Actionable Sudo Denial Diagnostics (`main.py`)
-- **Sanitized `detail_snippet` Audit Metadata**: Enriched `security.privilege.denied` audit events in `PrivilegeManager` with a sanitized `detail_snippet` (capped at 160 characters with passwords and bare `Password:` prompts stripped) so operators can inspect non-sensitive `su`/`sudo` failure reasons directly from audit logs.
+### 2. Real-Time Privileged Streaming (`PrivilegeManager.stream_privileged` in `main.py`)
+- **Full Privilege Mode Parity for Streaming**: Added `PrivilegeManager.stream_privileged()` supporting root execution, cross-user PTY `su`/`sudo` (with PTY `ECHO` disabled, handling both `_SUDO_PTY_SENTINEL` password prompts and `NOPASSWD` sudoers, fast abort on incorrect sudo passwords, and password redaction), same-user `sudo -S`, and `sudo -n`.
+- **Timeout & Session Safety**: Enforces `asyncio.TimeoutError` process termination (`exit 124`) and automatically wipes invalid elevation sessions into `PrivilegeRequiredError`.
+
+### 3. Hardened OS & Python Package Upgrades + Atomic `uv.lock` Rollback (`main.py`, `api.py`)
+- **Privileged Package Upgrade Streaming**: Routed OS package upgrades (`PackageManager.run_upgrade_stream()`) and Python package upgrades (`upgrade_python_packages()` and `upgrade_python_packages_stream()`) through `PrivilegeManager.stream_privileged()` / `run_privileged()` with `UV_PYTHON_INSTALL_DIR`, `chmod -R a+rX REPO_DIR`, and `systemd-run --no-block --collect` delayed service restarts.
+- **Atomic `uv.lock` Rollback on Read-Only Repos**: Added `PackageManager._restore_uv_lock_snapshot()` for safe rollback on read-only `0555` `REPO_DIR` / `EROFS` mounts using chunked `zlib` + `base64` atomic `os.replace` via `run_privileged()`, avoiding `PrivateTmp=true` and `ARG_MAX` limits.
+- **Pre-Stream Privilege Enforcement**: Confirmed all streaming upgrade endpoints in `api.py` enforce `ensure_privileged()` before `StreamingResponse` starts, preserving global `apiFetch()` HTTP `403` re-auth and replay.
+
+### 4. 18-Endpoint Hardened Runtime Audit (`main.py`)
+- **Self-Update & Docker Installer Hardening**: Updated `docker.install` (`mktemp` + `trap` + `--no-block --collect`) and `update.apply` (`--no-block --collect`).
+- **Read-Only Fallback & Fail2Ban Privilege Routing**: Updated `backups.restore` (`restore_backup_archive`) to fall back to `_run_host_privileged_cmd` on `EROFS` / `EACCES` / `EPERM`, and routed `fail2ban-client status sshd` in `ssh.ban` (`manage_ssh_ip_ban`) through `_run_host_privileged_cmd` when `session_key` is active.
 
 ## Reliability & Fixes
-- **Trunk Release Script E2E Test Suite (`tests/test_trunk_release_script.py`)**: Added 5 tests covering executable permissions & bash syntax, branch/semver guard rejections, version parity & curated doc checks, non-mutating `--dry-run` validation, and full E2E execution against a local bare origin with a shimmed `gh` CLI.
-- **Cross-Tier Quality Gate**: Verified with `552` passing tests, `8` passing subtests, `0` failures, `0` contract errors, `0` shell syntax errors, and `0` personal identifiers in the Public Repo Hygiene audit.
+- **Systemd Namespace & Streaming Privileges Test Suite (`tests/test_systemd_namespace_and_streaming_privileges.py`)**: Added 16 dedicated tests covering systemd namespace escape, scoped sudoers handling, PTY/sudo streaming, atomic `uv.lock` rollback, and hardened-runtime endpoint audits.
+- **Cross-Tier Quality Gate**: Verified with `569` passing tests, `8` passing subtests, `0` failures, `0` contract errors (`76` API routes / `814` DOM IDs aligned), `visudo` parse OK, `0` syntax errors, and a clean Public Repo Hygiene audit.

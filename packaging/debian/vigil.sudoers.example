@@ -9,6 +9,10 @@
 # Option B (Optional scoped NOPASSWD + Vigil password re-auth for passwordless/cloud-init hosts):
 # Uncomment the Cmnd_Alias definitions and NOPASSWD line below when using `vigil_reauth` mode.
 # Vigil still requires re-authenticating your Vigil dashboard password before executing any action.
+# Note: Under systemd `ProtectSystem=strict`, IPC/signal commands (`systemctl`, `kill`) run
+# directly via `sudo -n` without `systemd-run`. Filesystem-mutating commands (`apt-get`, `ufw`,
+# `useradd`, `uv`, `tar`) require escaping `ProtectSystem=strict` (use Option A above, or add
+# `/usr/bin/systemd-run` / adjust `ReadWritePaths` in `/etc/systemd/system/vigil.service`).
 
 Cmnd_Alias VIGIL_SERVICES = /bin/systemctl, /usr/bin/systemctl
 Cmnd_Alias VIGIL_PACKAGES = /usr/bin/apt-get, /usr/bin/env

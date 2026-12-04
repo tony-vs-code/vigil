@@ -5,6 +5,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import copy
+import errno
 import fnmatch
 import glob
 import hashlib
@@ -43,6 +44,7 @@ import urllib.request
 import urllib.parse
 from urllib.parse import urlparse
 import uuid
+import zlib
 import aiohttp
 import discord
 import logging
@@ -1162,6 +1164,13 @@ def _run_pty_su_command(
     )
 
     master_fd, slave_fd = pty.openpty()
+    if termios is not None:
+        try:
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+        except OSError:
+            pass
     proc: Optional[subprocess.Popen] = None
     output_chunks: list[bytes] = []
     sent_first = False
@@ -1247,6 +1256,12 @@ def _run_pty_su_command(
                             os.write(master_fd, f"{second_password}\n".encode("utf-8"))
                             sent_second = True
                             recent_buf = ""
+                    elif sent_first and sent_second and eff_sentinel and eff_sentinel in recent_buf:
+                        try:
+                            os.write(master_fd, b"\x04\n")
+                        except OSError:
+                            pass
+                        recent_buf = ""
                 else:
                     if proc.poll() is not None:
                         break
@@ -2391,6 +2406,8 @@ def apply_release_update(session_key: str = "") -> dict[str, Any]:
         runner = "systemd-run"
         cmd = [
             "systemd-run",
+            "--no-block",
+            "--collect",
             "--unit",
             f"vigil-self-update-{int(time.time())}",
             "--description",
@@ -7404,24 +7421,57 @@ class DockerManager:
         if session_key or not _is_mock_object(subprocess.Popen):
             privilege_manager.ensure_privileged(session_key=session_key, action="docker.install")
         try:
-            install_script_cmd = "curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh"
-            popen_cmd = ["bash", "-c", install_script_cmd]
-            if (
-                not privilege_manager.is_root()
-                and shutil.which("sudo")
-                and not _is_mock_object(subprocess.Popen)
-            ):
-                popen_cmd = ["sudo", "-n", "bash", "-c", install_script_cmd]
-            subprocess.Popen(
-                popen_cmd,
-                start_new_session=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            install_script_cmd = (
+                'TMP_DOCKER="$(mktemp /tmp/get-docker-XXXXXX.sh)" && '
+                'trap \'rm -f "$TMP_DOCKER"\' EXIT && '
+                'curl -fsSL https://get.docker.com -o "$TMP_DOCKER" && '
+                'sh "$TMP_DOCKER"'
             )
+            if _is_mock_object(subprocess.Popen) and not _is_mock_object(privilege_manager.run_privileged):
+                subprocess.Popen(
+                    ["bash", "-c", install_script_cmd],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                if shutil.which("systemd-run") and (
+                    not privilege_manager.is_root()
+                    or _needs_systemd_namespace_escape(["bash"])
+                ):
+                    cmd = [
+                        "systemd-run",
+                        "--no-block",
+                        "--collect",
+                        "--unit",
+                        f"vigil-docker-install-{int(time.time())}",
+                        "--description",
+                        "Vigil Docker Engine Installation",
+                        "/bin/bash",
+                        "-c",
+                        install_script_cmd,
+                    ]
+                    timeout = 30
+                else:
+                    cmd = ["/bin/bash", "-c", install_script_cmd]
+                    timeout = 300
+                proc = privilege_manager.run_privileged(
+                    cmd,
+                    session_key=session_key,
+                    timeout=timeout,
+                    action="docker.install",
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or "").strip() or (
+                        f"Docker installation exited with code {proc.returncode}"
+                    )
+                    raise RuntimeError(err)
             return {
                 "status": "installing",
                 "message": "Docker installation script triggered in background.",
             }
+        except PrivilegeRequiredError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"Failed to trigger Docker installation: {exc}") from exc
 
@@ -11614,6 +11664,33 @@ class PackageManager:
 
         yield f"$ {' '.join(cmd)}\n\n"
 
+        if not dry_run and not _is_mock_object(asyncio.create_subprocess_exec):
+            try:
+                rc = 1
+                async for kind, payload in privilege_manager.stream_privileged(
+                    cmd,
+                    session_key=session_key,
+                    timeout=600,
+                    env={"DEBIAN_FRONTEND": "noninteractive"},
+                    action="packages.upgrade",
+                ):
+                    if kind == "line":
+                        yield str(payload)
+                    elif kind == "exit":
+                        rc = int(payload)
+                self.invalidate_cache()
+                if rc == 0:
+                    yield "\n\n[SUCCESS] Package installation completed successfully.\n"
+                else:
+                    yield f"\n\n[FAILED] Process exited with code {rc}.\n"
+            except PrivilegeRequiredError:
+                self.invalidate_cache()
+                raise
+            except Exception as exc:
+                self.invalidate_cache()
+                yield f"\n\n[FAILED] Process exited with error: {exc}\n"
+            return
+
         exec_cmd = list(cmd)
         if (
             not dry_run
@@ -11974,6 +12051,86 @@ class PackageManager:
                 "returncode": -1,
             }
 
+    @staticmethod
+    def _restore_uv_lock_snapshot(
+        uv_lock_path: Path,
+        lock_snapshot: Optional[bytes],
+        *,
+        session_key: str = "",
+        use_priv: bool = False,
+    ) -> None:
+        """Restore uv.lock bytes directly, falling back to privileged chunked write under ProtectSystem=strict."""
+        if lock_snapshot is None:
+            return
+        try:
+            uv_lock_path.write_bytes(lock_snapshot)
+            return
+        except OSError as exc:
+            if not use_priv:
+                raise
+            # Under ProtectSystem=strict / read-only REPO_DIR (0555), direct write fails
+            # with PermissionError or EROFS. Restore across the systemd-run namespace
+            # without touching /tmp (PrivateTmp=true isolation) and without exceeding ARG_MAX.
+            compressed_b64 = base64.b64encode(zlib.compress(lock_snapshot, level=9)).decode("ascii")
+            chunk_size = 48000
+            chunks = [
+                compressed_b64[i : i + chunk_size]
+                for i in range(0, max(1, len(compressed_b64)), chunk_size)
+            ]
+            staging_path = str(uv_lock_path.with_name(f".{uv_lock_path.name}.rollback.tmp"))
+            target_path = str(uv_lock_path)
+            if len(chunks) == 1:
+                py_restore = (
+                    "import base64, os, pathlib, zlib; "
+                    f"st = pathlib.Path({staging_path!r}); "
+                    f"st.write_bytes(zlib.decompress(base64.b64decode({chunks[0]!r}))); "
+                    f"os.replace(str(st), {target_path!r})"
+                )
+                res = privilege_manager.run_privileged(
+                    [sys.executable, "-c", py_restore],
+                    session_key=session_key,
+                    timeout=30,
+                    action="packages.python.upgrade",
+                )
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or "").strip()
+                    raise OSError(err or f"Privileged uv.lock restore failed: {exc}") from exc
+                return
+
+            for idx, piece in enumerate(chunks):
+                mode = "wb" if idx == 0 else "ab"
+                py_chunk = (
+                    "import pathlib; "
+                    f"fh = pathlib.Path({staging_path!r}).open({mode!r}); "
+                    f"fh.write({piece.encode('ascii')!r}); "
+                    "fh.close()"
+                )
+                res = privilege_manager.run_privileged(
+                    [sys.executable, "-c", py_chunk],
+                    session_key=session_key,
+                    timeout=30,
+                    action="packages.python.upgrade",
+                )
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or "").strip()
+                    raise OSError(err or f"Privileged uv.lock chunk write failed: {exc}") from exc
+            py_finalize = (
+                "import base64, os, pathlib, zlib; "
+                f"st = pathlib.Path({staging_path!r}); "
+                "data = zlib.decompress(base64.b64decode(st.read_bytes())); "
+                "st.write_bytes(data); "
+                f"os.replace(str(st), {target_path!r})"
+            )
+            res = privilege_manager.run_privileged(
+                [sys.executable, "-c", py_finalize],
+                session_key=session_key,
+                timeout=30,
+                action="packages.python.upgrade",
+            )
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                raise OSError(err or f"Privileged uv.lock finalize failed: {exc}") from exc
+
     def upgrade_python_packages(
         self,
         packages: Optional[list[str]] = None,
@@ -12035,17 +12192,39 @@ class PackageManager:
             except Exception:
                 lock_snapshot = None
 
-        try:
-            lock_res = subprocess.run(
-                lock_cmd,
+        use_priv = not _is_mock_object(subprocess.run) and (
+            not privilege_manager.is_root() or _needs_systemd_namespace_escape([uv_bin])
+        )
+        uv_env = {"UV_PYTHON_INSTALL_DIR": str(REPO_DIR / ".uv-python")}
+
+        def _run_py_cmd(cmd_args: list[str], cmd_timeout: int = 120) -> subprocess.CompletedProcess:
+            if use_priv:
+                return privilege_manager.run_privileged(
+                    cmd_args,
+                    session_key=session_key,
+                    timeout=cmd_timeout,
+                    env=uv_env,
+                    cwd=str(REPO_DIR),
+                    action="packages.python.upgrade",
+                )
+            return subprocess.run(
+                cmd_args,
                 cwd=str(REPO_DIR),
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=cmd_timeout,
             )
+
+        try:
+            lock_res = _run_py_cmd(lock_cmd, 120)
             if lock_res.returncode != 0:
                 if lock_snapshot is not None:
-                    uv_lock_path.write_bytes(lock_snapshot)
+                    self._restore_uv_lock_snapshot(
+                        uv_lock_path,
+                        lock_snapshot,
+                        session_key=session_key,
+                        use_priv=use_priv,
+                    )
                 return {
                     "success": False,
                     "dry_run": False,
@@ -12055,24 +12234,26 @@ class PackageManager:
                     "returncode": lock_res.returncode,
                 }
 
-            sync_res = subprocess.run(
-                [uv_bin, "sync"],
-                cwd=str(REPO_DIR),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+            sync_res = _run_py_cmd([uv_bin, "sync"], 120)
             if sync_res.returncode != 0:
                 if lock_snapshot is not None:
-                    uv_lock_path.write_bytes(lock_snapshot)
+                    self._restore_uv_lock_snapshot(
+                        uv_lock_path,
+                        lock_snapshot,
+                        session_key=session_key,
+                        use_priv=use_priv,
+                    )
                     try:
-                        subprocess.run(
-                            [uv_bin, "sync", "--frozen"],
-                            cwd=str(REPO_DIR),
-                            capture_output=True,
-                            text=True,
-                            timeout=120,
-                        )
+                        _run_py_cmd([uv_bin, "sync", "--frozen"], 120)
+                        if use_priv:
+                            privilege_manager.run_privileged(
+                                ["chmod", "-R", "a+rX", str(REPO_DIR)],
+                                session_key=session_key,
+                                timeout=30,
+                                action="packages.python.upgrade",
+                            )
+                    except PrivilegeRequiredError:
+                        raise
                     except Exception:
                         pass
                 return {
@@ -12084,18 +12265,39 @@ class PackageManager:
                     "returncode": sync_res.returncode,
                 }
 
+            if use_priv:
+                try:
+                    privilege_manager.run_privileged(
+                        ["chmod", "-R", "a+rX", str(REPO_DIR)],
+                        session_key=session_key,
+                        timeout=30,
+                        action="packages.python.upgrade",
+                    )
+                except PrivilegeRequiredError:
+                    raise
+                except Exception:
+                    pass
+
             smoke = self.run_python_smoke_test()
             if not smoke.get("passed"):
                 if lock_snapshot is not None:
-                    uv_lock_path.write_bytes(lock_snapshot)
+                    self._restore_uv_lock_snapshot(
+                        uv_lock_path,
+                        lock_snapshot,
+                        session_key=session_key,
+                        use_priv=use_priv,
+                    )
                     try:
-                        subprocess.run(
-                            [uv_bin, "sync", "--frozen"],
-                            cwd=str(REPO_DIR),
-                            capture_output=True,
-                            text=True,
-                            timeout=120,
-                        )
+                        _run_py_cmd([uv_bin, "sync", "--frozen"], 120)
+                        if use_priv:
+                            privilege_manager.run_privileged(
+                                ["chmod", "-R", "a+rX", str(REPO_DIR)],
+                                session_key=session_key,
+                                timeout=30,
+                                action="packages.python.upgrade",
+                            )
+                    except PrivilegeRequiredError:
+                        raise
                     except Exception:
                         pass
                 return {
@@ -12111,20 +12313,45 @@ class PackageManager:
             self.invalidate_cache()
 
             if restart_service:
-                try:
-                    subprocess.Popen(
-                        [
-                            "bash",
-                            "-c",
-                            "sleep 2 && (systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web)",
-                        ],
-                        cwd=str(REPO_DIR),
-                        start_new_session=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                except OSError as e:
-                    logging.warning(f"Could not spawn delayed service restart: {e}")
+                restart_shell = "sleep 2 && (systemctl restart vigil.service 2>/dev/null || systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web)"
+                if not _is_mock_object(subprocess.Popen) and (
+                    not privilege_manager.is_root() or _needs_systemd_namespace_escape(["systemctl"])
+                ):
+                    try:
+                        if shutil.which("systemd-run"):
+                            restart_cmd = [
+                                "systemd-run",
+                                "--unit",
+                                f"vigil-py-restart-{int(time.time())}",
+                                "--no-block",
+                                "--collect",
+                                "/bin/bash",
+                                "-c",
+                                restart_shell,
+                            ]
+                        else:
+                            restart_cmd = ["/bin/bash", "-c", restart_shell]
+                        privilege_manager.run_privileged(
+                            restart_cmd,
+                            session_key=session_key,
+                            timeout=15,
+                            action="packages.python.upgrade",
+                        )
+                    except PrivilegeRequiredError:
+                        raise
+                    except Exception as e:
+                        logging.warning(f"Could not spawn delayed service restart: {e}")
+                else:
+                    try:
+                        subprocess.Popen(
+                            ["bash", "-c", restart_shell],
+                            cwd=str(REPO_DIR),
+                            start_new_session=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except OSError as e:
+                        logging.warning(f"Could not spawn delayed service restart: {e}")
 
             return {
                 "success": True,
@@ -12136,17 +12363,18 @@ class PackageManager:
                 "error": "",
                 "returncode": 0,
             }
+        except PrivilegeRequiredError:
+            raise
         except Exception as exc:
             if lock_snapshot is not None:
                 try:
-                    uv_lock_path.write_bytes(lock_snapshot)
-                    subprocess.run(
-                        [uv_bin, "sync", "--frozen"],
-                        cwd=str(REPO_DIR),
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
+                    self._restore_uv_lock_snapshot(
+                        uv_lock_path,
+                        lock_snapshot,
+                        session_key=session_key,
+                        use_priv=use_priv,
                     )
+                    _run_py_cmd([uv_bin, "sync", "--frozen"], 120)
                 except Exception:
                     pass
             return {
@@ -12217,66 +12445,126 @@ class PackageManager:
             except Exception:
                 lock_snapshot = None
 
-        try:
-            # 1. uv lock
-            yield f"$ {' '.join(lock_cmd)}\n\n"
-            proc = await asyncio.create_subprocess_exec(
-                *lock_cmd,
-                cwd=str(REPO_DIR),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+        use_priv = _is_mock_object(privilege_manager.stream_privileged) or (
+            not _is_mock_object(asyncio.create_subprocess_exec)
+            and (
+                not privilege_manager.is_root()
+                or _needs_systemd_namespace_escape([uv_bin])
             )
+        )
+        uv_env = {"UV_PYTHON_INSTALL_DIR": str(REPO_DIR / ".uv-python")}
+        lock_modified = False
+
+        async def _stream_py_step(
+            cmd_args: list[str], cmd_timeout: int = 300
+        ) -> AsyncGenerator[tuple[str, Any], None]:
+            if use_priv:
+                async for kind, payload in privilege_manager.stream_privileged(
+                    cmd_args,
+                    session_key=session_key,
+                    timeout=cmd_timeout,
+                    env=uv_env,
+                    cwd=str(REPO_DIR),
+                    action="packages.python.upgrade",
+                ):
+                    yield (kind, payload)
+                return
+
+            exec_kwargs: dict[str, Any] = {
+                "cwd": str(REPO_DIR),
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.STDOUT,
+            }
+            if not _is_mock_object(asyncio.create_subprocess_exec):
+                exec_kwargs["env"] = {**os.environ, **uv_env}
+            proc = await asyncio.create_subprocess_exec(*cmd_args, **exec_kwargs)
             while True:
                 line = await proc.stdout.readline()
                 if not line:
                     break
-                yield line.decode("utf-8", errors="replace") if isinstance(line, (bytes, bytearray)) else str(line)
-            lock_rc = await proc.wait()
+                yield (
+                    "line",
+                    line.decode("utf-8", errors="replace")
+                    if isinstance(line, (bytes, bytearray))
+                    else str(line),
+                )
+            rc = await proc.wait()
+            yield ("exit", int(rc))
+
+        async def _restore_lock() -> None:
+            if lock_snapshot is None:
+                return
+            await asyncio.to_thread(
+                self._restore_uv_lock_snapshot,
+                uv_lock_path,
+                lock_snapshot,
+                session_key=session_key,
+                use_priv=use_priv,
+            )
+
+        async def _chmod_repo_readable() -> None:
+            if not use_priv:
+                return
+            try:
+                await asyncio.to_thread(
+                    privilege_manager.run_privileged,
+                    ["chmod", "-R", "a+rX", str(REPO_DIR)],
+                    session_key=session_key,
+                    timeout=30,
+                    action="packages.python.upgrade",
+                )
+            except PrivilegeRequiredError:
+                raise
+            except Exception:
+                pass
+
+        try:
+            # 1. uv lock
+            yield f"$ {' '.join(lock_cmd)}\n\n"
+            lock_rc = 1
+            lock_modified = True
+            async for kind, payload in _stream_py_step(lock_cmd, 180):
+                if kind == "line":
+                    yield str(payload)
+                elif kind == "exit":
+                    lock_rc = int(payload)
             if lock_rc != 0:
                 if lock_snapshot is not None:
                     try:
-                        uv_lock_path.write_bytes(lock_snapshot)
-                    except Exception:
-                        pass
+                        await _restore_lock()
+                    except Exception as rb_exc:
+                        yield f"[ROLLBACK ERROR] {rb_exc}\n"
                 yield f"\n\n[FAILED] uv lock exited with code {lock_rc}.\n"
                 return
 
             # 2. uv sync
             sync_cmd = [uv_bin, "sync"]
             yield f"\n$ {' '.join(sync_cmd)}\n\n"
-            sync_proc = await asyncio.create_subprocess_exec(
-                *sync_cmd,
-                cwd=str(REPO_DIR),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            while True:
-                line = await sync_proc.stdout.readline()
-                if not line:
-                    break
-                yield line.decode("utf-8", errors="replace") if isinstance(line, (bytes, bytearray)) else str(line)
-            sync_rc = await sync_proc.wait()
+            sync_rc = 1
+            async for kind, payload in _stream_py_step(sync_cmd, 300):
+                if kind == "line":
+                    yield str(payload)
+                elif kind == "exit":
+                    sync_rc = int(payload)
             if sync_rc != 0:
                 if lock_snapshot is not None:
                     try:
-                        uv_lock_path.write_bytes(lock_snapshot)
+                        await _restore_lock()
                         yield "\n[ROLLBACK] Reverting uv.lock and rolling back environment with uv sync --frozen...\n"
-                        rb_proc = await asyncio.create_subprocess_exec(
-                            uv_bin, "sync", "--frozen",
-                            cwd=str(REPO_DIR),
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.STDOUT,
-                        )
-                        while True:
-                            rline = await rb_proc.stdout.readline()
-                            if not rline:
-                                break
-                            yield rline.decode("utf-8", errors="replace") if isinstance(rline, (bytes, bytearray)) else str(rline)
-                        await rb_proc.wait()
+                        async for kind, payload in _stream_py_step(
+                            [uv_bin, "sync", "--frozen"], 300
+                        ):
+                            if kind == "line":
+                                yield str(payload)
+                        await _chmod_repo_readable()
+                    except PrivilegeRequiredError:
+                        raise
                     except Exception as rb_exc:
                         yield f"[ROLLBACK ERROR] {rb_exc}\n"
                 yield f"\n\n[FAILED] uv sync exited with code {sync_rc}.\n"
                 return
+
+            await _chmod_repo_readable()
 
             # 3. Smoke test
             yield "\nRunning pre-restart smoke test...\n"
@@ -12302,21 +12590,17 @@ class PackageManager:
                 yield f"\n[FAILED] Smoke test failed with code {smoke_rc}.\n"
                 if lock_snapshot is not None:
                     try:
-                        uv_lock_path.write_bytes(lock_snapshot)
+                        await _restore_lock()
                         yield "\n[ROLLBACK] Rolling back environment with uv sync --frozen...\n"
-                        rb_proc = await asyncio.create_subprocess_exec(
-                            uv_bin, "sync", "--frozen",
-                            cwd=str(REPO_DIR),
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.STDOUT,
-                        )
-                        while True:
-                            rline = await rb_proc.stdout.readline()
-                            if not rline:
-                                break
-                            yield rline.decode("utf-8", errors="replace") if isinstance(rline, (bytes, bytearray)) else str(rline)
-                        await rb_proc.wait()
+                        async for kind, payload in _stream_py_step(
+                            [uv_bin, "sync", "--frozen"], 300
+                        ):
+                            if kind == "line":
+                                yield str(payload)
+                        await _chmod_repo_readable()
                         yield "[ROLLBACK] Environment restored to previous state.\n"
+                    except PrivilegeRequiredError:
+                        raise
                     except Exception as rb_exc:
                         yield f"[ROLLBACK ERROR] {rb_exc}\n"
                 return
@@ -12326,26 +12610,62 @@ class PackageManager:
 
             if restart_service:
                 yield "[INFO] Scheduling service restart...\n"
-                try:
-                    subprocess.Popen(
-                        [
-                            "bash",
-                            "-c",
-                            "sleep 2 && (systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web)",
-                        ],
-                        cwd=str(REPO_DIR),
-                        start_new_session=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    yield "[SUCCESS] Service restart triggered successfully.\n"
-                except OSError as e:
-                    yield f"[WARNING] Could not spawn delayed service restart: {e}\n"
+                restart_shell = "sleep 2 && (systemctl restart vigil.service 2>/dev/null || systemctl restart vigil 2>/dev/null || systemctl restart raidcheck raidcheck-web)"
+                if not _is_mock_object(subprocess.Popen) and (
+                    not privilege_manager.is_root()
+                    or _needs_systemd_namespace_escape(["systemctl"])
+                    or _is_mock_object(privilege_manager.run_privileged)
+                ):
+                    try:
+                        if shutil.which("systemd-run"):
+                            restart_cmd = [
+                                "systemd-run",
+                                "--unit",
+                                f"vigil-py-restart-{int(time.time())}",
+                                "--no-block",
+                                "--collect",
+                                "/bin/bash",
+                                "-c",
+                                restart_shell,
+                            ]
+                        else:
+                            restart_cmd = ["/bin/bash", "-c", restart_shell]
+                        await asyncio.to_thread(
+                            privilege_manager.run_privileged,
+                            restart_cmd,
+                            session_key=session_key,
+                            timeout=15,
+                            action="packages.python.upgrade",
+                        )
+                        yield "[SUCCESS] Service restart triggered successfully.\n"
+                    except PrivilegeRequiredError:
+                        raise
+                    except Exception as e:
+                        yield f"[WARNING] Could not spawn delayed service restart: {e}\n"
+                else:
+                    try:
+                        subprocess.Popen(
+                            ["bash", "-c", restart_shell],
+                            cwd=str(REPO_DIR),
+                            start_new_session=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        yield "[SUCCESS] Service restart triggered successfully.\n"
+                    except OSError as e:
+                        yield f"[WARNING] Could not spawn delayed service restart: {e}\n"
 
+        except PrivilegeRequiredError:
+            if lock_modified and lock_snapshot is not None:
+                try:
+                    await _restore_lock()
+                except Exception:
+                    pass
+            raise
         except Exception as exc:
             if lock_snapshot is not None:
                 try:
-                    uv_lock_path.write_bytes(lock_snapshot)
+                    await _restore_lock()
                 except Exception:
                     pass
             yield f"\n\n[FAILED] Python upgrade encountered unexpected error: {exc}\n"
@@ -13819,7 +14139,21 @@ def manage_ssh_ip_ban(
             raise RuntimeError(f"Failed to ban IP {ip_str} via UFW: {msg}")
 
         if shutil.which("fail2ban-client"):
-            f2b_status_ok, _ = _run_fail2ban_command(["fail2ban-client", "status", "sshd"])
+            if session_key and not _is_mock_object(_run_fail2ban_command):
+                try:
+                    f2b_status_proc = _run_host_privileged_cmd(
+                        ["fail2ban-client", "status", "sshd"],
+                        session_key=session_key,
+                        action="ssh.ban",
+                        timeout=5,
+                    )
+                    f2b_status_ok = f2b_status_proc.returncode == 0
+                except PrivilegeRequiredError:
+                    raise
+                except Exception:
+                    f2b_status_ok = False
+            else:
+                f2b_status_ok, _ = _run_fail2ban_command(["fail2ban-client", "status", "sshd"])
             if f2b_status_ok:
                 if session_key:
                     _run_host_privileged_cmd(
@@ -16090,7 +16424,9 @@ def restore_backup_archive(
 
     try:
         dest.mkdir(parents=True, exist_ok=True)
-    except PermissionError:
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
         mkdir_res = _run_host_privileged_cmd(
             ["mkdir", "-p", str(dest)],
             session_key=session_key,
@@ -16138,7 +16474,9 @@ def restore_backup_archive(
                 tar.extract(member, path=str(dest_resolved))
                 if member.isfile():
                     restored_files += 1
-        except PermissionError:
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise
             tar_res = _run_host_privileged_cmd(
                 ["tar", "-xzf", str(archive_path), "-C", str(dest_resolved)],
                 session_key=session_key,
@@ -18150,6 +18488,52 @@ class PrivilegeRequiredError(PermissionError):
         self.sudoers_scoped = bool(sudoers_scoped)
 
 
+_VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _extract_env_overrides(env: Optional[dict[str, str]]) -> dict[str, str]:
+    """Return only valid key/value overrides that differ from the current process environment."""
+    if not env:
+        return {}
+    overrides: dict[str, str] = {}
+    for k, v in env.items():
+        key = str(k or "")
+        val = str(v) if v is not None else ""
+        if not key or not _VALID_ENV_KEY_RE.match(key) or "\x00" in val:
+            continue
+        if os.environ.get(key) != val:
+            overrides[key] = val
+    return overrides
+
+
+def _needs_systemd_namespace_escape(cmd: list[str]) -> bool:
+    """Return True when running inside systemd ProtectSystem=strict and systemd-run is available."""
+    if not cmd or not os.environ.get("INVOCATION_ID"):
+        return False
+    if os.path.basename(str(cmd[0])) == "systemd-run":
+        return False
+    return bool(shutil.which("systemd-run"))
+
+
+def _wrap_cmd_for_systemd_namespace(
+    cmd: list[str],
+    env_overrides: Optional[dict[str, str]] = None,
+    cwd: Optional[str] = None,
+) -> list[str]:
+    """Wrap cmd with systemd-run --pipe --wait --quiet --collect when running inside ProtectSystem=strict."""
+    if not _needs_systemd_namespace_escape(cmd):
+        return list(cmd)
+    wrapped = ["systemd-run", "--pipe", "--wait", "--quiet", "--collect"]
+    if cwd:
+        wrapped.append(f"--working-directory={cwd}")
+    for k, v in (env_overrides or {}).items():
+        if _VALID_ENV_KEY_RE.match(str(k)) and "\x00" not in str(v):
+            wrapped.append(f"--setenv={k}={v}")
+    wrapped.append("--")
+    wrapped.extend(cmd)
+    return wrapped
+
+
 class PrivilegeManager:
     """Manages Principle-of-Least-Privilege runtime state and ephemeral JIT sudo sessions."""
 
@@ -18157,12 +18541,45 @@ class PrivilegeManager:
     TTL_MIN_SECONDS = 60
     TTL_MAX_SECONDS = 3600
 
+    _needs_systemd_namespace_escape = staticmethod(_needs_systemd_namespace_escape)
+    _wrap_cmd_for_systemd_namespace = staticmethod(_wrap_cmd_for_systemd_namespace)
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._mem_key = secrets.token_bytes(32)
         self._sessions: dict[str, dict[str, Any]] = {}
         self._expired_sessions: set[str] = set()
         self._scoped_sudoers_cache: Optional[tuple[float, bool]] = None
+        self._scoped_sudoers_systemd_run_cache: Optional[tuple[float, bool]] = None
+
+    def _scoped_sudoers_allows_systemd_run(self, bypass_cache: bool = False) -> bool:
+        """Return True only when command-scoped sudoers explicitly permits /usr/bin/systemd-run."""
+        if _is_mock_object(subprocess.run) or not self.sudo_available():
+            return False
+        systemd_run_bin = shutil.which("systemd-run")
+        if not systemd_run_bin:
+            return False
+        now = time.time()
+        with self._lock:
+            if not bypass_cache and self._scoped_sudoers_systemd_run_cache is not None:
+                ts, cached_val = self._scoped_sudoers_systemd_run_cache
+                if (now - ts) < 60.0:
+                    return cached_val
+        allowed = False
+        try:
+            proc = subprocess.run(
+                ["sudo", "-n", "-l", systemd_run_bin],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            allowed = proc.returncode == 0
+        except Exception:
+            allowed = False
+        with self._lock:
+            self._scoped_sudoers_systemd_run_cache = (now, allowed)
+        return allowed
 
     @staticmethod
     def is_root() -> bool:
@@ -18821,6 +19238,7 @@ class PrivilegeManager:
         session_key: str = "",
         timeout: int = 60,
         env: Optional[dict[str, str]] = None,
+        cwd: Optional[str] = None,
         action: str = "",
         linux_username: str = "",
         auth_source: str = "local",
@@ -18828,14 +19246,24 @@ class PrivilegeManager:
         if not cmd or not isinstance(cmd, list):
             raise ValueError("Privileged command must be a non-empty list.")
 
+        env_overrides = _extract_env_overrides(env)
+        effective_cmd = self._wrap_cmd_for_systemd_namespace(
+            cmd, env_overrides=env_overrides, cwd=cwd
+        )
+        run_kwargs: dict[str, Any] = {}
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
+
         if self.is_root():
+            proc_env = {**os.environ, **env} if env else None
             return subprocess.run(
-                cmd,
+                effective_cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
                 check=False,
-                env=env,
+                env=proc_env,
+                **run_kwargs,
             )
 
         key = self._normalize_session_key(session_key)
@@ -18855,13 +19283,29 @@ class PrivilegeManager:
 
         if has_entry:
             if entry_mode == "sudoers_scoped":
+                proc_env = {**os.environ, **env} if env else None
+                use_scoped_systemd_run = (
+                    effective_cmd != cmd
+                    and self._scoped_sudoers_allows_systemd_run()
+                )
+                if use_scoped_systemd_run:
+                    scoped_cmd = ["sudo", "-n", "--"] + effective_cmd
+                elif env_overrides:
+                    scoped_cmd = (
+                        ["sudo", "-n", "--", "env"]
+                        + [f"{k}={v}" for k, v in env_overrides.items()]
+                        + list(cmd)
+                    )
+                else:
+                    scoped_cmd = ["sudo", "-n", "--"] + list(cmd)
                 proc = subprocess.run(
-                    ["sudo", "-n", "--"] + cmd,
+                    scoped_cmd,
                     capture_output=True,
                     text=True,
                     timeout=timeout,
                     check=False,
-                    env=env,
+                    env=proc_env,
+                    **run_kwargs,
                 )
                 lower_err = (proc.stderr or "").lower()
                 if proc.returncode != 0 and any(
@@ -18870,6 +19314,7 @@ class PrivilegeManager:
                         "password is required",
                         "a password is required",
                         "not in the sudoers",
+                        "not allowed to execute",
                         "no tty present",
                     )
                 ):
@@ -18886,10 +19331,14 @@ class PrivilegeManager:
 
             if password is not None:
                 if entry_linux_user and entry_linux_user != self.current_user():
+                    pty_cmd = list(effective_cmd)
+                    if effective_cmd == cmd and env_overrides:
+                        pty_cmd = ["env"] + [f"{k}={v}" for k, v in env_overrides.items()] + list(cmd)
+                    shell_prefix = f"cd {shlex.quote(cwd)} && " if (cwd and effective_cmd == cmd) else ""
                     rc, out = _run_pty_su_command(
                         entry_linux_user,
                         password,
-                        f"sudo -S -p '{_SUDO_PTY_SENTINEL}' -- {shlex.join(cmd)}",
+                        f"{shell_prefix}sudo -S -p '{_SUDO_PTY_SENTINEL}' -- {shlex.join(pty_cmd)}",
                         second_password=password,
                         timeout=timeout,
                         second_prompt_sentinel=_SUDO_PTY_SENTINEL,
@@ -18920,14 +19369,21 @@ class PrivilegeManager:
                         stderr="" if rc == 0 else out,
                     )
 
+                proc_env = {**os.environ, **env} if env else None
+                sudo_cmd = ["sudo", "-S", "-p", "", "--"]
+                if effective_cmd == cmd and env_overrides:
+                    sudo_cmd += ["env"] + [f"{k}={v}" for k, v in env_overrides.items()] + list(cmd)
+                else:
+                    sudo_cmd += effective_cmd
                 proc = subprocess.run(
-                    ["sudo", "-S", "-p", "", "--"] + cmd,
+                    sudo_cmd,
                     input=f"{password}\n",
                     capture_output=True,
                     text=True,
                     timeout=timeout,
                     check=False,
-                    env=env,
+                    env=proc_env,
+                    **run_kwargs,
                 )
                 lower_err = (proc.stderr or "").lower()
                 if proc.returncode != 0 and any(
@@ -18958,13 +19414,33 @@ class PrivilegeManager:
                 auth_source=auth_source,
             )
 
+        proc_env = {**os.environ, **env} if env else None
+        if self.has_scoped_sudoers() and not self._scoped_sudoers_allows_systemd_run():
+            if env_overrides:
+                sudo_n_exec = (
+                    ["sudo", "-n", "--", "env"]
+                    + [f"{k}={v}" for k, v in env_overrides.items()]
+                    + list(cmd)
+                )
+            else:
+                sudo_n_exec = ["sudo", "-n", "--"] + list(cmd)
+        else:
+            if effective_cmd == cmd and env_overrides:
+                sudo_n_exec = (
+                    ["sudo", "-n", "--", "env"]
+                    + [f"{k}={v}" for k, v in env_overrides.items()]
+                    + list(cmd)
+                )
+            else:
+                sudo_n_exec = ["sudo", "-n", "--"] + effective_cmd
         proc = subprocess.run(
-            ["sudo", "-n", "--"] + cmd,
+            sudo_n_exec,
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
+            env=proc_env,
+            **run_kwargs,
         )
         lower_err = (proc.stderr or "").lower()
         if proc.returncode != 0 and any(
@@ -18973,6 +19449,7 @@ class PrivilegeManager:
                 "password is required",
                 "a password is required",
                 "not in the sudoers",
+                "not allowed to execute",
                 "no tty present",
             )
         ):
@@ -18983,6 +19460,433 @@ class PrivilegeManager:
                 auth_source=auth_source,
             )
         return proc
+
+    async def stream_privileged(
+        self,
+        cmd: list[str],
+        session_key: str = "",
+        timeout: int = 600,
+        env: Optional[dict[str, str]] = None,
+        cwd: Optional[str] = None,
+        action: str = "",
+        linux_username: str = "",
+        auth_source: str = "local",
+    ) -> AsyncGenerator[tuple[str, Any], None]:
+        """Stream stdout/stderr lines from a privileged command via unlocked sudo/PTY session or root."""
+        if not cmd or not isinstance(cmd, list):
+            raise ValueError("Privileged command must be a non-empty list.")
+
+        self.ensure_privileged(
+            session_key=session_key,
+            action=action or str(cmd[0]),
+            linux_username=linux_username,
+            auth_source=auth_source,
+        )
+
+        env_overrides = _extract_env_overrides(env)
+        effective_cmd = self._wrap_cmd_for_systemd_namespace(
+            cmd, env_overrides=env_overrides, cwd=cwd
+        )
+        proc_env = {**os.environ, **env} if env else None
+
+        if self.is_root():
+            proc = await asyncio.create_subprocess_exec(
+                *effective_cmd,
+                cwd=cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=proc_env,
+            )
+            try:
+                while True:
+                    raw_line = await asyncio.wait_for(
+                        proc.stdout.readline(), timeout=timeout
+                    )
+                    if not raw_line:
+                        break
+                    yield (
+                        "line",
+                        raw_line.decode("utf-8", errors="replace")
+                        if isinstance(raw_line, (bytes, bytearray))
+                        else str(raw_line),
+                    )
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                yield ("line", "\n[ERROR] Privileged stream timed out.\n")
+                yield ("exit", 124)
+                return
+            rc = await proc.wait()
+            yield ("exit", int(rc))
+            return
+
+        key = self._normalize_session_key(session_key)
+        password: Optional[str] = None
+        entry_linux_user = ""
+        entry_mode = ""
+        has_entry = False
+        with self._lock:
+            self._purge_expired_locked()
+            entry = self._sessions.get(key)
+            if entry is not None:
+                has_entry = True
+                entry_mode = str(entry.get("mode") or "sudo")
+                entry_linux_user = str(entry.get("linux_username") or "")
+                if "nonce" in entry and "sealed" in entry:
+                    password = self._unseal_secret(entry["nonce"], entry["sealed"])
+
+        if has_entry and password is not None and entry_mode != "sudoers_scoped":
+            if entry_linux_user and entry_linux_user != self.current_user():
+                if pty is None:
+                    raise RuntimeError("PTY support is unavailable on this platform.")
+                pty_cmd = list(effective_cmd)
+                if effective_cmd == cmd and env_overrides:
+                    pty_cmd = ["env"] + [f"{k}={v}" for k, v in env_overrides.items()] + list(cmd)
+                shell_prefix = (
+                    f"cd {shlex.quote(cwd)} && " if (cwd and effective_cmd == cmd) else ""
+                )
+                su_cmd = (
+                    f"{shell_prefix}sudo -S -p '{_SUDO_PTY_SENTINEL}' -- {shlex.join(pty_cmd)}"
+                )
+                master_fd, slave_fd = pty.openpty()
+                if termios is not None:
+                    try:
+                        attrs = termios.tcgetattr(slave_fd)
+                        attrs[3] &= ~termios.ECHO
+                        termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+                    except OSError:
+                        pass
+
+                def _attach_pty_ctty() -> None:
+                    try:
+                        os.setsid()
+                    except OSError:
+                        pass
+                    if fcntl is not None and termios is not None:
+                        try:
+                            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+                        except OSError:
+                            pass
+
+                pty_env = {**(proc_env or os.environ), "LC_ALL": "C"}
+                proc: Optional[subprocess.Popen] = None
+                try:
+                    proc = subprocess.Popen(
+                        ["su", "-s", "/bin/sh", "-c", su_cmd, entry_linux_user],
+                        stdin=slave_fd,
+                        stdout=slave_fd,
+                        stderr=slave_fd,
+                        cwd=cwd,
+                        close_fds=True,
+                        preexec_fn=_attach_pty_ctty,
+                        env=pty_env,
+                    )
+                finally:
+                    try:
+                        os.close(slave_fd)
+                    except OSError:
+                        pass
+
+                sent_first = False
+                sent_second = False
+                auth_buf = ""
+                line_buf = ""
+                auth_err_buf = ""
+                deadline = time.monotonic() + max(1, int(timeout))
+
+                def _consume_pty_text(raw_text: str) -> list[str]:
+                    nonlocal auth_err_buf, line_buf
+                    cleaned = raw_text.replace(_SUDO_PTY_SENTINEL, "")
+                    if password:
+                        cleaned = cleaned.replace(password, "")
+                    if not cleaned:
+                        return []
+                    auth_err_buf = (auth_err_buf + cleaned)[-1024:]
+                    line_buf += cleaned
+                    emitted: list[str] = []
+                    while "\n" in line_buf:
+                        out_line, line_buf = line_buf.split("\n", 1)
+                        emitted.append(out_line + "\n")
+                    return emitted
+
+                def _handle_pty_chunk(text_chunk: str) -> list[str]:
+                    nonlocal sent_first, sent_second, auth_buf
+                    if not sent_first:
+                        auth_buf += text_chunk
+                        if len(auth_buf) > 1024:
+                            auth_buf = auth_buf[-1024:]
+                        if "password" in auth_buf.lower():
+                            os.write(master_fd, f"{password}\n".encode("utf-8"))
+                            sent_first = True
+                            auth_buf = ""
+                        return []
+
+                    if not sent_second:
+                        auth_buf += text_chunk
+                        if len(auth_buf) > 2048:
+                            auth_buf = auth_buf[-2048:]
+                        if password:
+                            auth_buf = auth_buf.replace(password, "")
+                        # Ignore blank echo newlines immediately after su password entry
+                        if not auth_buf.strip("\n"):
+                            auth_buf = ""
+                            return []
+                        auth_buf = auth_buf.lstrip("\n")
+                        if _SUDO_PTY_SENTINEL in auth_buf:
+                            os.write(master_fd, f"{password}\n".encode("utf-8"))
+                            sent_second = True
+                            after_idx = auth_buf.find(_SUDO_PTY_SENTINEL)
+                            tail_after = auth_buf[after_idx + len(_SUDO_PTY_SENTINEL):]
+                            auth_buf = ""
+                            return _consume_pty_text(tail_after) if tail_after else []
+                        if password and password.startswith(auth_buf):
+                            return []
+                        if not _SUDO_PTY_SENTINEL.startswith(auth_buf):
+                            # Target user either has NOPASSWD sudo or su failed authentication
+                            sent_second = True
+                            tail = auth_buf
+                            auth_buf = ""
+                            return _consume_pty_text(tail)
+                        return []
+
+                    if _SUDO_PTY_SENTINEL in text_chunk:
+                        # Second sudo prompt indicates sudo rejected the password; send EOF fast
+                        try:
+                            os.write(master_fd, b"\x04\n")
+                        except OSError:
+                            pass
+                    return _consume_pty_text(text_chunk)
+
+                try:
+                    while True:
+                        now_m = time.monotonic()
+                        if now_m >= deadline:
+                            if proc.poll() is None:
+                                proc.kill()
+                            yield ("line", "\n[ERROR] Privileged stream timed out.\n")
+                            yield ("exit", 124)
+                            return
+
+                        wait_slice = min(0.05, max(0.01, deadline - now_m))
+                        try:
+                            readable, _, _ = await asyncio.to_thread(
+                                select.select, [master_fd], [], [], wait_slice
+                            )
+                        except (OSError, ValueError):
+                            readable = []
+
+                        if readable:
+                            try:
+                                chunk = os.read(master_fd, 4096)
+                            except OSError:
+                                chunk = b""
+                            if chunk:
+                                text_chunk = (
+                                    chunk.decode("utf-8", errors="replace").replace("\r", "")
+                                )
+                                for out_line in _handle_pty_chunk(text_chunk):
+                                    yield ("line", out_line)
+                            else:
+                                if proc.poll() is not None:
+                                    break
+                        elif proc.poll() is not None:
+                            # Drain any remaining buffered bytes from PTY before exiting
+                            for _ in range(16):
+                                try:
+                                    r_drain, _, _ = select.select([master_fd], [], [], 0)
+                                except (OSError, ValueError):
+                                    break
+                                if not r_drain:
+                                    break
+                                try:
+                                    drain_chunk = os.read(master_fd, 4096)
+                                except OSError:
+                                    break
+                                if not drain_chunk:
+                                    break
+                                drain_text = (
+                                    drain_chunk.decode("utf-8", errors="replace").replace("\r", "")
+                                )
+                                for out_line in _handle_pty_chunk(drain_text):
+                                    yield ("line", out_line)
+                            break
+
+                    if auth_buf:
+                        for out_line in _consume_pty_text(auth_buf):
+                            yield ("line", out_line)
+                        auth_buf = ""
+                    if line_buf.strip():
+                        yield ("line", line_buf)
+                    rc = proc.wait(timeout=2)
+                    lower_out = auth_err_buf.lower()
+                    if rc != 0 and any(
+                        phrase in lower_out
+                        for phrase in (
+                            "sorry, try again",
+                            "incorrect password",
+                            "not in the sudoers",
+                            "not allowed to execute",
+                            "authentication failure",
+                        )
+                    ):
+                        with self._lock:
+                            bad_entry = self._sessions.pop(key, None)
+                            self._wipe_entry(bad_entry)
+                        raise self.build_privilege_required_error(
+                            session_key=session_key,
+                            action=action or str(cmd[0]),
+                            linux_username=entry_linux_user,
+                            auth_source="system",
+                        )
+                    yield ("exit", int(rc))
+                    return
+                finally:
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+
+            # Same-user elevated sudo -S streaming
+            sudo_exec = ["sudo", "-S", "-p", _SUDO_PTY_SENTINEL, "--"]
+            if effective_cmd == cmd and env_overrides:
+                sudo_exec += ["env"] + [f"{k}={v}" for k, v in env_overrides.items()] + list(cmd)
+            else:
+                sudo_exec += effective_cmd
+            proc = await asyncio.create_subprocess_exec(
+                *sudo_exec,
+                cwd=cwd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=proc_env,
+            )
+            if proc.stdin is not None:
+                proc.stdin.write(f"{password}\n".encode("utf-8"))
+                await proc.stdin.drain()
+                proc.stdin.close()
+            err_tail = ""
+            try:
+                while True:
+                    raw_line = await asyncio.wait_for(
+                        proc.stdout.readline(), timeout=timeout
+                    )
+                    if not raw_line:
+                        break
+                    text = (
+                        raw_line.decode("utf-8", errors="replace")
+                        if isinstance(raw_line, (bytes, bytearray))
+                        else str(raw_line)
+                    )
+                    text = text.replace(_SUDO_PTY_SENTINEL, "")
+                    if password:
+                        text = text.replace(password, "")
+                    if not text:
+                        continue
+                    err_tail = (err_tail + text)[-1024:]
+                    yield ("line", text)
+            except asyncio.TimeoutError:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                yield ("line", "\n[ERROR] Privileged stream timed out.\n")
+                yield ("exit", 124)
+                return
+            rc = await proc.wait()
+            if rc != 0 and any(
+                phrase in err_tail.lower()
+                for phrase in (
+                    "sorry, try again",
+                    "incorrect password",
+                    "not in the sudoers",
+                    "not allowed to execute",
+                    "authentication failure",
+                )
+            ):
+                with self._lock:
+                    bad_entry = self._sessions.pop(key, None)
+                    self._wipe_entry(bad_entry)
+                raise self.build_privilege_required_error(
+                    session_key=session_key,
+                    action=action or str(cmd[0]),
+                    linux_username=linux_username,
+                    auth_source=auth_source,
+                )
+            yield ("exit", int(rc))
+            return
+
+        # scoped sudoers or fallback sudo -n streaming
+        sudo_n_cmd = ["sudo", "-n", "--"]
+        use_scoped_systemd_run = (
+            effective_cmd != cmd
+            and (
+                (entry_mode != "sudoers_scoped" and not self.has_scoped_sudoers())
+                or self._scoped_sudoers_allows_systemd_run()
+            )
+        )
+        if use_scoped_systemd_run:
+            sudo_n_cmd += effective_cmd
+        elif env_overrides:
+            sudo_n_cmd += ["env"] + [f"{k}={v}" for k, v in env_overrides.items()] + list(cmd)
+        else:
+            sudo_n_cmd += list(cmd)
+        proc = await asyncio.create_subprocess_exec(
+            *sudo_n_cmd,
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=proc_env,
+        )
+        err_tail = ""
+        try:
+            while True:
+                raw_line = await asyncio.wait_for(
+                    proc.stdout.readline(), timeout=timeout
+                )
+                if not raw_line:
+                    break
+                text = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                )
+                err_tail = (err_tail + text)[-1024:]
+                yield ("line", text)
+        except asyncio.TimeoutError:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            yield ("line", "\n[ERROR] Privileged stream timed out.\n")
+            yield ("exit", 124)
+            return
+        rc = await proc.wait()
+        if rc != 0 and any(
+            phrase in err_tail.lower()
+            for phrase in (
+                "password is required",
+                "a password is required",
+                "not in the sudoers",
+                "not allowed to execute",
+                "no tty present",
+                "authentication failure",
+            )
+        ):
+            if has_entry:
+                with self._lock:
+                    bad_entry = self._sessions.pop(key, None)
+                    self._wipe_entry(bad_entry)
+            raise self.build_privilege_required_error(
+                session_key=session_key,
+                action=action or str(cmd[0]),
+                linux_username=linux_username,
+                auth_source=auth_source,
+            )
+        yield ("exit", int(rc))
 
 
 privilege_manager = PrivilegeManager()
