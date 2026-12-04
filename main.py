@@ -18618,6 +18618,13 @@ class PrivilegeManager:
                     err_msg = (
                         "Authentication failed: invalid Linux/sudo password or insufficient sudoers permissions."
                     )
+                clean_lines = []
+                for ln in (raw_out or "").replace(str(password), "").splitlines():
+                    stripped_ln = ln.strip()
+                    if not stripped_ln or stripped_ln.lower().rstrip(":") == "password":
+                        continue
+                    clean_lines.append(stripped_ln)
+                detail_snippet = " | ".join(clean_lines)[:160]
                 record_audit_event(
                     "security.privilege.denied",
                     f"Interactive PTY sudo elevation rejected for '{target_linux}'",
@@ -18628,6 +18635,7 @@ class PrivilegeManager:
                         "linux_username": target_linux,
                         "returncode": rc,
                         "reason": deny_reason,
+                        "detail_snippet": detail_snippet,
                     },
                 )
                 raise PermissionError(err_msg)

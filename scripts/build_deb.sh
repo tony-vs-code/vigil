@@ -6,9 +6,26 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="$(python3 -c '
-import tomllib
-with open("pyproject.toml", "rb") as f:
-    print(tomllib.load(f)["project"]["version"])
+import re
+try:
+    import tomllib
+    with open("pyproject.toml", "rb") as f:
+        print(tomllib.load(f)["project"]["version"])
+except ModuleNotFoundError:
+    with open("pyproject.toml", "r", encoding="utf-8") as f:
+        in_project = False
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("["):
+                in_project = s == "[project]"
+                continue
+            if in_project:
+                m = re.match(r"^version\s*=\s*[\x27\"]([^\x27\"]+)[\x27\"]", s)
+                if m:
+                    print(m.group(1))
+                    break
 ')"
 
 if [ -z "$VERSION" ]; then
