@@ -1,3 +1,4 @@
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -5,10 +6,21 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TRUNK_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "trunk_release.sh"
+CHECK_CI_SCRIPT = REPO_ROOT / ".agents" / "skills" / "check-ci" / "scripts" / "check_ci.py"
+
+
+def _load_check_ci_module():
+    spec = importlib.util.spec_from_file_location("check_ci_mod", str(CHECK_CI_SCRIPT))
+    if spec is None or spec.loader is None:
+        raise FileNotFoundError(f"Unable to load check_ci module from {CHECK_CI_SCRIPT}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
@@ -353,7 +365,154 @@ class TrunkReleaseScriptTests(unittest.TestCase):
             self.assertIn("release view v1.7.2 --json tagName,url,assets", gh_calls)
 
             ci_calls = ci_log.read_text(encoding="utf-8").strip().splitlines()
-            self.assertEqual(ci_calls, ["--watch", "--watch"])
+            branch_sha = _git(work, "rev-parse", "HEAD^2").stdout.strip()
+            main_sha = _git(work, "rev-parse", "HEAD").stdout.strip()
+            self.assertEqual(
+                ci_calls,
+                [
+                    f"--watch --sha {branch_sha} --branch chore/test-script",
+                    f"--watch --sha {main_sha} --branch main",
+                ],
+            )
+
+    def test_trunk_release_aborts_before_merge_when_check_ci_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work, bare = _init_sample_repo(base, version="1.7.2", with_check_ci=True)
+            ci_script = work / ".agents" / "skills" / "check-ci" / "scripts" / "check_ci.py"
+            ci_script.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            (work / "fix_work.txt").write_text("fix\n", encoding="utf-8")
+
+            gh_log = base / "gh_calls.log"
+            bin_dir = base / "shim_bin"
+            bin_dir.mkdir()
+            fake_gh = bin_dir / "gh"
+            fake_gh.write_text(
+                "\n".join([
+                    f"#!{sys.executable}",
+                    "import os, sys",
+                    "args = sys.argv[1:]",
+                    "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as fh:",
+                    "    fh.write(' '.join(args) + '\\n')",
+                    "if args[:2] == ['pr', 'create']:",
+                    "    print('https://github.com/tony-vs-code/vigil/pull/101')",
+                    "sys.exit(0)",
+                ]),
+                encoding="utf-8",
+            )
+            os.chmod(fake_gh, 0o755)
+
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "FAKE_GH_LOG": str(gh_log),
+            }
+            res = subprocess.run(
+                [
+                    str(work / "scripts" / "trunk_release.sh"),
+                    "fix/ci-gate",
+                    "1.7.2",
+                    "Verify CI failure aborts merge",
+                ],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            gh_calls = gh_log.read_text(encoding="utf-8")
+            self.assertIn("pr create", gh_calls)
+            self.assertNotIn("pr merge 101 --merge", gh_calls)
+
+    @unittest.skipUnless(
+        CHECK_CI_SCRIPT.is_file(),
+        "Local .agents check_ci.py script is gitignored and absent in clean CI checkouts",
+    )
+    def test_check_ci_watch_ignores_stale_green_run_until_target_sha_completes(self):
+        check_ci = _load_check_ci_module()
+        target_sha = "deadbeef1234567890abcdef1234567890abcdef"
+        old_sha = "0000000011111111222222223333333344444444"
+
+        stale_green_run = {
+            "id": 100,
+            "name": "CI & Release",
+            "head_branch": "main",
+            "head_sha": old_sha,
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": "https://github.com/tony-vs-code/vigil/actions/runs/100",
+        }
+        in_progress_target = {
+            "id": 101,
+            "name": "CI & Release",
+            "head_branch": "fix/ci-hardening",
+            "head_sha": target_sha,
+            "status": "in_progress",
+            "conclusion": None,
+            "html_url": "https://github.com/tony-vs-code/vigil/actions/runs/101",
+        }
+        completed_target_pass = {
+            **in_progress_target,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        completed_target_fail = {
+            **in_progress_target,
+            "status": "completed",
+            "conclusion": "failure",
+        }
+
+        # 1. Poll 1 sees only stale green run -> waits; Poll 2 sees target in_progress -> waits; Poll 3 passes -> 0
+        with (
+            patch.object(check_ci, "get_repo_slug", return_value="tony-vs-code/vigil"),
+            patch.object(
+                check_ci,
+                "fetch_workflow_runs",
+                side_effect=[
+                    [stale_green_run],
+                    [in_progress_target, stale_green_run],
+                    [completed_target_pass, stale_green_run],
+                ],
+            ) as mock_fetch,
+            patch.object(check_ci.time, "sleep", return_value=None),
+        ):
+            rc_pass = check_ci.main(["--watch", "--sha", target_sha, "--branch", "fix/ci-hardening", "--timeout", "60"])
+        self.assertEqual(rc_pass, 0)
+        self.assertEqual(mock_fetch.call_count, 3)
+
+        # 2. Target SHA run fails even though older SHA run is green -> returns 1
+        with (
+            patch.object(check_ci, "get_repo_slug", return_value="tony-vs-code/vigil"),
+            patch.object(
+                check_ci,
+                "fetch_workflow_runs",
+                side_effect=[[stale_green_run], [completed_target_fail, stale_green_run]],
+            ),
+            patch.object(check_ci.time, "sleep", return_value=None),
+        ):
+            rc_fail = check_ci.main(["--watch", "--sha", target_sha[:12], "--branch", "fix/ci-hardening", "--timeout", "60"])
+        self.assertEqual(rc_fail, 1)
+
+        # 3. Target SHA never appears before timeout -> returns 2 (does NOT fall back to stale green run)
+        with (
+            patch.object(check_ci, "get_repo_slug", return_value="tony-vs-code/vigil"),
+            patch.object(check_ci, "fetch_workflow_runs", return_value=[stale_green_run]),
+            patch.object(check_ci.time, "time", side_effect=[0.0, 0.5, 10.0]),
+            patch.object(check_ci.time, "sleep", return_value=None),
+        ):
+            rc_timeout = check_ci.main(["--watch", "--sha", target_sha, "--timeout", "5"])
+        self.assertEqual(rc_timeout, 2)
+
+        # 4. Non-watch mode filters by --sha and --branch cleanly
+        with (
+            patch.object(check_ci, "get_repo_slug", return_value="tony-vs-code/vigil"),
+            patch.object(check_ci, "fetch_workflow_runs", return_value=[completed_target_fail, stale_green_run]),
+        ):
+            rc_list_fail = check_ci.main(["--sha", target_sha, "--branch", "fix/ci-hardening"])
+            rc_list_missing = check_ci.main(["--sha", "9999999"])
+        self.assertEqual(rc_list_fail, 1)
+        self.assertEqual(rc_list_missing, 1)
 
     def test_python310_without_tomllib_fallback_works_in_dry_run_and_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:

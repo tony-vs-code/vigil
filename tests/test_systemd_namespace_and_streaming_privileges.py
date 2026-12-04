@@ -37,8 +37,13 @@ class SystemdNamespaceWrapperTests(unittest.TestCase):
     """Tests for _extract_env_overrides, _needs_systemd_namespace_escape, and _wrap_cmd_for_systemd_namespace."""
 
     def test_extract_env_overrides_filters_unchanged_and_invalid_keys(self):
-        with patch.dict(os.environ, {"EXISTING_VAR": "same", "OTHER": "old"}, clear=False):
-            overrides = main._extract_env_overrides({
+        # 1. Small explicit override dict: keeps all valid keys even if already in os.environ
+        with patch.dict(
+            os.environ,
+            {"EXISTING_VAR": "same", "OTHER": "old", "DEBIAN_FRONTEND": "noninteractive"},
+            clear=False,
+        ):
+            explicit_overrides = main._extract_env_overrides({
                 "EXISTING_VAR": "same",
                 "OTHER": "new",
                 "DEBIAN_FRONTEND": "noninteractive",
@@ -48,20 +53,59 @@ class SystemdNamespaceWrapperTests(unittest.TestCase):
                 "": "empty_key",
             })
         self.assertEqual(
-            overrides,
-            {"OTHER": "new", "DEBIAN_FRONTEND": "noninteractive"},
+            explicit_overrides,
+            {
+                "EXISTING_VAR": "same",
+                "OTHER": "new",
+                "DEBIAN_FRONTEND": "noninteractive",
+            },
+        )
+
+        # 2. Full os.environ snapshot (like install_system_dependency): filters unchanged ambient
+        #    vars while ALWAYS forwarding _ALWAYS_FORWARD_PRIVILEGED_ENV_KEYS even if in os.environ
+        ambient = {f"AMBIENT_{i}": f"v{i}" for i in range(12)}
+        ambient["PATH"] = "/usr/bin:/bin"
+        ambient["DEBIAN_FRONTEND"] = "noninteractive"
+        ambient["UV_PYTHON_INSTALL_DIR"] = "/opt/vigil/.uv-python"
+        with patch.dict(os.environ, ambient, clear=True):
+            snapshot = {
+                **os.environ,
+                "DEBIAN_FRONTEND": "noninteractive",
+                "UV_PYTHON_INSTALL_DIR": "/opt/vigil/.uv-python",
+                "CHANGED_VAR": "updated",
+            }
+            snapshot_overrides = main._extract_env_overrides(snapshot)
+        self.assertEqual(
+            snapshot_overrides,
+            {
+                "DEBIAN_FRONTEND": "noninteractive",
+                "UV_PYTHON_INSTALL_DIR": "/opt/vigil/.uv-python",
+                "CHANGED_VAR": "updated",
+            },
         )
 
     def test_needs_systemd_namespace_escape_respects_invocation_id_and_no_double_wrap(self):
         with (
             patch.dict(os.environ, {}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
         ):
             os.environ.pop("INVOCATION_ID", None)
             self.assertFalse(main._needs_systemd_namespace_escape(["apt-get", "update"]))
 
+        # Non-sandboxed systemd unit (e.g. GitHub Actions ubuntu-latest): INVOCATION_ID set, writable mounts -> False
+        with (
+            patch.dict(os.environ, {"INVOCATION_ID": "gh-actions-runner-unit"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=False),
+            patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
+        ):
+            self.assertFalse(main._needs_systemd_namespace_escape(["apt-get", "update"]))
+            self.assertFalse(main._needs_systemd_namespace_escape(["systemctl", "restart", "cron.service"]))
+
+        # ProtectSystem=strict unit: INVOCATION_ID set + read-only mount -> True (except systemd-run itself)
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-123"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
         ):
             self.assertTrue(main._needs_systemd_namespace_escape(["apt-get", "update"]))
@@ -71,13 +115,25 @@ class SystemdNamespaceWrapperTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-123"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value=None),
         ):
             self.assertFalse(main._needs_systemd_namespace_escape(["apt-get", "update"]))
 
+    def test_has_readonly_system_mount_checks_st_rdonly(self):
+        rdonly_stat = MagicMock(f_flag=getattr(os, "ST_RDONLY", 1))
+        rw_stat = MagicMock(f_flag=0)
+        with patch.object(main.os, "statvfs", side_effect=lambda p: rdonly_stat if p == "/usr" else rw_stat):
+            self.assertTrue(main._has_readonly_system_mount())
+        with patch.object(main.os, "statvfs", return_value=rw_stat):
+            self.assertFalse(main._has_readonly_system_mount())
+        with patch.object(main.os, "statvfs", side_effect=OSError("statvfs unavailable")):
+            self.assertFalse(main._has_readonly_system_mount())
+
     def test_wrap_cmd_for_systemd_namespace_includes_cwd_and_validated_env(self):
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-abc"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
         ):
             wrapped = main._wrap_cmd_for_systemd_namespace(
@@ -127,6 +183,7 @@ class RunPrivilegedSystemdNamespaceTests(unittest.TestCase):
     def test_run_privileged_wraps_with_systemd_run_for_root_sudo_s_pty_and_sudo_n(self):
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-prod-1"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", side_effect=lambda c: "/usr/bin/systemd-run" if c == "systemd-run" else f"/usr/bin/{c}"),
         ):
             # 1. Root under ProtectSystem=strict
@@ -246,6 +303,7 @@ class RunPrivilegedSystemdNamespaceTests(unittest.TestCase):
         main.create_user("scopedadmin", "DashPass!99", email="s@example.com")
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-scoped"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
             patch.object(self.pm, "is_root", return_value=False),
             patch.object(self.pm, "sudo_available", return_value=True),
@@ -346,6 +404,7 @@ class StreamPrivilegedTests(unittest.TestCase):
         mock_proc.wait = AsyncMock(return_value=0)
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-root"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
             patch.object(self.pm, "is_root", return_value=True),
             patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)) as mock_exec,
@@ -686,6 +745,7 @@ time.sleep(5)
 
         with (
             patch.dict(os.environ, {"INVOCATION_ID": "inv-stream-scoped"}, clear=False),
+            patch.object(main, "_has_readonly_system_mount", return_value=True),
             patch.object(main.shutil, "which", return_value="/usr/bin/systemd-run"),
             patch.object(self.pm, "is_root", return_value=False),
             patch.object(self.pm, "sudo_available", return_value=True),

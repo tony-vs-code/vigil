@@ -18489,21 +18489,48 @@ class PrivilegeRequiredError(PermissionError):
 
 
 _VALID_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ALWAYS_FORWARD_PRIVILEGED_ENV_KEYS = frozenset({
+    "DEBIAN_FRONTEND",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_CACHE_DIR",
+    "APT_LISTCHANGES_FRONTEND",
+    "NEEDRESTART_MODE",
+})
 
 
 def _extract_env_overrides(env: Optional[dict[str, str]]) -> dict[str, str]:
-    """Return only valid key/value overrides that differ from the current process environment."""
+    """Return privileged env overrides, retaining critical vars even if present in os.environ."""
     if not env:
         return {}
+    is_full_env_snapshot = (
+        len(env) > 10
+        and "PATH" in env
+        and env.get("PATH") == os.environ.get("PATH")
+    )
     overrides: dict[str, str] = {}
     for k, v in env.items():
         key = str(k or "")
         val = str(v) if v is not None else ""
         if not key or not _VALID_ENV_KEY_RE.match(key) or "\x00" in val:
             continue
-        if os.environ.get(key) != val:
+        if is_full_env_snapshot:
+            if key in _ALWAYS_FORWARD_PRIVILEGED_ENV_KEYS or os.environ.get(key) != val:
+                overrides[key] = val
+        else:
             overrides[key] = val
     return overrides
+
+
+def _has_readonly_system_mount() -> bool:
+    """Return True when /usr, /etc, or / is mounted read-only (e.g. systemd ProtectSystem=strict)."""
+    st_rdonly = getattr(os, "ST_RDONLY", 1)
+    for path in ("/usr", "/etc", "/"):
+        try:
+            if os.statvfs(path).f_flag & st_rdonly:
+                return True
+        except (OSError, AttributeError):
+            continue
+    return False
 
 
 def _needs_systemd_namespace_escape(cmd: list[str]) -> bool:
@@ -18511,6 +18538,8 @@ def _needs_systemd_namespace_escape(cmd: list[str]) -> bool:
     if not cmd or not os.environ.get("INVOCATION_ID"):
         return False
     if os.path.basename(str(cmd[0])) == "systemd-run":
+        return False
+    if not _has_readonly_system_mount():
         return False
     return bool(shutil.which("systemd-run"))
 
@@ -18541,6 +18570,7 @@ class PrivilegeManager:
     TTL_MIN_SECONDS = 60
     TTL_MAX_SECONDS = 3600
 
+    _has_readonly_system_mount = staticmethod(_has_readonly_system_mount)
     _needs_systemd_namespace_escape = staticmethod(_needs_systemd_namespace_escape)
     _wrap_cmd_for_systemd_namespace = staticmethod(_wrap_cmd_for_systemd_namespace)
 
