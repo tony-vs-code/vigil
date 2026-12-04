@@ -270,8 +270,9 @@ echo "==> Enabling auto-merge (best-effort) on PR #$PR_NUM..."
 gh pr merge "$PR_NUM" --auto --merge --delete-branch >/dev/null 2>&1 || true
 
 echo "==> Watching PR #$PR_NUM CI checks..."
+PR_HEAD_SHA="$(git rev-parse HEAD)"
 if [ -f ".agents/skills/check-ci/scripts/check_ci.py" ]; then
-    "$PYTHON_BIN" .agents/skills/check-ci/scripts/check_ci.py --watch
+    "$PYTHON_BIN" .agents/skills/check-ci/scripts/check_ci.py --watch --sha "$PR_HEAD_SHA" --branch "$BRANCH"
 else
     gh pr checks "$PR_NUM" --watch
 fi
@@ -292,9 +293,10 @@ if [ "$VIGIL_RELEASE_SLEEP" -gt 0 ] 2>/dev/null; then
     sleep "$VIGIL_RELEASE_SLEEP"
 fi
 
+MAIN_HEAD_SHA="$(git rev-parse HEAD)"
 if [ -f ".agents/skills/check-ci/scripts/check_ci.py" ]; then
     echo "==> Watching release workflow on main..."
-    "$PYTHON_BIN" .agents/skills/check-ci/scripts/check_ci.py --watch
+    "$PYTHON_BIN" .agents/skills/check-ci/scripts/check_ci.py --watch --sha "$MAIN_HEAD_SHA" --branch main
 fi
 
 echo "==> Pulling release tag and verifying GitHub Release v${VERSION}..."
