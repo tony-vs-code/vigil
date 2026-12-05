@@ -7127,13 +7127,15 @@ class DockerManager:
         if (
             "error from registry: denied denied" in lower_raw
             or ("denied" in lower_raw and "registry" in lower_raw)
+            or ("denied" in lower_raw and "ghcr.io" in lower_raw)
         ) and "troubleshooting github container registry (ghcr.io)" not in lower_clean:
             clean_err = (
                 f"{clean_err}\n\n"
                 "Troubleshooting GitHub Container Registry (ghcr.io) 'denied denied':\n"
-                "1. Token Scope: Your GitHub Personal Access Token (PAT) MUST have the 'read:packages' scope checked.\n"
-                "2. Username: Verify your GitHub username (e.g. 'your-github-username') is entered in the registry settings (not an email address).\n"
-                "3. Package Access: Confirm your account has read access under GitHub -> Packages -> Package Settings."
+                "1. Token Type & Scopes: Use a Classic Personal Access Token (ghp_...) with 'read:packages' (plus 'repo' if linked to a private repository; fine-grained github_pat_ tokens are rejected by GHCR).\n"
+                "2. Username: Verify your exact GitHub username (e.g. 'your-github-username') is entered in the registry settings (not an email address).\n"
+                "3. Package Access & Organization SSO: Confirm read access under GitHub -> Packages -> Package Settings -> Manage Access, and click Configure SSO if the package belongs to a SAML SSO organization.\n"
+                "4. Lowercase Image Reference: Ensure the full lowercase image reference is used (e.g. 'ghcr.io/owner/app:latest')."
             )
         return clean_err
 
@@ -7194,6 +7196,13 @@ class DockerManager:
         docker_bin = shutil.which("docker")
         if not docker_bin:
             raise FileNotFoundError("Docker binary not found on system.")
+        cmd_env: Optional[dict[str, str]] = None
+        if len(args) >= 2 and args[0] == "--config" and args[1]:
+            cmd_env = os.environ.copy()
+            cmd_env["DOCKER_CONFIG"] = str(args[1])
+            cmd_env.pop("DOCKER_AUTH_CONFIG", None)
+        if cmd_env is not None:
+            return self._run_cmd([docker_bin] + args, timeout=timeout, env=cmd_env)
         return self._run_cmd([docker_bin] + args, timeout=timeout)
 
     def _run_compose(
@@ -7205,7 +7214,20 @@ class DockerManager:
     ) -> str:
         prefix = self._get_compose_cmd()
         if env is not None:
-            return self._run_cmd(prefix + args, timeout=timeout, cwd=cwd, env=env)
+            run_env = dict(env)
+            if "DOCKER_CONFIG" in run_env:
+                run_env.pop("DOCKER_AUTH_CONFIG", None)
+                if (
+                    len(prefix) >= 2
+                    and prefix[-1] == "compose"
+                    and "--config" not in prefix
+                    and run_env["DOCKER_CONFIG"]
+                ):
+                    prefix = (
+                        prefix[:-1]
+                        + ["--config", str(run_env["DOCKER_CONFIG"]), prefix[-1]]
+                    )
+            return self._run_cmd(prefix + args, timeout=timeout, cwd=cwd, env=run_env)
         return self._run_cmd(prefix + args, timeout=timeout, cwd=cwd)
 
     def _parse_json_lines(self, raw: str) -> list[dict[str, Any]]:
@@ -8614,20 +8636,12 @@ class DockerManager:
         if deploy:
             if not self.is_running():
                 raise RuntimeError("Docker daemon is not running.")
-            with _ephemeral_docker_config_dir(
-                _get_all_registries_with_credentials()
-            ) as cfg_dir:
-                if cfg_dir:
-                    self._run_compose(
-                        ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
-                        timeout=120,
-                        env={**os.environ, "DOCKER_CONFIG": cfg_dir},
-                    )
-                else:
-                    self._run_compose(
-                        ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
-                        timeout=120,
-                    )
+            self._run_compose_with_registry_auth(
+                ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
+                timeout=120,
+                stack_file=stack_file,
+                compose_yaml=compose_yaml,
+            )
             status = "running"
 
         now = time.time()
@@ -8712,18 +8726,45 @@ class DockerManager:
             )
         return stack_file
 
-    def _run_compose_with_registry_auth(self, args: list[str], timeout: int = 90) -> str:
+    def _run_compose_with_registry_auth(
+        self,
+        args: list[str],
+        timeout: int = 90,
+        stack_file: Optional[Path] = None,
+        compose_yaml: Optional[str] = None,
+    ) -> str:
         """Run docker compose with ephemeral registry credentials when configured."""
-        with _ephemeral_docker_config_dir(
-            _get_all_registries_with_credentials()
-        ) as cfg_dir:
-            if cfg_dir:
-                return self._run_compose(
-                    args,
-                    timeout=timeout,
-                    env={**os.environ, "DOCKER_CONFIG": cfg_dir},
-                )
-            return self._run_compose(args, timeout=timeout)
+        yaml_text = compose_yaml or ""
+        if not yaml_text and stack_file is not None:
+            try:
+                yaml_text = Path(stack_file).read_text(encoding="utf-8")
+            except OSError:
+                yaml_text = ""
+
+        images = _extract_compose_images(yaml_text)
+        raw_registries = _get_all_registries_with_credentials()
+        registries = _apply_ghcr_username_inference(raw_registries, images)
+
+        try:
+            with _ephemeral_docker_config_dir(registries) as cfg_dir:
+                if cfg_dir:
+                    return self._run_compose(
+                        args,
+                        timeout=timeout,
+                        env={**os.environ, "DOCKER_CONFIG": cfg_dir},
+                    )
+                return self._run_compose(args, timeout=timeout)
+        except RuntimeError as exc:
+            err_str = str(exc)
+            lower_err = err_str.lower()
+            if (
+                ("denied" in lower_err or "unauthorized" in lower_err)
+                and "auth context:" not in lower_err
+            ):
+                auth_ctx = _format_compose_auth_context(registries, images)
+                if auth_ctx:
+                    raise RuntimeError(f"{err_str}\n{auth_ctx}") from exc
+            raise
 
     def execute_stack_action(self, name: str, action: str) -> dict[str, Any]:
         clean_name = name.strip()
@@ -8753,6 +8794,7 @@ class DockerManager:
             cmd_output = self._run_compose_with_registry_auth(
                 ["-f", str(stack_file), "-p", clean_name, "up", "-d"],
                 timeout=90,
+                stack_file=stack_file,
             )
             new_status = "running"
         elif act == "stop":
@@ -8774,6 +8816,7 @@ class DockerManager:
             cmd_output = self._run_compose_with_registry_auth(
                 ["-f", str(stack_file), "-p", clean_name, "pull"],
                 timeout=180,
+                stack_file=stack_file,
             )
             new_status = "updated"
 
@@ -8839,6 +8882,7 @@ class DockerManager:
             deploy_output = self._run_compose_with_registry_auth(
                 ["-f", str(stack_file), "-p", clean_name, "up", "-d", "--force-recreate"],
                 timeout=120,
+                stack_file=stack_file,
             )
             now = time.time()
             try:
@@ -8986,14 +9030,21 @@ class DockerManager:
             raise RuntimeError("Docker daemon is not running.")
 
         matched_registry: Optional[dict[str, Any]] = None
+        selected_registry_info: Optional[dict[str, Any]] = None
         selected_registry_url: Optional[str] = None
         if registry_id:
             reg = get_container_registry(registry_id, include_decrypted_token=True)
             if not reg:
                 raise KeyError(f"Container registry '{registry_id}' not found.")
+            if reg.get("token_decryption_failed"):
+                raise RuntimeError(
+                    f"Stored token for registry '{reg.get('name') or registry_id}' could not be decrypted. "
+                    "Please re-enter and save your Personal Access Token in Docker -> Registries."
+                )
+            selected_registry_info = reg
             selected_registry_url = reg.get("url")
-            decrypted_token = reg.get("token", "")
-            if reg.get("username") or decrypted_token:
+            decrypted_token = _sanitize_registry_token(reg.get("token", ""))
+            if decrypted_token:
                 matched_registry = {
                     **reg,
                     "decrypted_token": decrypted_token,
@@ -9003,7 +9054,20 @@ class DockerManager:
         else:
             matched_registry = resolve_registry_for_image(clean_tag)
             if matched_registry:
+                if matched_registry.get("token_decryption_failed"):
+                    raise RuntimeError(
+                        f"Stored token for registry '{matched_registry.get('name')}' could not be decrypted. "
+                        "Please re-enter and save your Personal Access Token in Docker -> Registries."
+                    )
+                selected_registry_info = matched_registry
                 selected_registry_url = matched_registry.get("url")
+            else:
+                failed_reg = _find_decryption_failed_registry_for_image(clean_tag)
+                if failed_reg:
+                    raise RuntimeError(
+                        f"Stored token for registry '{failed_reg.get('name')}' could not be decrypted. "
+                        "Please re-enter and save your Personal Access Token in Docker -> Registries."
+                    )
 
         if selected_registry_url:
             parsed_reg = _parse_registry_url(selected_registry_url)
@@ -9024,11 +9088,37 @@ class DockerManager:
                     not clean_tag.lower().startswith(f"{reg_host}/")
                     and not has_explicit_host
                 ):
-                    clean_tag = f"{reg_host}/{clean_tag}"
+                    if reg_hostname == "ghcr.io" and "/" not in clean_tag:
+                        reg_user = (
+                            (matched_registry or selected_registry_info or {}).get(
+                                "username"
+                            )
+                            or ""
+                        ).strip()
+                        path_ns = (
+                            parsed_reg.path.strip("/").split("/")[0].strip()
+                            if parsed_reg.path.strip("/")
+                            else ""
+                        )
+                        if reg_user and "@" not in reg_user and "/" not in reg_user:
+                            clean_tag = f"{reg_host}/{reg_user.lower()}/{clean_tag}"
+                        elif path_ns:
+                            clean_tag = f"{reg_host}/{path_ns.lower()}/{clean_tag}"
+                        else:
+                            clean_tag = f"{reg_host}/{clean_tag}"
+                    else:
+                        clean_tag = f"{reg_host}/{clean_tag}"
+
+        if extract_registry_host_from_image(clean_tag) == "ghcr.io" or (
+            selected_registry_url
+            and (_parse_registry_url(selected_registry_url).hostname or "").lower()
+            == "ghcr.io"
+        ):
+            clean_tag = _normalize_ghcr_image_ref(clean_tag)
 
         if matched_registry:
             reg_host_for_auth = (
-                _parse_registry_url(matched_registry.get("url", "")).netloc or ""
+                _parse_registry_url(matched_registry.get("url", "")).hostname or ""
             ).lower()
             if (
                 reg_host_for_auth == "ghcr.io"
@@ -9083,9 +9173,19 @@ class DockerManager:
 
             out = self._run_docker(["pull", clean_tag], timeout=300)
         except RuntimeError as exc:
-            enriched = self._enrich_pull_error(str(exc), clean_tag)
-            if enriched != str(exc):
-                raise RuntimeError(enriched) from exc
+            msg = self._enrich_pull_error(str(exc), clean_tag)
+            lower_msg = msg.lower()
+            if (
+                ("denied" in lower_msg or "unauthorized" in lower_msg)
+                and "auth context:" not in lower_msg
+            ):
+                auth_ctx = _format_pull_auth_context(
+                    matched_registry, selected_registry_info
+                )
+                if auth_ctx:
+                    msg = f"{msg}\n{auth_ctx}"
+            if msg != str(exc):
+                raise RuntimeError(msg) from exc
             raise
 
         self.invalidate_cache()
@@ -9443,10 +9543,11 @@ class DockerManager:
 
         candidates: set[str] = set()
         matched_reg = resolve_registry_for_image(clean_img)
+        regs_for_auth = _apply_ghcr_username_inference(
+            [matched_reg] if matched_reg else [], [clean_img]
+        )
 
-        with _ephemeral_docker_config_dir(
-            [matched_reg] if matched_reg else []
-        ) as cfg_dir:
+        with _ephemeral_docker_config_dir(regs_for_auth) as cfg_dir:
             cfg_prefix = ["--config", cfg_dir] if cfg_dir else []
 
             # Attempt 1: buildx imagetools inspect --raw
@@ -10190,6 +10291,21 @@ def _mask_secret_token(raw_token: str) -> str:
     return "••••"
 
 
+def _sanitize_registry_token(raw_token: str) -> str:
+    """Clean pasted registry tokens while preserving empty string and masked sentinel."""
+    if raw_token is None:
+        return ""
+    token = str(raw_token).replace("\r", "").replace("\n", "").strip()
+    if not token or token == "********":
+        return token
+    while len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        token = token[1:-1].strip()
+    token = re.sub(r"^(?:bearer|token)\s+", "", token, flags=re.IGNORECASE).strip()
+    while len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+        token = token[1:-1].strip()
+    return token
+
+
 def _normalize_registry_url(raw_url: str) -> str:
     url = str(raw_url or "").strip()
     if not url:
@@ -10208,10 +10324,14 @@ def _normalize_registry_url(raw_url: str) -> str:
 
 
 def _resolve_registry_v2_endpoint(url: str) -> str:
-    parsed = urlparse(url)
+    parsed = _parse_registry_url(url)
     host = (parsed.hostname or "").lower()
     if host in ("docker.io", "index.docker.io"):
         return "https://registry-1.docker.io/v2/"
+    scheme = (parsed.scheme or "https").lower()
+    netloc = parsed.netloc
+    if netloc:
+        return f"{scheme}://{netloc}/v2/"
     return f"{url.rstrip('/')}/v2/"
 
 
@@ -10220,6 +10340,7 @@ def _format_registry_row(
 ) -> dict[str, Any]:
     encrypted_token = row["encrypted_token"] or ""
     decrypted = decrypt_secret(encrypted_token) if encrypted_token else ""
+    token_decryption_failed = bool(encrypted_token) and not bool(decrypted)
     token_configured = bool(decrypted) or bool(encrypted_token)
     if decrypted:
         token_masked = _mask_secret_token(decrypted)
@@ -10235,6 +10356,7 @@ def _format_registry_row(
         "username": row["username"] or "",
         "token_masked": token_masked,
         "token_configured": token_configured,
+        "token_decryption_failed": token_decryption_failed,
         "is_default": bool(row["is_default"]),
         "status": row["status"] or "unverified",
         "last_tested_at": float(row["last_tested_at"] or 0.0),
@@ -10298,7 +10420,7 @@ def create_container_registry(data: dict[str, Any]) -> dict[str, Any]:
 
     url = _normalize_registry_url(str(data.get("url") or ""))
     username = str(data.get("username") or "").strip()
-    raw_token = str(data.get("token") or "").strip()
+    raw_token = _sanitize_registry_token(data.get("token") or "")
     encrypted_token = encrypt_secret(raw_token) if raw_token else ""
     is_default = 1 if data.get("is_default") else 0
 
@@ -10378,7 +10500,7 @@ def update_container_registry(registry_id: str, data: dict[str, Any]) -> dict[st
         new_encrypted_token = existing["encrypted_token"] or ""
         token_changed = False
         if "token" in data and data["token"] is not None:
-            candidate_token = str(data["token"]).strip()
+            candidate_token = _sanitize_registry_token(data["token"])
             if candidate_token == "********":
                 pass
             elif candidate_token == "":
@@ -10452,32 +10574,66 @@ def delete_container_registry(registry_id: str) -> bool:
         conn.close()
 
 
+def _normalize_test_image_ref(
+    test_image: str, normalized_url: str, username: str = ""
+) -> tuple[str, str]:
+    """Normalize an image reference into (repo_path, tag_or_digest) for registry manifest checks."""
+    ref = str(test_image or "").strip()
+    digest = ""
+    if "@" in ref:
+        ref, digest = ref.split("@", 1)
+
+    parsed_url = _parse_registry_url(normalized_url)
+    reg_netloc = (parsed_url.netloc or "").lower()
+    reg_hostname = (parsed_url.hostname or "").lower()
+
+    if "/" in ref:
+        first_seg, rest = ref.split("/", 1)
+        first_lower = first_seg.lower()
+        if (
+            first_lower == reg_netloc
+            or first_lower == reg_hostname
+            or (reg_hostname in _DOCKER_HUB_HOSTS and first_lower in _DOCKER_HUB_HOSTS)
+        ):
+            ref = rest
+
+    tag = ""
+    if "/" in ref:
+        prefix, last_seg = ref.rsplit("/", 1)
+        if ":" in last_seg:
+            last_repo, tag = last_seg.split(":", 1)
+            repo_path = f"{prefix}/{last_repo}"
+        else:
+            repo_path = ref
+    else:
+        if ":" in ref:
+            repo_path, tag = ref.split(":", 1)
+        else:
+            repo_path = ref
+
+    if reg_hostname == "ghcr.io":
+        if "/" not in repo_path and username and "@" not in username:
+            repo_path = f"{username.lower()}/{repo_path}"
+        repo_path = repo_path.lower()
+    elif reg_hostname in _DOCKER_HUB_HOSTS and "/" not in repo_path:
+        repo_path = f"library/{repo_path}"
+
+    tag_or_digest = digest or tag or "latest"
+    return repo_path, tag_or_digest
+
+
 async def test_container_registry_connection(
     registry_id: str = "",
     url: str = "",
     username: str = "",
     token: str = "",
+    test_image: str = "",
 ) -> dict[str, Any]:
-    """Test connectivity and authentication against a registry /v2/ endpoint."""
+    """Test connectivity, credentials/scopes, and optional image pull access against a registry."""
     target_url = str(url or "").strip()
     target_username = str(username or "").strip()
-    target_token = str(token or "").strip()
-
-    if registry_id:
-        reg = get_container_registry(registry_id, include_decrypted_token=True)
-        if not reg:
-            return {
-                "success": False,
-                "status": "error",
-                "message": "Registry not found",
-                "status_code": None,
-            }
-        if not target_url:
-            target_url = reg["url"]
-        if not target_username:
-            target_username = reg["username"]
-        if not target_token or target_token == "********":
-            target_token = reg.get("token", "")
+    target_token = _sanitize_registry_token(token or "")
+    target_test_image = str(test_image or "").strip()
 
     def _persist_test_outcome(status_val: str, error_msg: str) -> None:
         if not registry_id:
@@ -10497,6 +10653,35 @@ async def test_container_registry_connection(
         finally:
             conn.close()
 
+    if registry_id:
+        reg = get_container_registry(registry_id, include_decrypted_token=True)
+        if not reg:
+            return {
+                "success": False,
+                "status": "error",
+                "message": "Registry not found",
+                "status_code": None,
+            }
+        if not target_url:
+            target_url = reg["url"]
+        if not target_username:
+            target_username = reg["username"]
+        if not target_token or target_token == "********":
+            if reg.get("token_decryption_failed"):
+                msg = (
+                    f"Stored token for registry '{reg.get('name') or registry_id}' could not be decrypted. "
+                    "Please re-enter and save your Personal Access Token in Docker -> Registries."
+                )
+                _persist_test_outcome("error", msg)
+                return {
+                    "success": False,
+                    "status": "error",
+                    "message": msg,
+                    "status_code": None,
+                    "token_decryption_failed": True,
+                }
+            target_token = _sanitize_registry_token(reg.get("token", ""))
+
     try:
         normalized_url = _normalize_registry_url(target_url)
     except ValueError as exc:
@@ -10508,6 +10693,51 @@ async def test_container_registry_connection(
             "message": msg,
             "status_code": None,
         }
+
+    parsed_norm = _parse_registry_url(normalized_url)
+    parsed_host = (parsed_norm.hostname or "").lower()
+    if parsed_host in ("github.com", "www.github.com"):
+        msg = "Use 'https://ghcr.io' as the Registry URL for GitHub Container Registry (not 'github.com')."
+        _persist_test_outcome("error", msg)
+        return {
+            "success": False,
+            "status": "error",
+            "message": msg,
+            "status_code": None,
+        }
+
+    token_type: Optional[str] = None
+    authenticated_user: Optional[str] = None
+    granted_scopes: Optional[list[str]] = None
+    image_pull_verified: Optional[bool] = None
+
+    if parsed_host == "ghcr.io" and target_token:
+        if "@" in target_username:
+            msg = "GitHub Container Registry requires your GitHub username (not an email address)."
+            _persist_test_outcome("error", msg)
+            return {
+                "success": False,
+                "status": "error",
+                "message": msg,
+                "status_code": None,
+            }
+        if target_token.startswith("github_pat_"):
+            msg = (
+                "GitHub Container Registry (ghcr.io) requires a Classic Personal Access Token (ghp_...) "
+                "with 'read:packages' (and 'repo' for private repositories). Fine-grained 'github_pat_' tokens "
+                "are rejected by ghcr.io on private pulls."
+            )
+            _persist_test_outcome("error", msg)
+            return {
+                "success": False,
+                "status": "error",
+                "message": msg,
+                "status_code": None,
+                "token_type": "fine_grained_pat",
+            }
+        token_type = (
+            "classic_pat" if target_token.startswith(("ghp_", "gho_")) else "token"
+        )
 
     v2_url = _resolve_registry_v2_endpoint(normalized_url)
     req_headers: dict[str, str] = {
@@ -10524,10 +10754,98 @@ async def test_container_registry_connection(
     status_str = "error"
     message = ""
     status_code: Optional[int] = None
+    early_failure_result: Optional[dict[str, Any]] = None
+    v2_bearer_realm = ""
+    v2_bearer_service = ""
 
     try:
         timeout = aiohttp.ClientTimeout(total=10.0)
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            # Verify GitHub PAT validity, scopes, and owner login when testing GHCR
+            if parsed_host == "ghcr.io" and target_token:
+                gh_headers = {
+                    "Authorization": f"token {target_token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "Vigil-Registry-Check/1.0",
+                }
+                async with session.get(
+                    "https://api.github.com/user",
+                    headers=gh_headers,
+                    allow_redirects=True,
+                ) as gh_resp:
+                    if gh_resp.status == 401:
+                        status_code = 401
+                        message = "GitHub rejected this Personal Access Token (HTTP 401 — expired, revoked, or invalid)."
+                        early_failure_result = {
+                            "success": False,
+                            "status": "error",
+                            "message": message,
+                            "status_code": 401,
+                            "token_type": token_type,
+                        }
+                    elif gh_resp.status == 200:
+                        oauth_scopes_raw: Optional[str] = None
+                        if gh_resp.headers:
+                            for hk, hv in gh_resp.headers.items():
+                                if str(hk).lower() == "x-oauth-scopes":
+                                    oauth_scopes_raw = str(hv)
+                                    break
+                        if oauth_scopes_raw is not None:
+                            granted_scopes = [
+                                s.strip()
+                                for s in oauth_scopes_raw.split(",")
+                                if s.strip()
+                            ]
+                            if not any(
+                                s in ("read:packages", "write:packages")
+                                for s in granted_scopes
+                            ):
+                                scope_desc = ", ".join(granted_scopes) or "none"
+                                message = (
+                                    "GitHub token is missing the required 'read:packages' scope "
+                                    f"(granted scopes: {scope_desc})."
+                                )
+                                early_failure_result = {
+                                    "success": False,
+                                    "status": "error",
+                                    "message": message,
+                                    "status_code": 200,
+                                    "granted_scopes": granted_scopes,
+                                    "token_type": token_type,
+                                }
+                        if early_failure_result is None:
+                            try:
+                                user_data = await gh_resp.json(content_type=None)
+                            except Exception:
+                                user_data = {}
+                            if isinstance(user_data, dict) and user_data.get("login"):
+                                authenticated_user = str(user_data["login"]).strip()
+                                if (
+                                    target_username
+                                    and target_username.lower()
+                                    != authenticated_user.lower()
+                                ):
+                                    message = (
+                                        f"GitHub username mismatch: token belongs to '{authenticated_user}', "
+                                        f"not '{target_username}'."
+                                    )
+                                    early_failure_result = {
+                                        "success": False,
+                                        "status": "error",
+                                        "message": message,
+                                        "status_code": 200,
+                                        "authenticated_user": authenticated_user,
+                                        "token_type": token_type,
+                                    }
+
+            if early_failure_result is not None:
+                if granted_scopes is not None and "granted_scopes" not in early_failure_result:
+                    early_failure_result["granted_scopes"] = granted_scopes
+                if authenticated_user and "authenticated_user" not in early_failure_result:
+                    early_failure_result["authenticated_user"] = authenticated_user
+                _persist_test_outcome("error", early_failure_result["message"])
+                return early_failure_result
+
             async with session.get(
                 v2_url, headers=req_headers, allow_redirects=True
             ) as resp:
@@ -10543,9 +10861,11 @@ async def test_container_registry_connection(
                     challenge = dict(re.findall(r'(\w+)="([^"]*)"', www_auth))
                     realm = challenge.get("realm", "")
                     if realm.startswith(("http://", "https://")):
+                        v2_bearer_realm = realm
+                        v2_bearer_service = challenge.get("service", "")
                         token_params: dict[str, str] = {}
-                        if challenge.get("service"):
-                            token_params["service"] = challenge["service"]
+                        if v2_bearer_service:
+                            token_params["service"] = v2_bearer_service
                         if challenge.get("scope"):
                             token_params["scope"] = challenge["scope"]
                         token_headers = {
@@ -10578,47 +10898,185 @@ async def test_container_registry_connection(
                                     ) as retry_resp:
                                         status_code = retry_resp.status
 
-        if status_code is not None and 200 <= status_code < 300:
-            success = True
-            status_str = "verified"
-            parsed_host = (_parse_registry_url(normalized_url).hostname or "").lower()
-            if parsed_host == "ghcr.io" and not target_username:
+            if status_code is not None and 200 <= status_code < 300:
+                success = True
+                status_str = "verified"
+                if parsed_host == "ghcr.io" and not target_username:
+                    message = (
+                        "Connection verified, but Note: GitHub requires your GitHub username "
+                        "(e.g. your GitHub handle) in the Username field to pull private packages."
+                    )
+                else:
+                    message = f"Connection verified (HTTP {status_code})"
+
+                if target_test_image:
+                    repo_path, tag_or_digest = _normalize_test_image_ref(
+                        target_test_image, normalized_url, target_username
+                    )
+                    manifest_url = (
+                        f"{v2_url.rstrip('/')}/{repo_path}/manifests/{tag_or_digest}"
+                    )
+                    head_headers: dict[str, str] = {
+                        "Accept": (
+                            "application/vnd.oci.image.index.v1+json, "
+                            "application/vnd.oci.image.manifest.v1+json, "
+                            "application/vnd.docker.distribution.manifest.list.v2+json, "
+                            "application/vnd.docker.distribution.manifest.v2+json"
+                        ),
+                        "User-Agent": "Vigil-Registry-Check/1.0",
+                    }
+                    if basic_auth_header:
+                        head_headers["Authorization"] = basic_auth_header
+
+                    head_status: Optional[int] = None
+                    async with session.head(
+                        manifest_url, headers=head_headers, allow_redirects=True
+                    ) as head_resp:
+                        head_status = head_resp.status
+                        head_www_auth = (
+                            head_resp.headers.get("WWW-Authenticate", "")
+                            if head_resp.headers
+                            else ""
+                        )
+
+                        if head_status == 401 and (
+                            (
+                                isinstance(head_www_auth, str)
+                                and head_www_auth.lower().startswith("bearer ")
+                            )
+                            or v2_bearer_realm
+                        ):
+                            h_challenge = (
+                                dict(re.findall(r'(\w+)="([^"]*)"', head_www_auth))
+                                if isinstance(head_www_auth, str)
+                                and head_www_auth.lower().startswith("bearer ")
+                                else {}
+                            )
+                            h_realm = h_challenge.get("realm", "") or v2_bearer_realm
+                            h_service = (
+                                h_challenge.get("service", "") or v2_bearer_service
+                            )
+                            if h_realm.startswith(("http://", "https://")):
+                                h_params: dict[str, str] = {
+                                    "scope": h_challenge.get("scope")
+                                    or f"repository:{repo_path}:pull"
+                                }
+                                if h_service:
+                                    h_params["service"] = h_service
+                                h_tok_headers = {"Accept": "application/json"}
+                                if basic_auth_header:
+                                    h_tok_headers["Authorization"] = basic_auth_header
+                                async with session.get(
+                                    h_realm,
+                                    params=h_params,
+                                    headers=h_tok_headers,
+                                    allow_redirects=True,
+                                ) as h_tok_resp:
+                                    if h_tok_resp.status == 200:
+                                        h_tok_data = await h_tok_resp.json(
+                                            content_type=None
+                                        )
+                                        h_bearer = (
+                                            h_tok_data.get("token")
+                                            or h_tok_data.get("access_token")
+                                            or ""
+                                        )
+                                        if h_bearer:
+                                            retry_head_headers = {
+                                                **head_headers,
+                                                "Authorization": f"Bearer {h_bearer}",
+                                            }
+                                            async with session.head(
+                                                manifest_url,
+                                                headers=retry_head_headers,
+                                                allow_redirects=True,
+                                            ) as retry_head_resp:
+                                                head_status = retry_head_resp.status
+                                    elif h_tok_resp.status in (401, 403):
+                                        head_status = h_tok_resp.status
+
+                    status_code = head_status
+                    if head_status is not None and 200 <= head_status < 300:
+                        image_pull_verified = True
+                        message = (
+                            f"Manifest pull verified for '{repo_path}:{tag_or_digest}' "
+                            f"(HTTP {head_status})"
+                        )
+                    elif head_status in (401, 403):
+                        success = False
+                        status_str = "error"
+                        image_pull_verified = False
+                        if parsed_host == "ghcr.io":
+                            message = (
+                                f"Registry denied manifest pull for '{repo_path}:{tag_or_digest}' "
+                                f"(HTTP {head_status}). Ensure you use a Classic PAT (ghp_...) with "
+                                "'read:packages' (plus 'repo' if linked to a private repo), your exact "
+                                "GitHub username, Package Settings -> Manage Access read permission, "
+                                "and Configure SSO if org-owned."
+                            )
+                        else:
+                            message = (
+                                f"Registry denied manifest pull for '{repo_path}:{tag_or_digest}' "
+                                f"(HTTP {head_status}). Verify your credentials and repository pull permissions."
+                            )
+                    elif head_status == 404:
+                        success = False
+                        status_str = "error"
+                        image_pull_verified = False
+                        message = (
+                            f"Image/tag '{repo_path}:{tag_or_digest}' was not found (HTTP 404), "
+                            "or the package is private without read access."
+                        )
+                    else:
+                        success = False
+                        status_str = "error"
+                        image_pull_verified = False
+                        message = (
+                            f"Manifest check for '{repo_path}:{tag_or_digest}' returned HTTP {head_status}."
+                        )
+            elif status_code in (401, 403):
+                success = False
+                status_str = "error"
                 message = (
-                    "Connection verified, but Note: GitHub requires your GitHub username "
-                    "(e.g. your GitHub handle) in the Username field to pull private packages."
+                    f"Authentication failed (HTTP {status_code})"
+                    if target_token
+                    else f"Registry requires authentication (HTTP {status_code})"
                 )
             else:
-                message = f"Connection verified (HTTP {status_code})"
-        elif status_code in (401, 403):
-            success = False
-            status_str = "error"
-            message = (
-                f"Authentication failed (HTTP {status_code})"
-                if target_token
-                else f"Registry requires authentication (HTTP {status_code})"
-            )
-        else:
-            success = False
-            status_str = "error"
-            message = f"Registry returned HTTP {status_code}"
+                success = False
+                status_str = "error"
+                message = f"Registry returned HTTP {status_code}"
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
         success = False
         status_str = "error"
         status_code = None
+        if target_test_image:
+            image_pull_verified = False
         message = f"Connection failed: {exc or type(exc).__name__}"
     except Exception as exc:
         success = False
         status_str = "error"
         status_code = None
+        if target_test_image:
+            image_pull_verified = False
         message = f"Connection error: {exc or type(exc).__name__}"
 
     _persist_test_outcome(status_str, "" if success else message)
-    return {
+    res_payload: dict[str, Any] = {
         "success": success,
         "status": status_str,
         "message": message,
         "status_code": status_code,
     }
+    if authenticated_user is not None:
+        res_payload["authenticated_user"] = authenticated_user
+    if granted_scopes is not None:
+        res_payload["granted_scopes"] = granted_scopes
+    if token_type is not None:
+        res_payload["token_type"] = token_type
+    if image_pull_verified is not None:
+        res_payload["image_pull_verified"] = image_pull_verified
+    return res_payload
 
 
 _DOCKER_HUB_HOSTS = frozenset({"docker.io", "index.docker.io", "registry-1.docker.io"})
@@ -10700,6 +11158,186 @@ def _get_docker_config_server_aliases(registry_url: str) -> list[str]:
     return aliases or ([registry_url] if registry_url else [])
 
 
+def _normalize_ghcr_image_ref(image_ref: str) -> str:
+    """Lowercase host and repository path of a ghcr.io image reference, preserving tag/digest case."""
+    ref = str(image_ref or "").strip()
+    if not ref:
+        return ref
+    before_digest, digest_sep, digest_part = ref.partition("@")
+    if "/" in before_digest:
+        prefix, last_seg = before_digest.rsplit("/", 1)
+        if ":" in last_seg:
+            repo_last, tag_part = last_seg.split(":", 1)
+            repo_part = f"{prefix}/{repo_last}".lower()
+            tag_suffix = f":{tag_part}"
+        else:
+            repo_part = before_digest.lower()
+            tag_suffix = ""
+    else:
+        if ":" in before_digest:
+            repo_last, tag_part = before_digest.split(":", 1)
+            repo_part = repo_last.lower()
+            tag_suffix = f":{tag_part}"
+        else:
+            repo_part = before_digest.lower()
+            tag_suffix = ""
+    digest_suffix = f"{digest_sep}{digest_part}" if digest_sep else ""
+    return f"{repo_part}{tag_suffix}{digest_suffix}"
+
+
+def _extract_compose_images(compose_yaml: str) -> list[str]:
+    """Extract unique Docker image references from a docker-compose YAML document."""
+    text = str(compose_yaml or "")
+    if not text.strip():
+        return []
+
+    images: list[str] = []
+    if yaml is not None:
+        try:
+            parsed = yaml.safe_load(text)
+            if isinstance(parsed, dict):
+                services = parsed.get("services")
+                if isinstance(services, dict):
+                    for svc_cfg in services.values():
+                        if isinstance(svc_cfg, dict) and svc_cfg.get("image"):
+                            img = str(svc_cfg["image"]).strip()
+                            if img and img not in images:
+                                images.append(img)
+        except Exception:
+            pass
+
+    if not images:
+        for match in re.finditer(
+            r"^\s*(?:-\s*)?image\s*:\s*(.+?)\s*(?:#.*)?$", text, flags=re.MULTILINE
+        ):
+            cand = match.group(1).strip().strip('"').strip("'").strip()
+            if cand and cand not in images:
+                images.append(cand)
+
+    return images
+
+
+def _infer_ghcr_owner_from_images(images: list[str]) -> str:
+    for img in images or []:
+        ref = str(img or "").strip().split("@", 1)[0]
+        if ref.lower().startswith("ghcr.io/"):
+            path_part = ref[len("ghcr.io/") :]
+            segments = [seg.strip() for seg in path_part.split("/") if seg.strip()]
+            if len(segments) >= 2:
+                owner = segments[0]
+                if owner and ":" not in owner and "@" not in owner and "$" not in owner:
+                    return owner
+    return ""
+
+
+def _apply_ghcr_username_inference(
+    registries: list[dict[str, Any]], images: list[str]
+) -> list[dict[str, Any]]:
+    """Infer GitHub owner username for ghcr.io registries with empty username from image refs."""
+    if not registries:
+        return []
+    inferred_owner = _infer_ghcr_owner_from_images(images)
+    updated: list[dict[str, Any]] = []
+    for reg in registries:
+        if not reg:
+            continue
+        reg_host = (_parse_registry_url(reg.get("url", "")).hostname or "").lower()
+        if (
+            reg_host == "ghcr.io"
+            and not (reg.get("username") or "").strip()
+            and inferred_owner
+        ):
+            updated.append({**reg, "username": inferred_owner})
+        else:
+            updated.append(reg)
+    return updated
+
+
+def _classify_token_status_non_secret(reg: dict[str, Any]) -> str:
+    if reg.get("token_decryption_failed"):
+        return "token decryption failed"
+    tok = reg.get("decrypted_token") or reg.get("token") or ""
+    if not tok:
+        return "no token configured"
+    if tok.startswith("github_pat_"):
+        return "fine-grained PAT (github_pat_ — rejected by GHCR)"
+    if tok.startswith(("ghp_", "gho_")):
+        return "classic PAT (ghp_...)"
+    return "token configured"
+
+
+def _format_pull_auth_context(
+    matched_registry: Optional[dict[str, Any]],
+    selected_registry_info: Optional[dict[str, Any]] = None,
+) -> str:
+    reg = matched_registry or selected_registry_info
+    if not reg:
+        return "Auth Context: none matched — unauthenticated pull"
+    reg_name = reg.get("name") or "unnamed"
+    reg_url = reg.get("url") or ""
+    raw_user = (reg.get("username") or "").strip()
+    eff_user = raw_user or "oauth2"
+    tok_status = _classify_token_status_non_secret(reg)
+    user_note = (
+        f"'{eff_user}' (email address — GHCR requires GitHub username)"
+        if "@" in eff_user
+        else f"'{eff_user}'"
+    )
+    if matched_registry is None:
+        return (
+            f"Auth Context: registry='{reg_name}' ({reg_url}), "
+            f"token={tok_status} (unauthenticated pull)"
+        )
+    return (
+        f"Auth Context: registry='{reg_name}' ({reg_url}), "
+        f"username={user_note}, token={tok_status}"
+    )
+
+
+def _format_compose_auth_context(
+    registries: list[dict[str, Any]], images: list[str]
+) -> str:
+    if not registries and not images:
+        return "Auth Context: none matched — unauthenticated pull"
+    hosts = [
+        extract_registry_host_from_image(img)
+        for img in (images or [])
+        if extract_registry_host_from_image(img)
+    ]
+    relevant: list[dict[str, Any]] = []
+    for r in registries or []:
+        if not hosts or any(_registry_url_matches_host(r.get("url", ""), h) for h in hosts):
+            relevant.append(r)
+    if not relevant:
+        relevant = list(registries or [])
+
+    if not relevant:
+        # Check if a matching registry had decryption failure
+        for img in images or []:
+            failed = _find_decryption_failed_registry_for_image(img)
+            if failed:
+                return (
+                    f"Auth Context: registry='{failed.get('name')}' ({failed.get('url')}), "
+                    "token=token decryption failed (re-enter PAT in Docker -> Registries)"
+                )
+        return "Auth Context: none matched — unauthenticated pull"
+
+    parts: list[str] = []
+    for r in relevant[:3]:
+        reg_name = r.get("name") or "unnamed"
+        reg_url = r.get("url") or ""
+        raw_user = (r.get("username") or "").strip()
+        eff_user = raw_user or "oauth2"
+        tok_status = _classify_token_status_non_secret(r)
+        user_note = (
+            f"'{eff_user}' (email address — GHCR requires GitHub username)"
+            if "@" in eff_user
+            else f"'{eff_user}'"
+        )
+        parts.append(f"registry='{reg_name}' ({reg_url}), username={user_note}, token={tok_status}")
+    return f"Auth Context: {'; '.join(parts)}"
+
+
 def _build_registry_auths_payload(registries: list[dict[str, Any]]) -> dict[str, Any]:
     auths: dict[str, dict[str, str]] = {}
     for reg in registries:
@@ -10707,7 +11345,7 @@ def _build_registry_auths_payload(registries: list[dict[str, Any]]) -> dict[str,
             continue
         raw_username = (reg.get("username") or "").strip()
         token = reg.get("decrypted_token") or reg.get("token") or ""
-        if not raw_username and not token:
+        if not token:
             continue
         effective_username = raw_username if raw_username else "oauth2"
         auth_value = base64.b64encode(
@@ -10722,7 +11360,7 @@ def _build_registry_auths_payload(registries: list[dict[str, Any]]) -> dict[str,
             reg.get("url", "")
         )
         for alias in aliases:
-            if alias:
+            if alias and alias not in auths:
                 auths[alias] = dict(auth_entry)
     return {"auths": auths} if auths else {}
 
@@ -10734,15 +11372,47 @@ def _ephemeral_docker_config_dir(registries: list[dict[str, Any]]):
         yield None
         return
 
-    temp_dir = tempfile.mkdtemp(prefix="vigil-docker-auth-")
+    temp_dir: Optional[str] = None
+    docker_bin = shutil.which("docker") or ""
+    if docker_bin.startswith("/snap/"):
+        try:
+            snap_parent = Path.home() / ".vigil-docker-auth"
+            snap_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(snap_parent, 0o700)
+            temp_dir = tempfile.mkdtemp(
+                prefix="vigil-docker-auth-", dir=str(snap_parent)
+            )
+        except (OSError, RuntimeError):
+            temp_dir = None
+
+    if not temp_dir:
+        temp_dir = tempfile.mkdtemp(prefix="vigil-docker-auth-")
+
     try:
         os.chmod(temp_dir, 0o700)
         config_path = Path(temp_dir) / "config.json"
         config_path.write_text(json.dumps(payload), encoding="utf-8")
         os.chmod(config_path, 0o600)
+
+        try:
+            user_cli_plugins = Path.home() / ".docker" / "cli-plugins"
+            if user_cli_plugins.is_dir():
+                target_plugins = Path(temp_dir) / "cli-plugins"
+                if not target_plugins.exists():
+                    os.symlink(str(user_cli_plugins), str(target_plugins))
+        except (OSError, RuntimeError):
+            pass
+
         yield temp_dir
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+_REGISTRY_PRIORITY_ORDER_SQL = (
+    "ORDER BY is_default DESC, "
+    "CASE WHEN status = 'verified' THEN 1 ELSE 0 END DESC, "
+    "updated_at DESC, created_at DESC"
+)
 
 
 def _get_all_registries_with_credentials() -> list[dict[str, Any]]:
@@ -10751,11 +11421,11 @@ def _get_all_registries_with_credentials() -> list[dict[str, Any]]:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, name, url, username, encrypted_token, is_default,
                        status, last_tested_at, last_error, created_at, updated_at
                 FROM container_registries
-                ORDER BY is_default DESC, created_at ASC
+                {_REGISTRY_PRIORITY_ORDER_SQL}
                 """
             ).fetchall()
         finally:
@@ -10766,10 +11436,14 @@ def _get_all_registries_with_credentials() -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for row in rows:
         encrypted_token = row["encrypted_token"] or ""
-        decrypted_token = decrypt_secret(encrypted_token) if encrypted_token else ""
-        username = row["username"] or ""
-        if not username and not decrypted_token:
+        decrypted_token = (
+            _sanitize_registry_token(decrypt_secret(encrypted_token))
+            if encrypted_token
+            else ""
+        )
+        if not decrypted_token:
             continue
+        username = row["username"] or ""
         item = _format_registry_row(row, include_decrypted_token=True)
         item["decrypted_token"] = decrypted_token
         item["username"] = username
@@ -10777,6 +11451,38 @@ def _get_all_registries_with_credentials() -> list[dict[str, Any]]:
         item["server_aliases"] = _get_docker_config_server_aliases(row["url"])
         results.append(item)
     return results
+
+
+def _find_decryption_failed_registry_for_image(
+    image_tag: str,
+) -> Optional[dict[str, Any]]:
+    image_host = extract_registry_host_from_image(image_tag)
+    if not image_host:
+        return None
+    try:
+        conn = _connect_state_db()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT id, name, url, username, encrypted_token, is_default,
+                       status, last_tested_at, last_error, created_at, updated_at
+                FROM container_registries
+                {_REGISTRY_PRIORITY_ORDER_SQL}
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error):
+        return None
+
+    host_rows = [r for r in rows if _registry_url_matches_host(r["url"], image_host)]
+    candidates = host_rows if host_rows else [r for r in rows if r["is_default"]]
+    for row in candidates:
+        encrypted_token = row["encrypted_token"] or ""
+        if encrypted_token and not decrypt_secret(encrypted_token):
+            return _format_registry_row(row, include_decrypted_token=False)
+    return None
 
 
 def resolve_registry_for_image(image_tag: str) -> Optional[dict[str, Any]]:
@@ -10790,11 +11496,11 @@ def resolve_registry_for_image(image_tag: str) -> Optional[dict[str, Any]]:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, name, url, username, encrypted_token, is_default,
                        status, last_tested_at, last_error, created_at, updated_at
                 FROM container_registries
-                ORDER BY is_default DESC, created_at ASC
+                {_REGISTRY_PRIORITY_ORDER_SQL}
                 """
             ).fetchall()
         finally:
@@ -10806,33 +11512,27 @@ def resolve_registry_for_image(image_tag: str) -> Optional[dict[str, Any]]:
     if not rows:
         return None
 
-    matched_row: Optional[sqlite3.Row] = None
-    for row in rows:
-        if _registry_url_matches_host(row["url"], image_host):
-            matched_row = row
-            break
+    host_rows = [row for row in rows if _registry_url_matches_host(row["url"], image_host)]
+    candidate_rows = host_rows if host_rows else [row for row in rows if row["is_default"]]
 
-    if matched_row is None:
-        for row in rows:
-            if row["is_default"]:
-                matched_row = row
-                break
+    for row in candidate_rows:
+        encrypted_token = row["encrypted_token"] or ""
+        decrypted_token = (
+            _sanitize_registry_token(decrypt_secret(encrypted_token))
+            if encrypted_token
+            else ""
+        )
+        if not decrypted_token:
+            continue
+        username = row["username"] or ""
+        result = _format_registry_row(row, include_decrypted_token=True)
+        result["decrypted_token"] = decrypted_token
+        result["username"] = username
+        result["server_address"] = _get_docker_config_server_address(row["url"])
+        result["server_aliases"] = _get_docker_config_server_aliases(row["url"])
+        return result
 
-    if matched_row is None:
-        return None
-
-    encrypted_token = matched_row["encrypted_token"] or ""
-    decrypted_token = decrypt_secret(encrypted_token) if encrypted_token else ""
-    username = matched_registry_user = matched_row["username"] or ""
-    if not matched_registry_user and not decrypted_token:
-        return None
-
-    result = _format_registry_row(matched_row, include_decrypted_token=True)
-    result["decrypted_token"] = decrypted_token
-    result["username"] = username
-    result["server_address"] = _get_docker_config_server_address(matched_row["url"])
-    result["server_aliases"] = _get_docker_config_server_aliases(matched_row["url"])
-    return result
+    return None
 
 # ============================================================================
 # System Services & Process Monitoring Helpers

@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 from subprocess import CalledProcessError
 import threading
@@ -35,6 +36,8 @@ import main
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+SERVER_BOOT_ID: str = secrets.token_hex(8)
 
 _docker_events_task: Optional[asyncio.Task] = None
 
@@ -686,6 +689,7 @@ class ContainerRegistryTestRequest(BaseModel):
     url: Optional[str] = ""
     username: Optional[str] = ""
     token: Optional[str] = ""
+    test_image: Optional[str] = ""
 
 
 class NotificationCenterUpdateRequest(BaseModel):
@@ -945,6 +949,7 @@ def _build_full_snapshot() -> dict[str, Any]:
     tz = settings.get("timezone", "UTC")
     return {
         "type": "snapshot",
+        "boot_id": SERVER_BOOT_ID,
         "raid": _get_raid_summary(),
         "system": get_system_metrics(),
         "notification_state": _get_formatted_notification_state(),
@@ -1127,7 +1132,8 @@ class MigrateLinuxAccountRequest(BaseModel):
 
 
 @app.get("/api/auth/status")
-def api_auth_status(request: Request) -> dict[str, Any]:
+def api_auth_status(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     token = _extract_session_token(request)
     session_info: Optional[dict[str, Any]] = None
     username: Optional[str] = None
@@ -1174,6 +1180,7 @@ def api_auth_status(request: Request) -> dict[str, Any]:
         "is_sudoer": is_sudoer,
         "host_groups": host_groups,
         "can_migrate": can_migrate,
+        "boot_id": SERVER_BOOT_ID,
     }
 
 
@@ -1577,8 +1584,10 @@ def api_get_system_privilege_policy(
 @app.get("/api/system/privileges")
 async def api_get_system_privileges(
     request: Request,
+    response: Response,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     session_key = _extract_session_key(request, _user)
     token = _extract_session_token(request)
     session_info = None
@@ -1589,21 +1598,25 @@ async def api_get_system_privileges(
     linux_user = str((session_info or {}).get("linux_username") or "").strip()
     auth_source = str((session_info or {}).get("auth_source") or "local").strip() or "local"
     if linux_user or auth_source != "local":
-        return await asyncio.to_thread(
+        status_dict = await asyncio.to_thread(
             main.privilege_manager.get_status,
             session_key,
             linux_username=linux_user,
             auth_source=auth_source,
         )
-    return await asyncio.to_thread(main.privilege_manager.get_status, session_key)
+    else:
+        status_dict = await asyncio.to_thread(main.privilege_manager.get_status, session_key)
+    return {**dict(status_dict or {}), "boot_id": SERVER_BOOT_ID}
 
 
 @app.post("/api/system/privileges/elevate")
 async def api_elevate_system_privileges(
     payload: PrivilegeElevateRequest,
     request: Request,
+    response: Response,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     session_key = _extract_session_key(request, _user)
     client_ip = _get_client_ip(request)
     ttl_seconds = max(60, min(3600, int(payload.ttl_minutes) * 60))
@@ -1627,12 +1640,13 @@ async def api_elevate_system_privileges(
             kwargs["linux_username"] = eff_linux_user
         if auth_method and auth_method != "auto":
             kwargs["auth_method"] = auth_method
-        return await asyncio.to_thread(
+        status_dict = await asyncio.to_thread(
             main.privilege_manager.verify_and_elevate,
             session_key,
             payload.password,
             **kwargs,
         )
+        return {**dict(status_dict or {}), "boot_id": SERVER_BOOT_ID}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1644,16 +1658,19 @@ async def api_elevate_system_privileges(
 @app.post("/api/system/privileges/drop")
 async def api_drop_system_privileges(
     request: Request,
+    response: Response,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     session_key = _extract_session_key(request, _user)
     client_ip = _get_client_ip(request)
-    return await asyncio.to_thread(
+    status_dict = await asyncio.to_thread(
         main.privilege_manager.drop_elevation,
         session_key,
         actor=_user,
         ip_address=client_ip,
     )
+    return {**dict(status_dict or {}), "boot_id": SERVER_BOOT_ID}
 
 
 @app.get("/api/system/dependencies")
@@ -1879,6 +1896,8 @@ async def sse_event_generator(
     try:
         # Immediately yield full initial snapshot on connect
         snapshot = await asyncio.to_thread(_build_full_snapshot)
+        if isinstance(snapshot, dict):
+            snapshot = {**snapshot, "boot_id": SERVER_BOOT_ID}
         yield format_sse("snapshot", snapshot)
 
         while True:
@@ -3041,6 +3060,7 @@ async def api_docker_test_registry_ad_hoc(
         url=url,
         username=payload.username or "",
         token=payload.token or "",
+        test_image=payload.test_image or "",
     )
     main.record_audit_event(
         "docker.registry.test",
@@ -3149,6 +3169,7 @@ async def api_docker_test_registry_by_id(
         url=(payload.url or "") if payload else "",
         username=(payload.username or "") if payload else "",
         token=(payload.token or "") if payload else "",
+        test_image=(payload.test_image or "") if payload else "",
     )
     main.record_audit_event(
         "docker.registry.test",

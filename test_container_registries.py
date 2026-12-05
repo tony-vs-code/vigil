@@ -774,10 +774,13 @@ class ContainerRegistryFrontendContractsTests(unittest.TestCase):
             "registry-form-token",
             "btn-toggle-registry-token",
             "registry-token-hint",
+            "registry-form-test-image",
+            "registry-ghcr-hint",
             "registry-form-is-default",
             "btn-test-registry-form",
             "btn-cancel-registry",
             "btn-save-registry",
+            "docker-stacks-feedback",
             "docker-image-pull-input",
             "docker-image-pull-registry",
             "btn-pull-image",
@@ -799,10 +802,15 @@ class ContainerRegistryFrontendContractsTests(unittest.TestCase):
         required_css_selectors = [
             ".status-badge.status-verified",
             ".status-badge.status-unverified",
+            ".status-badge.status-warning",
+            ".auth-alert.feedback-warning",
             ".registries-empty-state",
             ".registry-modal-card",
             ".registry-default-pill",
             ".registry-token-mask",
+            ".registry-ghcr-hint",
+            ".registry-diag-meta",
+            ".registry-diag-chip",
             ".btn-preset-chip",
             ".pull-registry-select",
             ".pull-auth-badge",
@@ -825,6 +833,7 @@ class ContainerRegistryFrontendContractsTests(unittest.TestCase):
             "async function fetchContainerRegistries(",
             "function openRegistryModal(",
             "function closeRegistryModal(",
+            "function updateRegistryGhcrHint(",
             "function applyRegistryPreset(",
             "async function handleTestRegistryForm(",
             "async function handleSaveRegistry(",
@@ -1715,10 +1724,10 @@ class RegistryAuthenticatedPullTests(unittest.TestCase):
         self.assertEqual(len(upd["updates"]), 1)
         self.assertIsNotNone(observed_inspect_cfg)
         self.assertEqual(
-            observed_inspect_cfg["auths"]["ghcr.io"]["username"], "oauth2"
+            observed_inspect_cfg["auths"]["ghcr.io"]["username"], "org"
         )
 
-        # 2. Stack deploy and pull pass DOCKER_CONFIG in env
+        # 2. Stack deploy and pull pass DOCKER_CONFIG in env with inferred GHCR owner
         observed_envs = []
 
         def fake_run_compose(args, timeout=60, cwd=None, env=None):
@@ -1745,6 +1754,7 @@ class RegistryAuthenticatedPullTests(unittest.TestCase):
         self.assertEqual(len(observed_envs), 2)
         for cfg in observed_envs:
             self.assertIn("ghcr.io", cfg["auths"])
+            self.assertEqual(cfg["auths"]["ghcr.io"]["username"], "org")
             self.assertEqual(cfg["auths"]["ghcr.io"]["password"], "ghp_stack_token_1122")
 
     def test_image_pull_registry_dropdown_and_payload_dispatch_in_node_vm(self):
@@ -2055,6 +2065,1154 @@ console.log('IMAGES_COL_VM_PASS');
         proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, f"Node VM images column test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
         self.assertIn("IMAGES_COL_VM_PASS", proc.stdout)
+
+    def test_ghcr_modal_diagnostics_hints_decryption_warning_and_xss_in_node_vm(self):
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync('static/app.js', 'utf8');
+
+function extractFunc(source, name) {
+  let idx = source.indexOf('async function ' + name + '(');
+  if (idx === -1) idx = source.indexOf('function ' + name + '(');
+  if (idx === -1) throw new Error('Function not found: ' + name);
+  let depth = 0, started = false, i = idx;
+  while (i < source.length) {
+    if (source[i] === '{') { depth++; started = true; }
+    else if (source[i] === '}') {
+      depth--;
+      if (started && depth === 0) return source.slice(idx, i + 1);
+    }
+    i++;
+  }
+  throw new Error('Unbalanced braces in ' + name);
+}
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+  };
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    elements[id] = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      value: '',
+      placeholder: '',
+      type: 'text',
+      checked: false,
+      disabled: false,
+      className: '',
+      classList: makeClassList(
+        id === 'modal-registry' || id === 'registry-ghcr-hint' || id === 'registry-form-test-feedback'
+          ? ['hidden']
+          : []
+      ),
+      focus() {},
+      querySelectorAll() { return []; },
+    };
+  }
+  return elements[id];
+}
+
+const testRequests = [];
+const toasts = [];
+let nextTestResp = null;
+
+const context = vm.createContext({
+  console,
+  Set,
+  Array,
+  String,
+  Boolean,
+  JSON,
+  Number,
+  document: { getElementById: getEl },
+  containerRegistries: [],
+  editingRegistryId: null,
+  editingRegistryTokenConfigured: false,
+  editingRegistryTokenDecryptionFailed: false,
+  testingRegistryIds: new Set(),
+  updateEyeIcon: () => {},
+  updateRegistriesSubtabBadge: () => {},
+  showToast: (t) => toasts.push(t),
+  escapeHtml: (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  formatRelativeTime: () => '1m ago',
+  apiFetch: async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    testRequests.push({ url, opts, body });
+    return nextTestResp;
+  },
+});
+
+vm.runInContext(
+  'const REGISTRY_PRESETS = { dockerhub: { name: "Docker Hub", url: "https://registry-1.docker.io" }, ghcr: { name: "GitHub GHCR", url: "https://ghcr.io" }, quay: { name: "Quay.io", url: "https://quay.io" } };',
+  context
+);
+
+for (const fnName of [
+  'setRegistryAlertBox',
+  'updateRegistryGhcrHint',
+  'formatRegistryStatusBadge',
+  'renderContainerRegistries',
+  'openRegistryModal',
+  'closeRegistryModal',
+  'applyRegistryPreset',
+  'handleTestRegistryForm',
+]) {
+  vm.runInContext(extractFunc(code, fnName), context);
+}
+
+// 1. token_decryption_failed renders "Re-enter Token" badge in table and warning in edit modal
+context.containerRegistries = [
+  {
+    id: 'reg-broken',
+    name: 'Broken GHCR',
+    url: 'https://ghcr.io',
+    username: 'octocat',
+    token_masked: '••••',
+    token_configured: true,
+    token_decryption_failed: true,
+    is_default: false,
+    status: 'error',
+    last_tested_at: 0,
+    last_error: 'Decryption failed',
+  },
+];
+context.renderContainerRegistries();
+const tbodyHtml = getEl('docker-registries-tbody').innerHTML;
+if (!tbodyHtml.includes('status-badge status-warning') || !tbodyHtml.includes('Re-enter Token')) {
+  throw new Error('Missing Re-enter Token warning badge in table: ' + tbodyHtml);
+}
+
+context.openRegistryModal(context.containerRegistries[0]);
+if (getEl('registry-ghcr-hint').classList.contains('hidden')) {
+  throw new Error('#registry-ghcr-hint should be visible when opening GHCR registry');
+}
+if (getEl('registry-form-token').placeholder !== 'Re-enter PAT or registry secret') {
+  throw new Error('Unexpected placeholder for decryption failure: ' + getEl('registry-form-token').placeholder);
+}
+if (!getEl('registry-token-hint').classList.contains('registry-token-hint-warning')) {
+  throw new Error('Expected warning class on #registry-token-hint');
+}
+if (!getEl('registry-form-test-feedback').className.includes('feedback-warning')) {
+  throw new Error('Expected feedback-warning alert when decryption failed');
+}
+if (getEl('registry-form-test-image').value !== '') {
+  throw new Error('#registry-form-test-image must reset on openRegistryModal');
+}
+
+// 2. closeRegistryModal resets test_image & hides GHCR hint
+getEl('registry-form-test-image').value = 'owner/app:v1';
+context.closeRegistryModal();
+if (getEl('registry-form-test-image').value !== '') {
+  throw new Error('#registry-form-test-image must clear on closeRegistryModal');
+}
+if (!getEl('registry-ghcr-hint').classList.contains('hidden')) {
+  throw new Error('#registry-ghcr-hint must hide on closeRegistryModal');
+}
+
+// 3. Presets & live URL input toggle #registry-ghcr-hint
+context.openRegistryModal(null);
+if (!getEl('registry-ghcr-hint').classList.contains('hidden')) {
+  throw new Error('#registry-ghcr-hint should start hidden for new registry');
+}
+context.applyRegistryPreset('ghcr');
+if (getEl('registry-ghcr-hint').classList.contains('hidden')) {
+  throw new Error('applyRegistryPreset(ghcr) should show #registry-ghcr-hint');
+}
+context.applyRegistryPreset('dockerhub');
+if (!getEl('registry-ghcr-hint').classList.contains('hidden')) {
+  throw new Error('applyRegistryPreset(dockerhub) should hide #registry-ghcr-hint');
+}
+getEl('registry-form-url').value = 'https://ghcr.io';
+context.updateRegistryGhcrHint();
+if (getEl('registry-ghcr-hint').classList.contains('hidden')) {
+  throw new Error('updateRegistryGhcrHint should show hint when URL contains ghcr.io');
+}
+
+(async () => {
+  // 4. handleTestRegistryForm sends test_image & renders diagnostic chips + escaped XSS
+  getEl('registry-form-username').value = 'octocat';
+  getEl('registry-form-token').value = 'ghp_test123';
+  getEl('registry-form-test-image').value = 'MyOrg/App:V1';
+
+  nextTestResp = {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      success: true,
+      message: 'Manifest pull verified for <script>bad</script>\nStep 1: ok',
+      authenticated_user: 'octo<img src=x onerror=alert(1)>',
+      granted_scopes: ['read:packages', '<b>repo</b>'],
+      image_pull_verified: true,
+    }),
+  };
+  await context.handleTestRegistryForm();
+  if (testRequests.length !== 1 || testRequests[0].body.test_image !== 'MyOrg/App:V1') {
+    throw new Error('test_image not sent in payload: ' + JSON.stringify(testRequests));
+  }
+  const fbHtml = getEl('registry-form-test-feedback').innerHTML;
+  if (!fbHtml.includes('registry-diag-meta') || !fbHtml.includes('diag-ok') || !fbHtml.includes('Verified')) {
+    throw new Error('Diagnostic chips missing in feedback: ' + fbHtml);
+  }
+  if (fbHtml.includes('<script>') || fbHtml.includes('<img ') || fbHtml.includes('<b>repo</b>')) {
+    throw new Error('XSS payload was NOT escaped in diagnostic feedback: ' + fbHtml);
+  }
+  if (!fbHtml.includes('&lt;img src=x onerror=alert(1)&gt;') || !fbHtml.includes('&lt;b&gt;repo&lt;/b&gt;')) {
+    throw new Error('Expected escaped diagnostic values in feedback: ' + fbHtml);
+  }
+
+  // 5. Empty scopes [] & image_pull_verified: false -> "none" + diag-fail
+  nextTestResp = {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      success: false,
+      message: 'Denied',
+      authenticated_user: 'octocat',
+      granted_scopes: [],
+      image_pull_verified: false,
+    }),
+  };
+  await context.handleTestRegistryForm();
+  const failHtml = getEl('registry-form-test-feedback').innerHTML;
+  if (!failHtml.includes('none') || !failHtml.includes('diag-fail') || !failHtml.includes('Failed')) {
+    throw new Error('Expected empty scopes none + diag-fail chip: ' + failHtml);
+  }
+  console.log('GHCR_MODAL_VM_PASS');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"Node VM GHCR modal test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("GHCR_MODAL_VM_PASS", proc.stdout)
+
+    def test_ghcr_pull_qualification_lowercasing_and_multiline_stack_errors_in_node_vm(self):
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync('static/app.js', 'utf8');
+
+function extractFunc(source, name) {
+  let idx = source.indexOf('async function ' + name + '(');
+  if (idx === -1) idx = source.indexOf('function ' + name + '(');
+  if (idx === -1) throw new Error('Function not found: ' + name);
+  let depth = 0, started = false, i = idx;
+  while (i < source.length) {
+    if (source[i] === '{') { depth++; started = true; }
+    else if (source[i] === '}') {
+      depth--;
+      if (started && depth === 0) return source.slice(idx, i + 1);
+    }
+    i++;
+  }
+  throw new Error('Unbalanced braces in ' + name);
+}
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+  };
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    elements[id] = {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      disabled: false,
+      checked: false,
+      className: '',
+      classList: makeClassList(['hidden']),
+      scrollIntoView() {},
+    };
+  }
+  return elements[id];
+}
+
+const requests = [];
+const toasts = [];
+let nextResp = null;
+
+const context = vm.createContext({
+  console,
+  Set,
+  String,
+  Boolean,
+  Array,
+  JSON,
+  Math,
+  encodeURIComponent,
+  document: { getElementById: getEl },
+  containerRegistries: [
+    { id: 'reg-ghcr-user', name: 'GHCR User', url: 'https://ghcr.io', username: 'OctoCat', token_configured: true },
+    { id: 'reg-ghcr-orgurl', name: 'GHCR OrgURL', url: 'https://ghcr.io/MyOrg', username: '', token_configured: true },
+  ],
+  redeployingDockerStacks: new Set(),
+  lastStacksRenderKey: '',
+  lastContainersRenderKey: '',
+  escapeHtml: (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  showToast: (t) => toasts.push(t),
+  fetchDockerImages: () => {},
+  fetchDockerStatus: () => {},
+  fetchDockerStacks: () => {},
+  fetchDockerContainers: () => {},
+  fetchDockerUpdates: () => {},
+  closeStackEditor: () => {},
+  getStackYamlValue: () => 'services:\n  app:\n    image: ghcr.io/org/app:latest\n',
+  getStackEnvValue: () => '',
+  alert: (msg) => { throw new Error('Unexpected alert: ' + msg); },
+  apiFetch: async (url, opts) => {
+    requests.push({ url, opts, body: opts?.body ? JSON.parse(opts.body) : null });
+    return nextResp;
+  },
+});
+
+for (const fnName of [
+  'handlePullImage',
+  'handleStackAction',
+  'handleRedeployStack',
+  'handleSaveStack',
+]) {
+  vm.runInContext(extractFunc(code, fnName), context);
+}
+
+(async () => {
+  const selectEl = getEl('docker-image-pull-registry');
+  const inputEl = getEl('docker-image-pull-input');
+  const pullFb = getEl('docker-image-feedback');
+
+  // 1. Single-segment GHCR image qualifies with lowercased username & repo, preserving :tag case
+  selectEl.value = 'reg-ghcr-user';
+  inputEl.value = 'My-App:V1.0';
+  nextResp = {
+    ok: true,
+    status: 200,
+    json: async () => ({ success: true, authenticated: true, registry_name: 'GHCR User' }),
+  };
+  await context.handlePullImage();
+  if (requests[0].body.image !== 'ghcr.io/octocat/my-app:V1.0') {
+    throw new Error('Expected ghcr.io/octocat/my-app:V1.0, got: ' + requests[0].body.image);
+  }
+
+  // 2. Empty username falls back to URL namespace path on GHCR
+  selectEl.value = 'reg-ghcr-orgurl';
+  inputEl.value = 'ServiceApp:Beta2';
+  await context.handlePullImage();
+  if (requests[1].body.image !== 'ghcr.io/myorg/serviceapp:Beta2') {
+    throw new Error('Expected ghcr.io/myorg/serviceapp:Beta2, got: ' + requests[1].body.image);
+  }
+
+  // 3. Auto mode lowercases GHCR host/repo while preserving tag + digest case
+  selectEl.value = '';
+  inputEl.value = 'GHCR.IO/MyOrg/MyRepo:ReleaseTag@sha256:AbCdEf1234';
+  await context.handlePullImage();
+  if (requests[2].body.image !== 'ghcr.io/myorg/myrepo:ReleaseTag@sha256:AbCdEf1234') {
+    throw new Error('Expected preserved tag+digest case, got: ' + requests[2].body.image);
+  }
+
+  // 3b. hasExplicitHost guard preserves explicit non-selected hosts untouched when GHCR is selected
+  selectEl.value = 'reg-ghcr-user';
+  for (const explicitRef of [
+    'quay.io/Org/App:V1',
+    'localhost:5000/App:V1',
+    'reg.local:8443/Team/App:V1',
+  ]) {
+    const idx = requests.length;
+    inputEl.value = explicitRef;
+    await context.handlePullImage();
+    if (requests[idx].body.image !== explicitRef) {
+      throw new Error(`Expected explicit host '${explicitRef}' preserved untouched, got: ${requests[idx].body.image}`);
+    }
+  }
+
+  // 4. Multi-line pull error with XSS payload is escaped and formatted into lead + steps
+  inputEl.value = 'ghcr.io/myorg/priv:latest';
+  nextResp = {
+    ok: false,
+    status: 500,
+    json: async () => ({
+      detail: 'Pull failed <script>x</script>\nAuth Context: registry="<b>GHCR</b>", username=\'octocat\'',
+    }),
+  };
+  await context.handlePullImage();
+  if (!pullFb.innerHTML.includes('alert-error-lead') || !pullFb.innerHTML.includes('alert-error-steps')) {
+    throw new Error('Expected multi-line pull error blocks: ' + pullFb.innerHTML);
+  }
+  if (pullFb.innerHTML.includes('<script>') || pullFb.innerHTML.includes('<b>GHCR</b>')) {
+    throw new Error('Pull error XSS not escaped: ' + pullFb.innerHTML);
+  }
+
+  // 5. Stack action, redeploy, and save multi-line errors escape HTML in #docker-stacks-feedback & #stack-editor-feedback
+  const stacksFb = getEl('docker-stacks-feedback');
+  nextResp = {
+    ok: false,
+    status: 500,
+    json: async () => ({
+      detail: 'denied <img src=x>\nAuth Context: registry=\'GHCR\', token=classic PAT',
+    }),
+  };
+  await context.handleStackAction('mystack', 'pull', null);
+  if (!stacksFb.innerHTML.includes('alert-error-steps') || stacksFb.innerHTML.includes('<img ')) {
+    throw new Error('Stack action error rendering/escaping failed: ' + stacksFb.innerHTML);
+  }
+
+  await context.handleRedeployStack('mystack', null);
+  if (!stacksFb.innerHTML.includes('alert-error-steps') || stacksFb.innerHTML.includes('<img ')) {
+    throw new Error('Redeploy error rendering/escaping failed: ' + stacksFb.innerHTML);
+  }
+
+  const editorFb = getEl('stack-editor-feedback');
+  getEl('stack-name-input').value = 'mystack';
+  await context.handleSaveStack();
+  if (!editorFb.innerHTML.includes('alert-error-steps') || editorFb.innerHTML.includes('<img ')) {
+    throw new Error('Save stack error rendering/escaping failed: ' + editorFb.innerHTML);
+  }
+
+  console.log('PULL_AND_STACK_ERRORS_VM_PASS');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"Node VM pull/stack test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertIn("PULL_AND_STACK_ERRORS_VM_PASS", proc.stdout)
+
+
+class GhcrAuthHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_ghcr_hardening.sqlite3"
+        self.db_patcher = patch.object(main, "RAID_STATE_DB", self.db_path)
+        self.db_patcher.start()
+        main.create_user("admin", "adminpass", email="admin@example.com")
+        self.session_token = main.create_session("admin")
+        self.auth_cookies = {"session_token": self.session_token}
+
+    def tearDown(self):
+        self.db_patcher.stop()
+        self.temp_dir.cleanup()
+
+    def test_registry_priority_ordering_first_wins_and_empty_token_filtering(self):
+        stale = main.create_container_registry(
+            {
+                "name": "Stale GHCR",
+                "url": "https://ghcr.io",
+                "username": "olduser",
+                "token": "ghp_stale_token_1111",
+            }
+        )
+        tokenless = main.create_container_registry(
+            {
+                "name": "Tokenless GHCR",
+                "url": "https://ghcr.io",
+                "username": "user_without_token",
+                "token": "",
+            }
+        )
+        verified = main.create_container_registry(
+            {
+                "name": "Verified GHCR",
+                "url": "https://ghcr.io",
+                "username": "gooduser",
+                "token": "ghp_verified_token_2222",
+            }
+        )
+        # Mark verified via direct DB update so ordering picks verified ahead of unverified
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute(
+                "UPDATE container_registries SET status = 'verified' WHERE id = ?",
+                (verified["id"],),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        all_creds = main._get_all_registries_with_credentials()
+        ids = [r["id"] for r in all_creds]
+        self.assertNotIn(tokenless["id"], ids)
+        self.assertEqual(ids[0], verified["id"])
+        self.assertEqual(ids[1], stale["id"])
+
+        resolved = main.resolve_registry_for_image("ghcr.io/gooduser/app:latest")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["id"], verified["id"])
+
+        # First-wins in _build_registry_auths_payload and empty token entries skipped
+        payload = main._build_registry_auths_payload(
+            [
+                {"url": "https://ghcr.io", "username": "empty_tok_user", "decrypted_token": ""},
+                *all_creds,
+            ]
+        )
+        self.assertEqual(payload["auths"]["ghcr.io"]["username"], "gooduser")
+        self.assertEqual(payload["auths"]["ghcr.io"]["password"], "ghp_verified_token_2222")
+
+        # Only a tokenless registry -> resolve_registry_for_image returns None
+        main.delete_container_registry(stale["id"])
+        main.delete_container_registry(verified["id"])
+        self.assertIsNone(main.resolve_registry_for_image("ghcr.io/user_without_token/app:v1"))
+        self.assertEqual(main._get_all_registries_with_credentials(), [])
+
+    def test_token_decryption_failed_flag_and_pull_guard(self):
+        with patch.object(main, "AUTH_SECRET_KEY", "key-one"):
+            reg = main.create_container_registry(
+                {
+                    "name": "Broken GHCR",
+                    "url": "https://ghcr.io",
+                    "username": "octocat",
+                    "token": "ghp_secret_before_key_change",
+                }
+            )
+
+        with patch.object(main, "AUTH_SECRET_KEY", "key-two"):
+            fetched = main.get_container_registry(reg["id"])
+            self.assertTrue(fetched["token_decryption_failed"])
+            self.assertTrue(fetched["token_configured"])
+            self.assertEqual(fetched["token_masked"], "••••")
+
+            # Explicit registry_id pull raises clear RuntimeError
+            with patch.object(main.docker_manager, "is_running", return_value=True):
+                with self.assertRaises(RuntimeError) as ctx_explicit:
+                    main.docker_manager.pull_image("my-app:latest", registry_id=reg["id"])
+                self.assertIn("could not be decrypted", str(ctx_explicit.exception).lower())
+                self.assertIn("Docker -> Registries", str(ctx_explicit.exception))
+
+                # Auto-matched pull without registry_id also raises clear RuntimeError
+                with self.assertRaises(RuntimeError) as ctx_auto:
+                    main.docker_manager.pull_image("ghcr.io/octocat/my-app:latest")
+                self.assertIn("could not be decrypted", str(ctx_auto.exception).lower())
+
+            # Test connection with stored encrypted token that fails decryption fails immediately
+            res_test = asyncio.run(
+                main.test_container_registry_connection(registry_id=reg["id"])
+            )
+            self.assertFalse(res_test["success"])
+            self.assertTrue(res_test.get("token_decryption_failed"))
+            self.assertIn("could not be decrypted", res_test["message"].lower())
+
+    def test_sanitize_registry_token_and_v2_endpoint_and_github_com_rejection(self):
+        self.assertEqual(main._sanitize_registry_token(""), "")
+        self.assertEqual(main._sanitize_registry_token("********"), "********")
+        self.assertEqual(
+            main._sanitize_registry_token('  "Bearer ghp_CleanToken123\r\n"  '),
+            "ghp_CleanToken123",
+        )
+        self.assertEqual(
+            main._sanitize_registry_token("  'token ghp_SingleQuoted456' \n"),
+            "ghp_SingleQuoted456",
+        )
+        self.assertEqual(
+            main._sanitize_registry_token("BEARER   ghp_UpperPrefix\n"),
+            "ghp_UpperPrefix",
+        )
+
+        # Applied in create & update
+        created = main.create_container_registry(
+            {
+                "name": "Dirty Token GHCR",
+                "url": "https://ghcr.io/myorg/myrepo",
+                "username": "octocat",
+                "token": '  "Bearer ghp_StoredClean99"\r\n',
+            }
+        )
+        self.assertEqual(
+            main.get_container_registry(created["id"], include_decrypted_token=True)["token"],
+            "ghp_StoredClean99",
+        )
+        main.update_container_registry(
+            created["id"], {"token": "  token 'ghp_UpdatedClean88'\n "}
+        )
+        self.assertEqual(
+            main.get_container_registry(created["id"], include_decrypted_token=True)["token"],
+            "ghp_UpdatedClean88",
+        )
+
+        # _resolve_registry_v2_endpoint strips repository path
+        self.assertEqual(
+            main._resolve_registry_v2_endpoint("https://ghcr.io/owner/repo"),
+            "https://ghcr.io/v2/",
+        )
+        self.assertEqual(
+            main._resolve_registry_v2_endpoint("https://docker.io/library"),
+            "https://registry-1.docker.io/v2/",
+        )
+        self.assertEqual(
+            main._resolve_registry_v2_endpoint("http://localhost:5000/team/app"),
+            "http://localhost:5000/v2/",
+        )
+
+        # github.com / www.github.com rejected immediately
+        for bad_gh_url in ("https://github.com/org", "https://www.github.com"):
+            res = asyncio.run(main.test_container_registry_connection(url=bad_gh_url))
+            self.assertFalse(res["success"])
+            self.assertEqual(res["status"], "error")
+            self.assertIn("https://ghcr.io", res["message"])
+            self.assertIn("github.com", res["message"])
+
+    def test_pull_image_ghcr_single_segment_qualification_and_lowercasing(self):
+        ghcr = main.create_container_registry(
+            {
+                "name": "GHCR",
+                "url": "https://ghcr.io",
+                "username": "OctoCat",
+                "token": "ghp_pull_qual_1234",
+            }
+        )
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", return_value="Pulled"
+            ) as mock_run,
+        ):
+            # Single-segment with mixed case tag -> ghcr.io/octocat/my-app:V1.0
+            res1 = main.docker_manager.pull_image("My-App:V1.0", registry_id=ghcr["id"])
+            self.assertEqual(res1["image"], "ghcr.io/octocat/my-app:V1.0")
+            self.assertEqual(
+                mock_run.call_args.args[0][2:],
+                ["pull", "ghcr.io/octocat/my-app:V1.0"],
+            )
+
+            # Uppercase host & repo path with tag + digest preserves tag/digest case
+            res2 = main.docker_manager.pull_image(
+                "GHCR.IO/MyOrg/MyRepo:ReleaseTag@sha256:AbCdEf1234"
+            )
+            self.assertEqual(
+                res2["image"],
+                "ghcr.io/myorg/myrepo:ReleaseTag@sha256:AbCdEf1234",
+            )
+
+        # Namespace in registry URL used when username is empty
+        ghcr_ns = main.create_container_registry(
+            {
+                "name": "GHCR Org URL",
+                "url": "https://ghcr.io/MyOrg",
+                "username": "",
+                "token": "ghp_org_ns_5678",
+            }
+        )
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager, "_run_docker", return_value="Pulled"
+            ) as mock_run_ns,
+        ):
+            res3 = main.docker_manager.pull_image("ServiceApp:latest", registry_id=ghcr_ns["id"])
+            self.assertEqual(res3["image"], "ghcr.io/myorg/serviceapp:latest")
+            self.assertEqual(
+                mock_run_ns.call_args.args[0][2:],
+                ["pull", "ghcr.io/myorg/serviceapp:latest"],
+            )
+
+    def test_compose_image_extraction_env_propagation_and_snap_plugins(self):
+        compose_yaml = (
+            "services:\n"
+            "  web:\n"
+            "    image: ghcr.io/my-org/web:1.2\n"
+            "  worker:\n"
+            "    image: redis:alpine\n"
+            "  dup:\n"
+            "    image: ghcr.io/my-org/web:1.2\n"
+        )
+        self.assertEqual(
+            main._extract_compose_images(compose_yaml),
+            ["ghcr.io/my-org/web:1.2", "redis:alpine"],
+        )
+
+        # Fallback regex when yaml is None or invalid syntax
+        with patch.object(main, "yaml", None):
+            self.assertEqual(
+                main._extract_compose_images(compose_yaml),
+                ["ghcr.io/my-org/web:1.2", "redis:alpine"],
+            )
+
+        # _run_docker propagates DOCKER_CONFIG and removes DOCKER_AUTH_CONFIG when --config is used
+        with (
+            patch.dict(os.environ, {"DOCKER_AUTH_CONFIG": '{"auths":{}}'}, clear=False),
+            patch("shutil.which", return_value="/usr/bin/docker"),
+            patch.object(main.docker_manager, "_run_cmd", return_value="ok") as mock_cmd,
+        ):
+            main.docker_manager._run_docker(["--config", "/tmp/cfg-1", "pull", "img:1"], timeout=30)
+            kwargs = mock_cmd.call_args.kwargs
+            self.assertEqual(kwargs["env"]["DOCKER_CONFIG"], "/tmp/cfg-1")
+            self.assertNotIn("DOCKER_AUTH_CONFIG", kwargs["env"])
+
+        # _run_compose strips DOCKER_AUTH_CONFIG and injects --config before compose
+        with (
+            patch.object(
+                main.docker_manager,
+                "_get_compose_cmd",
+                return_value=["/usr/bin/docker", "compose"],
+            ),
+            patch.object(main.docker_manager, "_run_cmd", return_value="ok") as mock_ccmd,
+        ):
+            main.docker_manager._run_compose(
+                ["-f", "docker-compose.yml", "pull"],
+                env={"PATH": "/usr/bin", "DOCKER_CONFIG": "/tmp/cfg-2", "DOCKER_AUTH_CONFIG": "bad"},
+            )
+            called_cmd = mock_ccmd.call_args.args[0]
+            called_env = mock_ccmd.call_args.kwargs["env"]
+            self.assertEqual(
+                called_cmd,
+                ["/usr/bin/docker", "--config", "/tmp/cfg-2", "compose", "-f", "docker-compose.yml", "pull"],
+            )
+            self.assertNotIn("DOCKER_AUTH_CONFIG", called_env)
+
+        # _ephemeral_docker_config_dir symlinks cli-plugins and uses snap-accessible parent for /snap/docker
+        fake_home = Path(self.temp_dir.name) / "home"
+        plugins_dir = fake_home / ".docker" / "cli-plugins"
+        plugins_dir.mkdir(parents=True)
+        (plugins_dir / "docker-compose").write_text("#!/bin/sh\n", encoding="utf-8")
+
+        regs = [{"url": "https://ghcr.io", "username": "octo", "decrypted_token": "ghp_1234"}]
+        created_dir = None
+        with (
+            patch("shutil.which", return_value="/snap/bin/docker"),
+            patch("pathlib.Path.home", return_value=fake_home),
+        ):
+            with main._ephemeral_docker_config_dir(regs) as cfg_dir:
+                created_dir = Path(cfg_dir)
+                self.assertEqual(created_dir.parent, fake_home / ".vigil-docker-auth")
+                self.assertTrue((created_dir / "config.json").is_file())
+                self.assertTrue((created_dir / "cli-plugins").is_symlink())
+                self.assertEqual(os.stat(created_dir).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(created_dir / "config.json").st_mode & 0o777, 0o600)
+        self.assertFalse(created_dir.exists())
+        self.assertTrue(plugins_dir.exists())
+
+        # redeploy_stack passes stack_file to _run_compose_with_registry_auth
+        stacks_dir = Path(self.temp_dir.name) / "stacks_redeploy"
+        main.create_container_registry(
+            {"name": "GHCR Stack", "url": "https://ghcr.io", "username": "", "token": "ghp_redeploy_1234"}
+        )
+        observed_redeploy_cfgs = []
+
+        def fake_redeploy_compose(args, timeout=60, cwd=None, env=None):
+            if env and "DOCKER_CONFIG" in env:
+                observed_redeploy_cfgs.append(
+                    json.loads((Path(env["DOCKER_CONFIG"]) / "config.json").read_text(encoding="utf-8"))
+                )
+            return "redeployed"
+
+        with (
+            patch.object(main.docker_manager, "stacks_dir", stacks_dir),
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(main.docker_manager, "_run_compose", side_effect=fake_redeploy_compose),
+        ):
+            main.docker_manager.save_stack(
+                "redepstack",
+                "services:\n  svc:\n    image: ghcr.io/inferredorg/app:latest\n",
+                deploy=False,
+            )
+            redep_res = main.docker_manager.redeploy_stack("redepstack")
+        self.assertTrue(redep_res["success"])
+        self.assertEqual(len(observed_redeploy_cfgs), 2)
+        for cfg in observed_redeploy_cfgs:
+            self.assertEqual(cfg["auths"]["ghcr.io"]["username"], "inferredorg")
+
+    def test_ghcr_real_pat_validation_and_test_image_manifest_check(self):
+        # 1. Email username rejected on GHCR
+        res_email = asyncio.run(
+            main.test_container_registry_connection(
+                url="https://ghcr.io",
+                username="user@example.com",
+                token="ghp_validclassic123",
+            )
+        )
+        self.assertFalse(res_email["success"])
+        self.assertIn("not an email address", res_email["message"])
+
+        # 2. Fine-grained github_pat_ rejected on GHCR
+        res_fg = asyncio.run(
+            main.test_container_registry_connection(
+                url="https://ghcr.io",
+                username="octocat",
+                token="github_pat_11ABCDEF",
+            )
+        )
+        self.assertFalse(res_fg["success"])
+        self.assertEqual(res_fg.get("token_type"), "fine_grained_pat")
+        self.assertIn("Classic Personal Access Token", res_fg["message"])
+
+        # 3. GitHub /user 401 rejected
+        mock_401 = MagicMock()
+        mock_401.get = MagicMock(return_value=_make_async_cm(_make_mock_response(401)))
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(mock_401)):
+            res_401 = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="octocat",
+                    token="ghp_expired_token",
+                )
+            )
+        self.assertFalse(res_401["success"])
+        self.assertEqual(res_401["status_code"], 401)
+        self.assertIn("expired, revoked, or invalid", res_401["message"])
+
+        # 4. Missing read:packages scope rejected with current scopes listed
+        mock_missing_scope = MagicMock()
+        mock_missing_scope.get = MagicMock(
+            return_value=_make_async_cm(
+                _make_mock_response(
+                    200,
+                    headers={"X-OAuth-Scopes": "repo, read:user"},
+                    json_data={"login": "octocat"},
+                )
+            )
+        )
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(mock_missing_scope)):
+            res_scope = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="octocat",
+                    token="ghp_missing_pkg_scope",
+                )
+            )
+        self.assertFalse(res_scope["success"])
+        self.assertIn("read:packages", res_scope["message"])
+        self.assertIn("repo, read:user", res_scope["message"])
+        self.assertEqual(res_scope["granted_scopes"], ["repo", "read:user"])
+
+        # 5. Username mismatch against token login rejected
+        mock_mismatch = MagicMock()
+        mock_mismatch.get = MagicMock(
+            return_value=_make_async_cm(
+                _make_mock_response(
+                    200,
+                    headers={"x-oauth-scopes": "read:packages, repo"},
+                    json_data={"login": "actual-owner"},
+                )
+            )
+        )
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(mock_mismatch)):
+            res_mismatch = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="wrong-owner",
+                    token="ghp_valid_for_actual",
+                )
+            )
+        self.assertFalse(res_mismatch["success"])
+        self.assertIn("actual-owner", res_mismatch["message"])
+        self.assertIn("wrong-owner", res_mismatch["message"])
+        self.assertEqual(res_mismatch["authenticated_user"], "actual-owner")
+
+        # 6. Full GHCR + test_image Bearer manifest HEAD verification (200, 403, 404)
+        def _make_full_ghcr_session(head_final_status: int):
+            sess = MagicMock()
+            sess.get = MagicMock(
+                side_effect=[
+                    _make_async_cm(
+                        _make_mock_response(
+                            200,
+                            headers={"X-OAuth-Scopes": "read:packages, repo"},
+                            json_data={"login": "OctoCat"},
+                        )
+                    ),
+                    _make_async_cm(_make_mock_response(200)),  # /v2/
+                    _make_async_cm(
+                        _make_mock_response(200, json_data={"token": "scoped_jwt"})
+                    ),
+                ]
+            )
+            sess.head = MagicMock(
+                side_effect=[
+                    _make_async_cm(
+                        _make_mock_response(
+                            401,
+                            headers={
+                                "WWW-Authenticate": 'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:octocat/my-app:pull"'
+                            },
+                        )
+                    ),
+                    _make_async_cm(_make_mock_response(head_final_status)),
+                ]
+            )
+            return sess
+
+        sess_200 = _make_full_ghcr_session(200)
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(sess_200)):
+            api_res = asgi_post(
+                api.app,
+                "/api/docker/registries/test",
+                json_body={
+                    "url": "https://ghcr.io",
+                    "username": "octocat",
+                    "token": "ghp_full_pass_1234",
+                    "test_image": "My-App",
+                },
+                cookies=self.auth_cookies,
+            )
+        self.assertEqual(api_res.status_code, 200)
+        body_200 = api_res.json()
+        self.assertTrue(body_200["success"])
+        self.assertTrue(body_200["image_pull_verified"])
+        self.assertEqual(body_200["authenticated_user"], "OctoCat")
+        self.assertEqual(body_200["token_type"], "classic_pat")
+        self.assertIn("octocat/my-app:latest", body_200["message"])
+        self.assertEqual(
+            sess_200.head.call_args.args[0],
+            "https://ghcr.io/v2/octocat/my-app/manifests/latest",
+        )
+
+        # 7. Docker Hub (docker.io and index.docker.io/v1/) test_image hits registry-1.docker.io/v2/
+        for dh_url in ("https://docker.io", "https://index.docker.io/v1/"):
+            sess_dh = MagicMock()
+            sess_dh.get = MagicMock(
+                side_effect=[
+                    _make_async_cm(_make_mock_response(200)),  # /v2/
+                    _make_async_cm(_make_mock_response(200, json_data={"token": "dh_jwt"})),
+                ]
+            )
+            sess_dh.head = MagicMock(
+                side_effect=[
+                    _make_async_cm(
+                        _make_mock_response(
+                            401,
+                            headers={
+                                "WWW-Authenticate": 'Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/nginx:pull"'
+                            },
+                        )
+                    ),
+                    _make_async_cm(_make_mock_response(200)),
+                ]
+            )
+            with patch("aiohttp.ClientSession", return_value=_make_async_cm(sess_dh)):
+                res_dh_img = asyncio.run(
+                    main.test_container_registry_connection(
+                        url=dh_url,
+                        username="dhuser",
+                        token="dckr_pat_test_1234",
+                        test_image="nginx:alpine",
+                    )
+                )
+            self.assertTrue(res_dh_img["success"])
+            self.assertTrue(res_dh_img["image_pull_verified"])
+            self.assertEqual(
+                sess_dh.head.call_args.args[0],
+                "https://registry-1.docker.io/v2/library/nginx/manifests/alpine",
+            )
+
+        # 403 manifest denied
+        sess_403 = _make_full_ghcr_session(403)
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(sess_403)):
+            res_403 = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="octocat",
+                    token="ghp_full_pass_1234",
+                    test_image="ghcr.io/octocat/my-app:v1",
+                )
+            )
+        self.assertFalse(res_403["success"])
+        self.assertFalse(res_403["image_pull_verified"])
+        self.assertEqual(res_403["status_code"], 403)
+        self.assertIn("403", res_403["message"])
+
+        # 404 manifest not found
+        sess_404 = _make_full_ghcr_session(404)
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(sess_404)):
+            res_404 = asyncio.run(
+                main.test_container_registry_connection(
+                    url="https://ghcr.io",
+                    username="octocat",
+                    token="ghp_full_pass_1234",
+                    test_image="ghcr.io/octocat/missing:latest",
+                )
+            )
+        self.assertFalse(res_404["success"])
+        self.assertFalse(res_404["image_pull_verified"])
+        self.assertEqual(res_404["status_code"], 404)
+        self.assertIn("not found", res_404["message"].lower())
+
+    def test_runtime_error_diagnostics_and_auth_context_no_secret_leak(self):
+        # _clean_docker_error updated generic GHCR guidance
+        cleaned = main.docker_manager._clean_docker_error(
+            "Error response from daemon: error from registry: denied denied"
+        )
+        self.assertIn("Classic Personal Access Token (ghp_...)", cleaned)
+        self.assertIn("github_pat_", cleaned)
+        self.assertIn("Configure SSO", cleaned)
+        self.assertIn("your-github-username", cleaned)
+        self.assertIn("ghcr.io/owner/app:latest", cleaned)
+
+        # pull_image appends non-secret Auth Context on denied error
+        secret_tok = "github_pat_SuperSecretValue_999"
+        reg = main.create_container_registry(
+            {
+                "name": "GHCR FineGrained",
+                "url": "https://ghcr.io",
+                "username": "octocat",
+                "token": secret_tok,
+            }
+        )
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager,
+                "_run_docker",
+                side_effect=RuntimeError("Error response from daemon: error from registry: denied denied"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_pull:
+                main.docker_manager.pull_image("ghcr.io/octocat/priv:latest", registry_id=reg["id"])
+        err_msg = str(ctx_pull.exception)
+        self.assertIn("Auth Context:", err_msg)
+        self.assertIn("GHCR FineGrained", err_msg)
+        self.assertIn("fine-grained PAT", err_msg)
+        self.assertNotIn(secret_tok, err_msg)
+
+        # Unauthenticated pull appends "none matched — unauthenticated pull"
+        with (
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager,
+                "_run_docker",
+                side_effect=RuntimeError("pull access denied for missing/repo"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_unauth:
+                main.docker_manager.pull_image("missing/repo:latest")
+        self.assertIn("none matched — unauthenticated pull", str(ctx_unauth.exception))
+
+        # _run_compose_with_registry_auth appends Auth Context on denied error without leaking token
+        stacks_dir = Path(self.temp_dir.name) / "stacks_err"
+        with (
+            patch.object(main.docker_manager, "stacks_dir", stacks_dir),
+            patch.object(main.docker_manager, "is_running", return_value=True),
+            patch.object(
+                main.docker_manager,
+                "_run_compose",
+                side_effect=RuntimeError("Error response from daemon: error from registry: denied denied"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_compose:
+                main.docker_manager.save_stack(
+                    "failstack",
+                    "services:\n  app:\n    image: ghcr.io/octocat/priv:latest\n",
+                    deploy=True,
+                )
+        compose_err = str(ctx_compose.exception)
+        self.assertIn("Auth Context:", compose_err)
+        self.assertIn("GHCR FineGrained", compose_err)
+        self.assertNotIn(secret_tok, compose_err)
+
+    def test_hardened_readonly_home_snap_fallback_and_compose_edge_cases(self):
+        # 1. Read-only $HOME (ProtectHome=read-only) with /snap/bin/docker falls back to system /tmp
+        ro_home = Path(self.temp_dir.name) / "ro_home"
+        ro_home.mkdir()
+        os.chmod(ro_home, 0o555)
+        regs = [{"url": "https://ghcr.io", "username": "octo", "decrypted_token": "ghp_ro_1234"}]
+        fallback_dir = None
+        try:
+            with (
+                patch("shutil.which", return_value="/snap/bin/docker"),
+                patch("pathlib.Path.home", return_value=ro_home),
+            ):
+                with main._ephemeral_docker_config_dir(regs) as cfg_dir:
+                    self.assertIsNotNone(cfg_dir)
+                    fallback_dir = Path(cfg_dir)
+                    self.assertNotEqual(fallback_dir.parent, ro_home / ".vigil-docker-auth")
+                    self.assertTrue((fallback_dir / "config.json").is_file())
+                    self.assertEqual(os.stat(fallback_dir).st_mode & 0o777, 0o700)
+                    self.assertEqual(os.stat(fallback_dir / "config.json").st_mode & 0o777, 0o600)
+                    self.assertFalse((fallback_dir / "cli-plugins").exists())
+            self.assertFalse(fallback_dir.exists())
+        finally:
+            os.chmod(ro_home, 0o755)
+
+        # 2. Unreadable ~/.docker/cli-plugins (PermissionError on is_dir) is ignored gracefully
+        with (
+            patch("shutil.which", return_value="/usr/bin/docker"),
+            patch.object(Path, "is_dir", side_effect=PermissionError("denied")),
+        ):
+            with main._ephemeral_docker_config_dir(regs) as cfg_dir:
+                self.assertIsNotNone(cfg_dir)
+                self.assertTrue((Path(cfg_dir) / "config.json").is_file())
+                self.assertFalse((Path(cfg_dir) / "cli-plugins").exists())
+
+        # 3. _extract_compose_images handles empty, build-only, services=null, and malformed YAML
+        self.assertEqual(main._extract_compose_images(""), [])
+        self.assertEqual(main._extract_compose_images("   \n\t "), [])
+        self.assertEqual(main._extract_compose_images("services: null\n"), [])
+        self.assertEqual(
+            main._extract_compose_images("services:\n  local:\n    build: .\n"),
+            [],
+        )
+        malformed_yaml = (
+            "services:\n"
+            "  app:\n"
+            "    image: \"ghcr.io/Owner/App:v1\" # trailing comment\n"
+            "    broken: [unclosed\n"
+        )
+        self.assertEqual(
+            main._extract_compose_images(malformed_yaml),
+            ["ghcr.io/Owner/App:v1"],
+        )
+
+        # 4. POST /api/docker/registries/{registry_id}/test accepts test_image and preserves digest case
+        reg = main.create_container_registry(
+            {
+                "name": "GHCR By ID",
+                "url": "https://ghcr.io",
+                "username": "octocat",
+                "token": "ghp_by_id_5678",
+            }
+        )
+        sess = MagicMock()
+        sess.get = MagicMock(
+            side_effect=[
+                _make_async_cm(
+                    _make_mock_response(
+                        200,
+                        headers={"X-OAuth-Scopes": "read:packages"},
+                        json_data={"login": "octocat"},
+                    )
+                ),
+                _make_async_cm(_make_mock_response(200)),
+                _make_async_cm(_make_mock_response(200, json_data={"token": "jwt_ok"})),
+            ]
+        )
+        sess.head = MagicMock(
+            side_effect=[
+                _make_async_cm(
+                    _make_mock_response(
+                        401,
+                        headers={
+                            "WWW-Authenticate": 'Bearer realm="https://ghcr.io/token",service="ghcr.io"'
+                        },
+                    )
+                ),
+                _make_async_cm(_make_mock_response(200)),
+            ]
+        )
+        with patch("aiohttp.ClientSession", return_value=_make_async_cm(sess)):
+            resp = asgi_post(
+                api.app,
+                f"/api/docker/registries/{reg['id']}/test",
+                json_body={"test_image": "GHCR.IO/OctoCat/MyApp:V2.0@sha256:AbC123"},
+                cookies=self.auth_cookies,
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["success"])
+        self.assertTrue(body["image_pull_verified"])
+        self.assertEqual(
+            sess.head.call_args.args[0],
+            "https://ghcr.io/v2/octocat/myapp/manifests/sha256:AbC123",
+        )
 
 
 if __name__ == "__main__":
