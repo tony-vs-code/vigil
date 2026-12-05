@@ -3884,6 +3884,13 @@ hr.overview-flow-divider {
   border: 1px solid rgba(239, 68, 68, 0.35);
 }
 
+.auth-alert.feedback-warning,
+.test-feedback-alert.feedback-warning {
+  background: var(--state-degraded-bg);
+  color: var(--state-degraded);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
 .status-badge.status-enabled {
   background: var(--state-clean-bg);
   color: var(--state-clean);
@@ -9060,6 +9067,12 @@ hr.overview-flow-divider {
   border-color: rgba(245, 158, 11, 0.35);
 }
 
+.status-badge.status-warning {
+  color: var(--state-degraded);
+  background-color: var(--state-degraded-bg);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
 .registries-empty-state {
   display: flex;
   flex-direction: column;
@@ -9224,6 +9237,69 @@ hr.overview-flow-divider {
 .registry-token-input-group input {
   flex: 1;
   min-width: 0;
+}
+
+.registry-ghcr-hint {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: var(--text-primary);
+  font-size: 0.79rem;
+  line-height: 1.45;
+}
+
+.registry-ghcr-hint-title {
+  font-weight: 600;
+  color: #38bdf8;
+  margin-bottom: 4px;
+}
+
+.registry-ghcr-hint-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--text-secondary);
+}
+
+.registry-ghcr-hint-list code {
+  color: #7dd3fc;
+  font-size: 0.76rem;
+}
+
+.registry-token-hint-warning {
+  color: var(--state-degraded) !important;
+}
+
+.registry-diag-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.registry-diag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: var(--text-primary);
+}
+
+.registry-diag-chip.diag-ok {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--state-clean);
+}
+
+.registry-diag-chip.diag-fail {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
 }
 
 .registry-checkbox-group {

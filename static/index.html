@@ -964,6 +964,10 @@
                 </div>
                 <div class="host-telemetry-grid">
                   <div class="host-telemetry-item">
+                    <span class="host-telemetry-label">Hostname</span>
+                    <span id="host-hostname-detail" class="host-telemetry-val mono-text">--</span>
+                  </div>
+                  <div class="host-telemetry-item">
                     <span class="host-telemetry-label">OS Distribution</span>
                     <span id="host-os-detail" class="host-telemetry-val">Linux</span>
                   </div>
@@ -1350,6 +1354,7 @@
               </div>
               <button type="button" id="docker-stacks-show-updates-btn" class="btn-secondary btn-xs">Show Updates Only</button>
             </div>
+            <div id="docker-stacks-feedback" class="auth-alert hidden" role="status"></div>
             <div class="card table-card">
               <div class="table-container">
                 <table class="data-table docker-stacks-hierarchical-table" id="docker-stacks-table">
@@ -5683,6 +5688,15 @@
           <small class="form-hint">Base HTTPS URL of the OCI/Docker v2 registry (e.g. <code>https://registry-1.docker.io</code>, <code>https://ghcr.io</code>).</small>
         </div>
 
+        <div id="registry-ghcr-hint" class="registry-ghcr-hint hidden" role="note">
+          <div class="registry-ghcr-hint-title">GitHub Container Registry (GHCR) Guidance</div>
+          <ul class="registry-ghcr-hint-list">
+            <li>Use base URL <code>https://ghcr.io</code> (not a full repository URL).</li>
+            <li>Use a <strong>Classic Personal Access Token (<code>ghp_...</code>)</strong> with <code>read:packages</code> (plus <code>repo</code> if linked to a private repo) &mdash; fine-grained <code>github_pat_</code> tokens are rejected by <code>ghcr.io</code>.</li>
+            <li>Enter your exact <strong>GitHub username</strong> (not an email address).</li>
+          </ul>
+        </div>
+
         <div class="form-group">
           <label for="registry-form-username">Username</label>
           <input type="text" id="registry-form-username" placeholder="Registry username or account handle" autocomplete="off" spellcheck="false" />
@@ -5700,6 +5714,12 @@
             </button>
           </div>
           <small id="registry-token-hint" class="form-hint">Encrypted at rest using Vigil's secret store. Leave blank for anonymous registries.</small>
+        </div>
+
+        <div class="form-group">
+          <label for="registry-form-test-image">Test Image / Repository (optional)</label>
+          <input type="text" id="registry-form-test-image" placeholder="Optional: e.g. owner/app:latest" autocomplete="off" spellcheck="false" />
+          <small class="form-hint">Entering an image tag verifies actual pull/manifest permissions against that repository during <strong>Test Connection</strong> (not saved to settings).</small>
         </div>
 
         <div class="form-group registry-checkbox-group">

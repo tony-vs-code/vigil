@@ -19,6 +19,7 @@ let wsReconnectTimerId = null;
 let sseSource = null;
 let sseConnected = false;
 let sseRetryCount = 0;
+let sseHasDisconnected = false;
 let sseReconnectTimerId = null;
 const SSE_ADAPTIVE_POLL_INTERVAL_MS = 60000;
 let localTickerTimerId = null;
@@ -73,6 +74,7 @@ let cachedStorageDisks = null;
 let currentAuthStatus = null;
 let eligibleLinuxUsers = [];
 let privilegeStatus = null;
+let lastKnownServerBootId = null;
 let pendingPrivilegedRetry = null;
 let pendingSudoReauthResolver = null;
 let privilegeCountdownTimer = null;
@@ -358,6 +360,7 @@ let containerRegistries = [];
 let cachedDockerImages = null;
 let editingRegistryId = null;
 let editingRegistryTokenConfigured = false;
+let editingRegistryTokenDecryptionFailed = false;
 const testingRegistryIds = new Set();
 
 let lastDockerSubtabFetchTime = 0;
@@ -515,6 +518,11 @@ async function apiFetch(url, options = {}) {
     }
 
     if (errData && (errData.code === "PRIVILEGE_REQUIRED" || errData.privilege_required === true)) {
+      if (typeof clearLocalSudoPrivilegeState === "function") {
+        clearLocalSudoPrivilegeState({
+          expired: String(errData.reason || "").toLowerCase() === "expired",
+        });
+      }
       if (typeof promptSudoReauth === "function") {
         const unlocked = await promptSudoReauth(errData);
         if (unlocked === true) {
@@ -1617,6 +1625,10 @@ function renderSystemMetrics(system) {
     }
   }
 
+  const hostHostnameEl = document.getElementById("host-hostname-detail");
+  if (hostHostnameEl) {
+    setTextIfChanged(hostHostnameEl, system.hostname || "--");
+  }
   const hostOsEl = document.getElementById("host-os-detail");
   if (hostOsEl) {
     setTextIfChanged(hostOsEl, system.os_distro || system.platform || "Linux");
@@ -4703,6 +4715,11 @@ function handleSSETelemetry(data) {
     }
   }
 
+  if (data.hostname) {
+    const hostHostnameEl = document.getElementById("host-hostname-detail");
+    if (hostHostnameEl) setTextIfChanged(hostHostnameEl, data.hostname);
+  }
+
   // Header last-updated timestamp is intentionally NOT updated here to stop rapid flashing.
   // Full snapshots and manual clicks refresh the header timestamp instead.
 }
@@ -4718,6 +4735,9 @@ if (typeof VigilLiveStore !== "undefined") {
  */
 function handleSSESnapshot(data) {
   if (!data || typeof data !== "object") return;
+  if (data.boot_id && typeof reconcileServerBootId === "function") {
+    reconcileServerBootId(data.boot_id);
+  }
   if (data.system) {
     renderSystemMetrics(data.system);
     setModuleLastUpdated("system");
@@ -4894,18 +4914,24 @@ function initSSEStream() {
   }
 
   sseSource.onopen = () => {
+    const wasReconnect = sseRetryCount > 0 || sseHasDisconnected;
     sseConnected = true;
     sseRetryCount = 0;
+    sseHasDisconnected = false;
     if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("connection", "live");
     }
     updateConnectionIndicator("live");
     adjustAdaptivePolling(true);
+    if (wasReconnect && isAuthenticated && typeof fetchPrivilegeStatus === "function") {
+      fetchPrivilegeStatus({ reason: "reconnect" });
+    }
   };
 
   sseSource.onerror = () => {
     sseConnected = false;
     sseRetryCount += 1;
+    sseHasDisconnected = true;
     if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("connection", "reconnecting");
     }
@@ -5615,6 +5641,9 @@ function handleWebSocketMessage(rawData) {
     }
   } else {
     // 'snapshot' or full payload
+    if (msg.boot_id && typeof reconcileServerBootId === "function") {
+      reconcileServerBootId(msg.boot_id);
+    }
     if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("snapshot", msg);
       if (msg.system) VigilLiveStore.dispatch("system", msg.system);
@@ -5999,10 +6028,11 @@ function onAuthenticatedSuccess(username, authData = null) {
 
 async function refreshAuthStatusMetadata() {
   try {
-    const resp = await apiFetch("/api/auth/status");
+    const resp = await apiFetch("/api/auth/status", { cache: "no-store" });
     if (!resp.ok) return null;
     const data = await resp.json();
     currentAuthStatus = data;
+    reconcileServerBootId(data?.boot_id);
     renderLinuxAccountMigrationCard(data);
     if (data?.can_migrate) {
       fetchEligibleLinuxUsers();
@@ -6015,14 +6045,12 @@ async function refreshAuthStatusMetadata() {
 }
 
 async function handleUnauthorized() {
-  if (privilegeCountdownTimer) {
-    window.clearInterval(privilegeCountdownTimer);
-    privilegeCountdownTimer = null;
-  }
+  stopPrivilegeCountdownTimer();
   currentAuthStatus = null;
   eligibleLinuxUsers = [];
   privilegeStatus = null;
   pendingPrivilegedRetry = null;
+  sseHasDisconnected = false;
   setStoredToken("");
   await checkAuthStatus();
 }
@@ -6032,12 +6060,13 @@ async function handleUnauthorized() {
  */
 async function checkAuthStatus() {
   try {
-    const resp = await apiFetch("/api/auth/status");
+    const resp = await apiFetch("/api/auth/status", { cache: "no-store" });
     if (!resp.ok) {
       throw new Error(`Auth check failed with HTTP ${resp.status}`);
     }
     const data = await resp.json();
     currentAuthStatus = data;
+    reconcileServerBootId(data?.boot_id);
 
     if (data.setup_required) {
       openAuthOverlay({
@@ -6129,6 +6158,9 @@ async function handleLoginSubmit(event) {
 async function handleLogout() {
   closeWebSocket();
   closeSSEStream();
+  sseHasDisconnected = false;
+  stopPrivilegeCountdownTimer();
+  privilegeStatus = null;
   try {
     await apiFetch("/api/auth/logout", { method: "POST" });
   } catch {
@@ -6460,10 +6492,11 @@ async function applyReleaseUpdate() {
       "success"
     );
 
+    clearLocalSudoPrivilegeState();
     closeWebSocket();
     closeSSEStream();
     stopPolling();
-    pollUntilServerRestarts();
+    pollUntilServerRestarts(lastKnownServerBootId);
   } catch (err) {
     console.error("Failed to apply update:", err);
     const msg = `Failed to apply update: ${err instanceof Error ? err.message : String(err)}`;
@@ -6480,29 +6513,61 @@ async function applyReleaseUpdate() {
   }
 }
 
-function pollUntilServerRestarts() {
+function pollUntilServerRestarts(previousBootId = lastKnownServerBootId) {
   let attempts = 0;
-  const maxAttempts = 40;
-  const pollTimer = window.setInterval(async () => {
+  const maxAttempts = 90;
+  let sawServerDown = false;
+  const setIntervalFn =
+    typeof window !== "undefined" && typeof window.setInterval === "function"
+      ? window.setInterval.bind(window)
+      : setInterval;
+  const clearIntervalFn =
+    typeof window !== "undefined" && typeof window.clearInterval === "function"
+      ? window.clearInterval.bind(window)
+      : clearInterval;
+
+  const pollTimer = setIntervalFn(async () => {
     attempts += 1;
     try {
       const resp = await fetch("/api/auth/status", {
         headers: { Accept: "application/json" },
         cache: "no-store",
       });
-      if (resp.ok && attempts >= 2) {
-        window.clearInterval(pollTimer);
-        window.location.reload();
+      if (resp.ok) {
+        const statusData = await resp.json().catch(() => ({}));
+        const currentBootId = statusData?.boot_id || null;
+        const bootIdChanged = Boolean(
+          previousBootId && currentBootId && currentBootId !== previousBootId
+        );
+        const legacyRestartDetected = Boolean(
+          sawServerDown && (!previousBootId || !currentBootId)
+        );
+        const unknownPrevDownDetected = Boolean(
+          sawServerDown && attempts >= 3 && !previousBootId
+        );
+        if (bootIdChanged || legacyRestartDetected || unknownPrevDownDetected) {
+          clearIntervalFn(pollTimer);
+          if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+            window.location.reload();
+          }
+          return;
+        }
+      } else if (resp.status >= 500) {
+        sawServerDown = true;
       }
     } catch {
       // Server is restarting; keep polling
+      sawServerDown = true;
     }
 
     if (attempts >= maxAttempts) {
-      window.clearInterval(pollTimer);
-      window.location.reload();
+      clearIntervalFn(pollTimer);
+      if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+        window.location.reload();
+      }
     }
   }, 2000);
+  return pollTimer;
 }
 
 /* =========================================================================
@@ -7037,8 +7102,46 @@ function formatPrivilegeRemaining(remainingSeconds) {
 
 function stopPrivilegeCountdownTimer() {
   if (privilegeCountdownTimer) {
-    window.clearInterval(privilegeCountdownTimer);
+    const clearIntervalFn =
+      typeof window !== "undefined" && typeof window.clearInterval === "function"
+        ? window.clearInterval.bind(window)
+        : clearInterval;
+    clearIntervalFn(privilegeCountdownTimer);
     privilegeCountdownTimer = null;
+  }
+}
+
+function clearLocalSudoPrivilegeState({ expired = false } = {}) {
+  stopPrivilegeCountdownTimer();
+  if (privilegeStatus && privilegeStatus.mode === "root") {
+    return;
+  }
+  privilegeStatus = {
+    ...(privilegeStatus || {}),
+    mode: "readonly",
+    elevated: false,
+    remaining_seconds: 0,
+    expired: Boolean(expired),
+  };
+  renderPrivilegeStatus(privilegeStatus);
+}
+
+function reconcileServerBootId(bootId, options = {}) {
+  const { skipPrivilegeFetch = false } =
+    options && typeof options === "object" ? options : {};
+  const nextBootId = typeof bootId === "string" ? bootId.trim() : "";
+  if (!nextBootId) return;
+
+  if (lastKnownServerBootId && lastKnownServerBootId !== nextBootId) {
+    lastKnownServerBootId = nextBootId;
+    if (!skipPrivilegeFetch && isAuthenticated) {
+      if (privilegeStatus && privilegeStatus.mode === "sudo") {
+        stopPrivilegeCountdownTimer();
+      }
+      fetchPrivilegeStatus({ reason: "server_restarted" });
+    }
+  } else if (!lastKnownServerBootId) {
+    lastKnownServerBootId = nextBootId;
   }
 }
 
@@ -7047,7 +7150,13 @@ function startPrivilegeCountdownTimer() {
   if (!privilegeStatus || privilegeStatus.mode !== "sudo" || Number(privilegeStatus.remaining_seconds || 0) <= 0) {
     return;
   }
-  privilegeCountdownTimer = window.setInterval(() => {
+  const setIntervalFn =
+    typeof window !== "undefined" && typeof window.setInterval === "function"
+      ? window.setInterval.bind(window)
+      : setInterval;
+  let tickCount = 0;
+  privilegeCountdownTimer = setIntervalFn(() => {
+    tickCount += 1;
     if (!privilegeStatus || privilegeStatus.mode !== "sudo") {
       stopPrivilegeCountdownTimer();
       return;
@@ -7072,7 +7181,9 @@ function startPrivilegeCountdownTimer() {
           type: "info",
         });
       }
-      fetchPrivilegeStatus();
+      fetchPrivilegeStatus({ suppressToast: true });
+    } else if (tickCount % 2 === 0) {
+      fetchPrivilegeStatus({ reason: "reconcile" });
     }
   }, 30000);
 }
@@ -7223,11 +7334,17 @@ function renderPrivilegeStatus(status = privilegeStatus) {
   }
 }
 
-async function fetchPrivilegeStatus() {
+async function fetchPrivilegeStatus(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
   try {
-    const resp = await apiFetch("/api/system/privileges");
+    const resp = await apiFetch("/api/system/privileges", { cache: "no-store" });
     if (!resp.ok) return null;
     const data = await resp.json();
+    const wasSudo = Boolean(privilegeStatus && privilegeStatus.mode === "sudo");
+    const prevBootId = typeof lastKnownServerBootId !== "undefined" ? lastKnownServerBootId : null;
+    if (typeof reconcileServerBootId === "function") {
+      reconcileServerBootId(data?.boot_id, { skipPrivilegeFetch: true });
+    }
     privilegeStatus = data;
     renderPrivilegeStatus(data);
     if (data && data.mode === "sudo" && Number(data.remaining_seconds || 0) > 0) {
@@ -7235,11 +7352,56 @@ async function fetchPrivilegeStatus() {
     } else {
       stopPrivilegeCountdownTimer();
     }
+    if (wasSudo && data && data.mode !== "sudo" && data.mode !== "root" && !opts.suppressToast) {
+      if (typeof showToast === "function") {
+        const bootChanged = Boolean(prevBootId && data?.boot_id && prevBootId !== data.boot_id);
+        if (opts.reason === "server_restarted" || bootChanged) {
+          showToast({
+            title: "Admin Session Cleared",
+            message: "Vigil restarted or rebooted — administrative sudo elevation was cleared for security (Read-Only mode).",
+            type: "info",
+          });
+        } else if (opts.reason === "reconnect") {
+          showToast({
+            title: "Admin Session Ended",
+            message: "Reconnected to Vigil — administrative sudo session is no longer active (Read-Only mode).",
+            type: "info",
+          });
+        } else {
+          showToast({
+            title: "Sudo Session Expired",
+            message: "Administrative sudo session is no longer active — switched back to Read-Only mode.",
+            type: "info",
+          });
+        }
+      }
+    }
     return data;
   } catch (err) {
     console.debug("Failed to fetch privilege status:", err);
     return null;
   }
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (
+      document.visibilityState === "visible" &&
+      isAuthenticated &&
+      privilegeStatus &&
+      privilegeStatus.mode === "sudo"
+    ) {
+      fetchPrivilegeStatus({ reason: "reconcile" });
+    }
+  });
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("online", () => {
+    if (isAuthenticated && privilegeStatus && privilegeStatus.mode === "sudo") {
+      fetchPrivilegeStatus({ reason: "reconcile" });
+    }
+  });
 }
 
 function formatPrivilegeReasonMessage(errData = {}) {
@@ -7449,6 +7611,9 @@ async function handleSubmitSudoElevate(e) {
       return;
     }
 
+    if (typeof reconcileServerBootId === "function") {
+      reconcileServerBootId(data?.boot_id, { skipPrivilegeFetch: true });
+    }
     privilegeStatus = data;
     renderPrivilegeStatus(data);
     startPrivilegeCountdownTimer();
@@ -7502,6 +7667,9 @@ async function handleDropSudoPrivileges() {
       setSudoModalFeedback(data.detail || "Failed to drop privileges.", "error");
       return;
     }
+    if (typeof reconcileServerBootId === "function") {
+      reconcileServerBootId(data?.boot_id, { skipPrivilegeFetch: true });
+    }
     privilegeStatus = data;
     stopPrivilegeCountdownTimer();
     renderPrivilegeStatus(data);
@@ -7533,6 +7701,11 @@ function handlePrivilegeRequiredResponse(resp, data, retryCallback = null) {
     data &&
     (data.code === "PRIVILEGE_REQUIRED" || data.privilege_required === true)
   ) {
+    if (typeof clearLocalSudoPrivilegeState === "function") {
+      clearLocalSudoPrivilegeState({
+        expired: String(data.reason || "").toLowerCase() === "expired",
+      });
+    }
     const reasonMsg =
       typeof formatPrivilegeReasonMessage === "function"
         ? formatPrivilegeReasonMessage(data)
@@ -11377,6 +11550,33 @@ async function handleStackAction(stackName, action, buttonEl) {
     buttonEl.textContent = "...";
   }
 
+  const stackFeedback = document.getElementById("docker-stacks-feedback");
+  if (stackFeedback) {
+    stackFeedback.className = "auth-alert hidden";
+    stackFeedback.textContent = "";
+  }
+
+  const renderStackErr = (rawMsg) => {
+    const clean = String(rawMsg || "").replace(/\r\n/g, "\n").trim();
+    if (stackFeedback && clean) {
+      stackFeedback.className = "auth-alert feedback-error";
+      if (clean.includes("\n")) {
+        const splitIdx = clean.indexOf("\n");
+        const lead = clean.slice(0, splitIdx).trim();
+        const steps = clean.slice(splitIdx + 1).trim();
+        stackFeedback.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+      } else {
+        stackFeedback.textContent = clean;
+      }
+      stackFeedback.classList.remove("hidden");
+    }
+    if (typeof showToast === "function") {
+      showToast({ title: `Stack '${action}' Failed`, message: clean, type: "error" });
+    } else if (!stackFeedback) {
+      alert(clean);
+    }
+  };
+
   try {
     const resp = await apiFetch(`/api/docker/stacks/${encodeURIComponent(stackName)}/action`, {
       method: "POST",
@@ -11385,10 +11585,10 @@ async function handleStackAction(stackName, action, buttonEl) {
     });
     if (!resp.ok) {
       const errData = await resp.json().catch(() => ({}));
-      alert(`Stack action '${action}' failed: ${errData.detail || resp.statusText}`);
+      renderStackErr(`Stack action '${action}' failed: ${errData.detail || resp.statusText}`);
     }
   } catch (err) {
-    alert(`Error executing stack action: ${err.message}`);
+    renderStackErr(`Error executing stack action: ${err.message}`);
   } finally {
     lastStacksRenderKey = "";
     fetchDockerStacks();
@@ -11407,6 +11607,28 @@ async function handleRedeployStack(stackName, buttonEl) {
     buttonEl.innerHTML = '<span class="spinner-inline"></span> Redeploying...';
   }
 
+  const stackFeedback = document.getElementById("docker-stacks-feedback");
+  if (stackFeedback) {
+    stackFeedback.className = "auth-alert hidden";
+    stackFeedback.textContent = "";
+  }
+
+  const renderRedeployErr = (rawMsg) => {
+    const clean = String(rawMsg || "").replace(/\r\n/g, "\n").trim();
+    if (stackFeedback && clean) {
+      stackFeedback.className = "auth-alert feedback-error";
+      if (clean.includes("\n")) {
+        const splitIdx = clean.indexOf("\n");
+        const lead = clean.slice(0, splitIdx).trim();
+        const steps = clean.slice(splitIdx + 1).trim();
+        stackFeedback.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+      } else {
+        stackFeedback.textContent = clean;
+      }
+      stackFeedback.classList.remove("hidden");
+    }
+  };
+
   try {
     const resp = await apiFetch(`/api/docker/stacks/${encodeURIComponent(stackName)}/redeploy`, {
       method: "POST",
@@ -11414,6 +11636,7 @@ async function handleRedeployStack(stackName, buttonEl) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || data.success === false) {
       const msg = data.detail || data.message || resp.statusText || "Redeploy failed";
+      renderRedeployErr(`${stackName}: ${msg}`);
       if (typeof showToast === "function") {
         showToast({ title: `Stack Redeploy Failed`, message: `${stackName}: ${msg}`, type: "error" });
       } else {
@@ -11430,6 +11653,7 @@ async function handleRedeployStack(stackName, buttonEl) {
       });
     }
   } catch (err) {
+    renderRedeployErr(err.message || "Network error during redeploy.");
     if (typeof showToast === "function") {
       showToast({ title: "Redeploy Error", message: err.message || "Network error during redeploy.", type: "error" });
     } else {
@@ -13082,7 +13306,15 @@ async function handleSaveStack() {
             errMsg = String(errMsg);
           }
         }
-        feedback.textContent = errMsg;
+        const rawErr = String(errMsg || "").replace(/\r\n/g, "\n").trim();
+        if (rawErr.includes("\n")) {
+          const splitIdx = rawErr.indexOf("\n");
+          const lead = rawErr.slice(0, splitIdx).trim();
+          const steps = rawErr.slice(splitIdx + 1).trim();
+          feedback.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+        } else {
+          feedback.textContent = rawErr;
+        }
         feedback.classList.remove("hidden");
         feedback.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
@@ -13090,7 +13322,15 @@ async function handleSaveStack() {
   } catch (err) {
     if (feedback) {
       feedback.className = "auth-alert feedback-error";
-      feedback.textContent = `Error: ${err.message}`;
+      const rawErr = `Error: ${err.message || String(err)}`.replace(/\r\n/g, "\n").trim();
+      if (rawErr.includes("\n")) {
+        const splitIdx = rawErr.indexOf("\n");
+        const lead = rawErr.slice(0, splitIdx).trim();
+        const steps = rawErr.slice(splitIdx + 1).trim();
+        feedback.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+      } else {
+        feedback.textContent = rawErr;
+      }
       feedback.classList.remove("hidden");
       feedback.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
@@ -14801,9 +15041,41 @@ async function handlePullImage() {
         hostnameOnly === "registry-1.docker.io" ||
         hostnameOnly === "index.docker.io" ||
         hostnameOnly === "registry.hub.docker.com";
-      if (regHost && !isDockerHub && !tag.toLowerCase().startsWith(regHost + "/")) {
-        tag = `${regHost}/${tag}`;
+      if (regHost && !isDockerHub) {
+        const firstSeg = tag.includes("/") ? tag.split("/")[0].toLowerCase() : "";
+        const hasExplicitHost =
+          tag.includes("/") &&
+          (firstSeg === "localhost" || firstSeg.includes(".") || firstSeg.includes(":"));
+        if (!tag.toLowerCase().startsWith(regHost + "/") && !hasExplicitHost) {
+          if (regHost === "ghcr.io" && !tag.includes("/")) {
+            const ghcrUser = String(selectedReg?.username || "").trim();
+            if (ghcrUser && !ghcrUser.includes("@") && !ghcrUser.includes("/")) {
+              tag = `ghcr.io/${ghcrUser.toLowerCase()}/${tag}`;
+            } else {
+              const urlPath = rawUrl.replace(/^https?:\/\//i, "").split("/").slice(1).filter(Boolean)[0] || "";
+              tag = urlPath ? `ghcr.io/${urlPath.toLowerCase()}/${tag}` : `ghcr.io/${tag}`;
+            }
+          } else {
+            tag = `${regHost}/${tag}`;
+          }
+        }
       }
+    }
+  }
+
+  if (/^ghcr\.io\//i.test(tag)) {
+    const atIdx = tag.indexOf("@");
+    const colonIdx = tag.indexOf(":");
+    const splitIdx =
+      atIdx >= 0 && colonIdx >= 0
+        ? Math.min(atIdx, colonIdx)
+        : atIdx >= 0
+          ? atIdx
+          : colonIdx;
+    if (splitIdx >= 0) {
+      tag = tag.slice(0, splitIdx).toLowerCase() + tag.slice(splitIdx);
+    } else {
+      tag = tag.toLowerCase();
     }
   }
 
@@ -15755,7 +16027,7 @@ function updateRegistriesSubtabBadge() {
   }
 }
 
-function setRegistryAlertBox(el, message, type = "info") {
+function setRegistryAlertBox(el, message, type = "info", diagnostics = null) {
   if (!el) return;
   const cleanMsg = String(message || "").replace(/\r\n/g, "\n").trim();
   if (!cleanMsg) {
@@ -15763,17 +16035,63 @@ function setRegistryAlertBox(el, message, type = "info") {
     el.textContent = "";
     return;
   }
-  const typeClass = type === "success" ? "feedback-success" : "feedback-error";
+  const typeClass =
+    type === "success"
+      ? "feedback-success"
+      : type === "warning"
+        ? "feedback-warning"
+        : "feedback-error";
   el.className = `auth-alert ${typeClass}`;
+
+  let diagHtml = "";
+  if (diagnostics && typeof diagnostics === "object") {
+    const chips = [];
+    if (diagnostics.authenticated_user) {
+      chips.push(
+        `<span class="registry-diag-chip"><strong>User:</strong> ${escapeHtml(diagnostics.authenticated_user)}</span>`
+      );
+    }
+    if (Array.isArray(diagnostics.granted_scopes)) {
+      const scopeText = diagnostics.granted_scopes.length
+        ? diagnostics.granted_scopes.join(", ")
+        : "none";
+      chips.push(
+        `<span class="registry-diag-chip"><strong>Scopes:</strong> ${escapeHtml(scopeText)}</span>`
+      );
+    }
+    if (typeof diagnostics.image_pull_verified === "boolean") {
+      chips.push(
+        `<span class="registry-diag-chip ${diagnostics.image_pull_verified ? "diag-ok" : "diag-fail"}"><strong>Manifest Pull:</strong> ${diagnostics.image_pull_verified ? "Verified" : "Failed"}</span>`
+      );
+    }
+    if (chips.length > 0) {
+      diagHtml = `<div class="registry-diag-meta">${chips.join("")}</div>`;
+    }
+  }
+
   if (cleanMsg.includes("\n")) {
     const splitIdx = cleanMsg.indexOf("\n");
     const lead = cleanMsg.slice(0, splitIdx).trim();
     const steps = cleanMsg.slice(splitIdx + 1).trim();
-    el.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>`;
+    el.innerHTML = `<div class="alert-error-lead">${escapeHtml(lead)}</div><div class="alert-error-steps">${escapeHtml(steps)}</div>${diagHtml}`;
+  } else if (diagHtml) {
+    el.innerHTML = `<div class="alert-error-lead">${escapeHtml(cleanMsg)}</div>${diagHtml}`;
   } else {
     el.textContent = cleanMsg;
   }
   el.classList.remove("hidden");
+}
+
+function updateRegistryGhcrHint() {
+  const urlInput = document.getElementById("registry-form-url");
+  const hintBox = document.getElementById("registry-ghcr-hint");
+  if (!hintBox) return;
+  const rawUrl = String(urlInput?.value || "").trim().toLowerCase();
+  if (rawUrl.includes("ghcr.io")) {
+    hintBox.classList.remove("hidden");
+  } else {
+    hintBox.classList.add("hidden");
+  }
 }
 
 function formatRegistryStatusBadge(reg) {
@@ -15893,10 +16211,13 @@ function renderContainerRegistries() {
       const safeUser = reg.username ? escapeHtml(reg.username) : `<span class="text-muted">Anonymous</span>`;
       const isDefault = Boolean(reg.is_default);
       const tokenConfigured = Boolean(reg.token_configured);
+      const tokenDecryptionFailed = Boolean(reg.token_decryption_failed);
       const tokenMasked = escapeHtml(reg.token_masked || "••••••••");
-      const credHtml = tokenConfigured
-        ? `<div class="registry-cred-cell"><span class="status-badge status-info">Configured</span><code class="mono-text registry-token-mask">${tokenMasked}</code></div>`
-        : `<span class="status-badge status-muted">None</span>`;
+      const credHtml = tokenDecryptionFailed
+        ? `<span class="status-badge status-warning" title="Stored secret could not be decrypted and must be re-entered and saved.">Re-enter Token</span>`
+        : tokenConfigured
+          ? `<div class="registry-cred-cell"><span class="status-badge status-info">Configured</span><code class="mono-text registry-token-mask">${tokenMasked}</code></div>`
+          : `<span class="status-badge status-muted">None</span>`;
       const statusHtml = formatRegistryStatusBadge(reg);
       const lastTestedTs = Number(reg.last_tested_at) || 0;
       const lastTestedText = lastTestedTs > 0 ? escapeHtml(formatRelativeTime(lastTestedTs)) : "Never";
@@ -16009,6 +16330,7 @@ function openRegistryModal(registry = null) {
   const userInput = document.getElementById("registry-form-username");
   const tokenInput = document.getElementById("registry-form-token");
   const tokenHint = document.getElementById("registry-token-hint");
+  const testImageInput = document.getElementById("registry-form-test-image");
   const toggleBtn = document.getElementById("btn-toggle-registry-token");
   const defaultCb = document.getElementById("registry-form-is-default");
   const saveBtn = document.getElementById("btn-save-registry");
@@ -16022,6 +16344,12 @@ function openRegistryModal(registry = null) {
     tokenInput.type = "password";
     tokenInput.value = "";
   }
+  if (testImageInput) {
+    testImageInput.value = "";
+  }
+  if (tokenHint) {
+    tokenHint.classList?.remove("registry-token-hint-warning");
+  }
   if (toggleBtn) {
     updateEyeIcon(toggleBtn, true);
   }
@@ -16029,6 +16357,7 @@ function openRegistryModal(registry = null) {
   if (registry && registry.id) {
     editingRegistryId = registry.id;
     editingRegistryTokenConfigured = Boolean(registry.token_configured);
+    editingRegistryTokenDecryptionFailed = Boolean(registry.token_decryption_failed);
     if (titleEl) titleEl.textContent = "Edit Container Registry";
     if (subtitleEl) subtitleEl.textContent = `Update credentials and connection settings for ${registry.name || "registry"}`;
     if (saveBtn) saveBtn.textContent = "Save Changes";
@@ -16036,19 +16365,33 @@ function openRegistryModal(registry = null) {
     if (urlInput) urlInput.value = registry.url || "";
     if (userInput) userInput.value = registry.username || "";
     if (defaultCb) defaultCb.checked = Boolean(registry.is_default);
-    if (tokenInput) {
-      tokenInput.placeholder = editingRegistryTokenConfigured
-        ? "••••••••"
-        : "Enter PAT or registry secret";
-    }
-    if (tokenHint) {
-      tokenHint.textContent = editingRegistryTokenConfigured
-        ? "Existing encrypted token is preserved if left blank. Enter a new token to replace it."
-        : "Encrypted at rest using Vigil's secret store. Leave blank for anonymous registries.";
+    if (editingRegistryTokenDecryptionFailed) {
+      if (tokenInput) tokenInput.placeholder = "Re-enter PAT or registry secret";
+      if (tokenHint) {
+        tokenHint.textContent = "Stored token could not be decrypted. Enter your Personal Access Token and click Save Changes.";
+        tokenHint.classList?.add("registry-token-hint-warning");
+      }
+      setRegistryAlertBox(
+        feedbackEl,
+        "Stored token could not be decrypted. Please re-enter your Personal Access Token and click Save Changes.",
+        "warning"
+      );
+    } else {
+      if (tokenInput) {
+        tokenInput.placeholder = editingRegistryTokenConfigured
+          ? "••••••••"
+          : "Enter PAT or registry secret";
+      }
+      if (tokenHint) {
+        tokenHint.textContent = editingRegistryTokenConfigured
+          ? "Existing encrypted token is preserved if left blank. Enter a new token to replace it."
+          : "Encrypted at rest using Vigil's secret store. Leave blank for anonymous registries.";
+      }
     }
   } else {
     editingRegistryId = null;
     editingRegistryTokenConfigured = false;
+    editingRegistryTokenDecryptionFailed = false;
     if (titleEl) titleEl.textContent = "Add Container Registry";
     if (subtitleEl) subtitleEl.textContent = "Store encrypted registry credentials for private pulls and update scans";
     if (saveBtn) saveBtn.textContent = "Save Registry";
@@ -16062,6 +16405,10 @@ function openRegistryModal(registry = null) {
     }
   }
 
+  if (typeof updateRegistryGhcrHint === "function") {
+    updateRegistryGhcrHint();
+  }
+
   modal.classList.remove("hidden");
   nameInput?.focus();
 }
@@ -16069,8 +16416,13 @@ function openRegistryModal(registry = null) {
 function closeRegistryModal() {
   const modal = document.getElementById("modal-registry");
   modal?.classList.add("hidden");
+  const testImageInput = document.getElementById("registry-form-test-image");
+  if (testImageInput) testImageInput.value = "";
+  const ghcrHint = document.getElementById("registry-ghcr-hint");
+  ghcrHint?.classList.add("hidden");
   editingRegistryId = null;
   editingRegistryTokenConfigured = false;
+  editingRegistryTokenDecryptionFailed = false;
 }
 
 function applyRegistryPreset(presetKey) {
@@ -16088,18 +16440,23 @@ function applyRegistryPreset(presetKey) {
       nameInput.value = preset.name;
     }
   }
+  if (typeof updateRegistryGhcrHint === "function") {
+    updateRegistryGhcrHint();
+  }
 }
 
 async function handleTestRegistryForm() {
   const urlInput = document.getElementById("registry-form-url");
   const userInput = document.getElementById("registry-form-username");
   const tokenInput = document.getElementById("registry-form-token");
+  const testImageInput = document.getElementById("registry-form-test-image");
   const testBtn = document.getElementById("btn-test-registry-form");
   const feedbackEl = document.getElementById("registry-form-test-feedback");
 
   const url = (urlInput?.value || "").trim();
   const username = (userInput?.value || "").trim();
   const rawToken = (tokenInput?.value || "").trim();
+  const testImage = (testImageInput?.value || "").trim();
 
   if (!url) {
     setRegistryAlertBox(feedbackEl, "Please enter a Registry URL before testing.", "error");
@@ -16120,6 +16477,7 @@ async function handleTestRegistryForm() {
       username,
       token: editingRegistryId && !rawToken && editingRegistryTokenConfigured ? "********" : rawToken,
       registry_id: editingRegistryId || "",
+      test_image: testImage,
     };
     const resp = await apiFetch("/api/docker/registries/test", {
       method: "POST",
@@ -16136,11 +16494,16 @@ async function handleTestRegistryForm() {
     )
       .replace(/\r\n/g, "\n")
       .trim();
+    const diagnostics = {
+      authenticated_user: data.authenticated_user || "",
+      granted_scopes: Array.isArray(data.granted_scopes) ? data.granted_scopes : null,
+      image_pull_verified: typeof data.image_pull_verified === "boolean" ? data.image_pull_verified : null,
+    };
     if (data.success) {
-      setRegistryAlertBox(feedbackEl, msg, "success");
+      setRegistryAlertBox(feedbackEl, msg, "success", diagnostics);
       showToast({ title: "Registry Verified", message: msg, type: "success" });
     } else {
-      setRegistryAlertBox(feedbackEl, msg, "error");
+      setRegistryAlertBox(feedbackEl, msg, "error", diagnostics);
       showToast({ title: "Registry Test Failed", message: msg, type: "error" });
     }
 
@@ -17413,6 +17776,22 @@ async function upgradePythonPackage(packageName = null) {
         message: packageName ? `Successfully updated ${packageName}` : "Successfully updated Python environment",
         type: "success",
       });
+      const restartTriggered =
+        shouldRestart &&
+        !output.includes("[WARNING] Could not spawn delayed service restart");
+      if (restartTriggered) {
+        clearLocalSudoPrivilegeState();
+        if (output.includes("Service restart triggered") || output.includes("Scheduling service restart")) {
+          closeWebSocket();
+          closeSSEStream();
+          stopPolling();
+          pollUntilServerRestarts(lastKnownServerBootId);
+          return;
+        }
+        if (typeof window !== "undefined" && typeof window.setInterval === "function") {
+          pollUntilServerRestarts(lastKnownServerBootId);
+        }
+      }
     } else {
       showToast({
         title: "Upgrade Rolled Back",
@@ -20266,6 +20645,14 @@ function initDashboard() {
     });
 
   document
+    .getElementById("registry-form-url")
+    ?.addEventListener("input", () => {
+      if (typeof updateRegistryGhcrHint === "function") {
+        updateRegistryGhcrHint();
+      }
+    });
+
+  document
     .getElementById("btn-test-registry-form")
     ?.addEventListener("click", handleTestRegistryForm);
 
@@ -21776,4 +22163,17 @@ if (typeof window !== "undefined") {
   window.handleSSENotification = handleSSENotification;
   window.getSSEConnected = () => sseConnected;
   window.getSSESource = () => sseSource;
+  window.fetchPrivilegeStatus = fetchPrivilegeStatus;
+  window.reconcileServerBootId = reconcileServerBootId;
+  window.clearLocalSudoPrivilegeState = clearLocalSudoPrivilegeState;
+  window.pollUntilServerRestarts = pollUntilServerRestarts;
+  window.startPrivilegeCountdownTimer = startPrivilegeCountdownTimer;
+  window.stopPrivilegeCountdownTimer = stopPrivilegeCountdownTimer;
+  window.renderPrivilegeStatus = renderPrivilegeStatus;
+  window.getPrivilegeStatus = () => privilegeStatus;
+  window.setPrivilegeStatus = (val) => { privilegeStatus = val; };
+  window.getLastKnownServerBootId = () => lastKnownServerBootId;
+  window.setLastKnownServerBootId = (val) => { lastKnownServerBootId = val; };
+  window.getIsAuthenticated = () => isAuthenticated;
+  window.setIsAuthenticated = (val) => { isAuthenticated = Boolean(val); };
 }
