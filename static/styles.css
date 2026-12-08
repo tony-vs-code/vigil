@@ -5667,6 +5667,92 @@ hr.overview-flow-divider {
 }
 
 @media (max-width: 768px) {
+  /* Hide tablet & desktop sidebar toggles/backdrops on mobile so only #btn-mobile-nav-toggle renders */
+  #sidebar-toggle-btn,
+  .btn-sidebar-toggle,
+  #sidebar-backdrop,
+  .sidebar-backdrop,
+  #btn-toggle-sidebar,
+  .btn-toggle-sidebar {
+    display: none !important;
+  }
+
+  /* Ensure desktop collapsed state never shrinks mobile drawer or hides nav labels */
+  .app-layout.sidebar-collapsed #app-sidebar,
+  .app-layout.sidebar-collapsed .app-sidebar {
+    width: 280px !important;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-header {
+    padding: 20px 18px 18px;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-brand-info {
+    display: flex !important;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-status-dot {
+    display: block !important;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-nav {
+    padding: 14px 12px;
+    gap: 18px;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-nav-heading {
+    display: block !important;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-nav-item {
+    justify-content: flex-start;
+    padding: 9px 12px;
+    gap: 12px;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-nav-item span:not(.nav-tab-badge) {
+    display: inline !important;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-nav-item .nav-tab-badge {
+    position: static;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-submenu-chevron {
+    display: inline-flex !important;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-footer {
+    padding: 14px 12px;
+    align-items: stretch;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-footer-btn,
+  .app-layout.sidebar-collapsed .btn-sidebar-footer {
+    justify-content: flex-start;
+    padding: 9px 12px;
+    gap: 10px;
+  }
+
+  .app-layout.sidebar-collapsed .sidebar-footer-btn span,
+  .app-layout.sidebar-collapsed .btn-sidebar-footer span {
+    display: inline !important;
+  }
+
+  .app-layout.sidebar-collapsed .user-session-box {
+    flex-direction: row;
+    justify-content: space-between;
+    padding: 10px 12px;
+  }
+
+  .app-layout.sidebar-collapsed .user-info,
+  .app-layout.sidebar-collapsed .sidebar-version-display {
+    display: block !important;
+  }
+
   /* 1. Mobile Navigation Drawer & Topbar */
   #app-sidebar,
   .app-sidebar {
@@ -5882,6 +5968,10 @@ hr.overview-flow-divider {
 }
 
 @media (max-width: 600px) {
+  .taskmgr-speed-label {
+    display: none;
+  }
+
   /* 3. Table Controls & Filter Bar Stacking */
   .table-controls-bar,
   .view-controls {

@@ -7,30 +7,37 @@
 ## Core Capabilities
 
 ### 1. Hardware & System Telemetry
-* **Per-Core CPU Drill-Down**: Live processor load with an interactive drill-down displaying individual core utilization percentages and mini progress bars, plus system load averages (1m, 5m, 15m) and core counts.
-* **Rolling Memory Trend Graph**: Real-time vector SVG trend chart tracking memory utilization history over time, alongside detailed breakdowns of Used, Cached, Buffers, and Free memory.
-* **System Uptime & Platform Info**: Prominent uptime tracking with boot timestamps and platform kernel details.
+* **Real-Time Telemetry & 7-Day Time-Machine**: Live sub-second CPU, memory, and network throughput streaming over Server-Sent Events (SSE), backed by a persistent 7-day SQLite telemetry Time-Machine with interactive range inspection (`Live`, `1h`, `6h`, `24h`, `7d`).
+* **Per-Core CPU Drill-Down & Oscilloscope**: Task Manager-style overall and logical-processor rolling waveform charts, individual core utilization bars, and load averages (`1m`, `5m`, `15m`).
+* **Rolling Memory & Thermal Tracking**: Real-time memory trend graph with Used, Available, Cached, and Free breakdowns alongside hardware sensor and CPU package thermal badges.
 
-### 2. Storage & RAID Array Management
-* **RAID Array Health & Sync Tracking**: Live status for `mdadm` arrays (clean, degraded, resyncing, rebuilding) with active rebuild/resync percentage progress bars and estimated completion times (ETA).
-* **Disk Member Breakdown**: Live tracking of working, failed, and spare physical disks in the array.
-* **Storage Volumes & Filesystems**: Comprehensive filesystem table detailing every mounted block device (`/`, `/home`, `/mnt/...`), filesystem types (`ext4`, `zfs`, `btrfs`, `xfs`), capacity bars, and free/used space.
+### 2. Storage, `mdadm` RAID & Hardware Health Cockpit
+* **RAID Array Health & Sync Tracking**: Live status for `mdadm` arrays (`clean`, `active`, `degraded`, `resyncing`, `recovering`) with adaptive fast-polling, rebuild progress bars, and estimated completion times (ETA).
+* **SMART & Thermal Diagnostics**: Deep `smartctl` disk health inspection, power-on hours, reallocated/pending sector counts, and NVMe/SATA temperature monitoring with threshold alerting.
+* **Storage Volumes & Filesystems**: Comprehensive filesystem table detailing mounted block devices, filesystem types (`ext4`, `zfs`, `btrfs`, `xfs`), capacity bars, and free/used space.
 
-### 3. Container Management & Compose Stacks
-* **Full Container Lifecycle**: Live container dashboard to inspect, start, stop, restart, view real-time logs, and monitor resource consumption.
-* **Compose Stacks**: Manage multi-container Compose stacks directly from the web interface.
-* **External Stack Protection**: Automatically identifies containers belonging to external Compose or Docker Swarm managers, guarding against unintended mutations while maintaining full observability.
-* **Image Tag & Version Tracking**: Detects remote registry image updates while respecting pinned image tags (e.g. `10.1.0`, `1.24`, `latest`) and semantic versioning.
+### 3. Container Management, Compose Stacks & Web Terminal
+* **Full Container Lifecycle & Logs**: Inspect, start, stop, restart, pause/unpause, remove containers, and stream live container logs from the browser.
+* **Compose Stacks & `.env` Editor**: Deploy, edit, pull, and redeploy multi-container Compose stacks with an integrated YAML + `.env` key-value editor and external stack protection.
+* **AES-256 Encrypted Private Registries**: Store and test private container registry credentials (GHCR, Docker Hub, self-hosted registries) encrypted with AES-256, plus remote image tag/digest update detection and 1-click redeploy.
+* **In-Browser Container Web Terminal**: Interactive PTY WebSocket shell (`docker exec`) directly inside the dashboard.
 
-### 4. Multi-Channel Notification Center
-* **Pluggable Providers**: Native support for **Discord** (bot or webhook), **Telegram**, and generic **Webhooks**, unified through an extensible provider architecture.
-* **Configurable Delivery Schedules**: Set periodic report schedules directly from the UI (Hourly, Daily at HH:MM, Weekly on [Day] at HH:MM, or Custom Intervals) with automated next-run calculation.
-* **Selectable Report Topics**: Granular toggles to include System Metrics, Disk Health, and RAID status in periodic digests.
-* **Dynamic Alert Thresholds**: Sliders for RAM %, CPU %, and Disk % triggers with configurable cooldown throttling to prevent notification spam, plus immediate degraded RAID state alerts.
+### 4. Services, Processes & Streaming Package Managers
+* **Systemd Services & `journald`**: Monitor unit health, track failed services (`systemctl --failed`), start/stop/restart daemons, and inspect live `journald` logs in the browser.
+* **Interactive Process Explorer**: Real-time `htop`-style process table with CPU/memory heat-shading, search/sorting, thread counts, and safe signal controls (`SIGTERM`/`SIGKILL`).
+* **Streaming `apt` & `uv` Package Managers**: Check upgradable OS and Python packages, stream live upgrade output, track reboot requirements (`/var/run/reboot-required`), and roll back supported package states.
 
-### 5. Security & Persistence
-* **Zero `.env` Secrets in Storage**: App settings, notification provider tokens, thresholds, and schedules are stored securely in SQLite (`app_settings`), eliminating sensitive credentials from repository files.
-* **Secure Authentication**: Built-in credential-based authentication with cryptographically hashed passwords and session management, plus optional Google OAuth integration.
+### 5. Host Security, Auth & Tamper-Evident Audit Log
+* **UFW, Listening Sockets, SSH & Fail2ban**: Inspect public/local listening sockets, manage UFW firewall rules, review active SSH/TTY sessions, and ban/unban offending IPs across UFW and Fail2ban.
+* **Cockpit-Style Linux Auth & Google OAuth**: Authenticate against host Linux PAM accounts with sudo/read-only role awareness, migrate legacy accounts to Linux PAM, or enable Google OAuth.
+* **Least-Privilege Ephemeral Sudo Elevation**: Runs hardened under `User=vigil` + `ProtectSystem=strict` with explicit, time-limited, password-verified sudo elevation for privileged host mutations.
+* **Tamper-Evident Audit Log**: Hash-chained security audit trail recording logins, service actions, firewall changes, package upgrades, and container mutations.
+
+### 6. Probes, Backups, Cron Scheduler, Alerts & Self-Update
+* **Vigil Sentinel Probes**: Continuous HTTP/HTTPS (with SSL expiry tracking), TCP, and ICMP ping monitors with 20-pip heartbeat histories and latency metrics.
+* **Directory Backups & Unified Cron Scheduler**: Create, verify (SHA-256), download, and restore host directory backup archives alongside a unified 5-field Cron scheduler for backups, Docker pruning, SMART checks, and digests.
+* **6-Provider Notification Center & Incident Forensics**: Native alerting for **Discord**, **Telegram**, **Pushover**, **ntfy**, **Gotify**, and **Generic Webhooks** with configurable thresholds, cooldowns, scheduled health digests, and automated CPU/RAM incident forensic snapshots.
+* **Native `.deb` Packaging & 1-Click Self-Update**: Distributed as an APT-ready `.deb` package, PyPI wheel/sdist, and installer script with built-in release checks and 1-click self-update from the UI.
 
 ---
 
@@ -133,9 +140,10 @@ bash .agents/skills/qa-validate/scripts/validate_requirements.sh
 
 ## Upcoming Major Release Roadmap
 
-We are actively expanding Vigil into a complete host administration suite:
+We are actively expanding Vigil with the following upcoming capabilities:
 
-* **Systemd Service Layer Monitoring**: Track failed units (`systemctl --failed`), start/stop/restart daemons, and stream live journald logs in the browser.
-* **Host OS Package & Security Updates**: Inspect upgradable packages (`apt`/`dnf`), detect pending security advisories, and track reboot requirements (`/var/run/reboot-required`).
-* **Interactive Process Explorer**: Real-time `htop`-style process table sorted by CPU and RAM consumption, with search, parent/child process inspection, and safe signal controls (`SIGTERM`/`SIGKILL`).
-* **Hardware & Storage Health**: SMART drive diagnostics and automatic NVMe/SATA temperature alerting.
+* **Centralized Host Log Explorer**: Unified search, severity filtering, and live streaming across `/var/log` and `journald` units from a single log console.
+* **ZFS & Btrfs Storage Pool Support**: Native pool health, scrub status, snapshot management, and vdev/subvolume telemetry alongside existing `mdadm` RAID support.
+* **Maintenance Windows & Alert Silencing**: Scheduled mute rules and one-click snooze controls to suppress expected alerts during planned host reboots or upgrades.
+* **Two-Factor Authentication (TOTP / Passkeys) & OIDC Federation**: Hardware passkey/WebAuthn support, TOTP authenticator apps, and OpenID Connect SSO integration.
+* **Multi-Host Fleet Switcher**: Connect and monitor multiple Vigil nodes from a unified fleet overview and instant host switcher.

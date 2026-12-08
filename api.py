@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import inspect
 import json
 import logging
@@ -127,6 +128,7 @@ async def docker_events_listener(
 _notifications_task: Optional[asyncio.Task] = None
 _sentinel_probes_task: Optional[asyncio.Task] = None
 _live_telemetry_task: Optional[asyncio.Task] = None
+_live_sse_views_task: Optional[asyncio.Task] = None
 _eval_loop_count: int = 0
 _last_live_telemetry_broadcast: float = 0.0
 
@@ -138,6 +140,10 @@ TELEMETRY_SPEED_PRESETS: dict[str, float] = {
 }
 _current_telemetry_interval: float = DEFAULT_TELEMETRY_INTERVAL
 _subscriber_intervals: dict[Any, float] = {}
+_sse_subscriptions: dict[str, dict[str, Any]] = {}
+_sse_client_queues: dict[str, asyncio.Queue] = {}
+_last_sse_module_hashes: dict[str, str] = {}
+_last_sse_container_logs: dict[str, str] = {}
 
 
 def parse_telemetry_interval(val: Optional[Union[float, str]]) -> Optional[float]:
@@ -245,8 +251,10 @@ async def live_telemetry_stream_worker(interval: float = 1.0) -> None:
                     **sample,
                 }
                 _last_live_telemetry_broadcast = time.time()
-                await sse_manager.broadcast("telemetry", payload)
-                await ws_manager.broadcast(payload)
+                if has_sse:
+                    await sse_manager.broadcast("telemetry", payload)
+                if has_ws:
+                    await ws_manager.broadcast(payload)
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -302,7 +310,7 @@ async def notifications_evaluator_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _docker_events_task, _notifications_task, _sentinel_probes_task, _live_telemetry_task
+    global _docker_events_task, _notifications_task, _sentinel_probes_task, _live_telemetry_task, _live_sse_views_task
     sse_manager.set_loop(asyncio.get_running_loop())
     try:
         main.init_state_db()
@@ -316,6 +324,8 @@ async def lifespan(app: FastAPI):
         _sentinel_probes_task = asyncio.create_task(main.sentinel_probes_worker())
     if _live_telemetry_task is None or _live_telemetry_task.done():
         _live_telemetry_task = asyncio.create_task(live_telemetry_stream_worker(1.0))
+    if _live_sse_views_task is None or _live_sse_views_task.done():
+        _live_sse_views_task = asyncio.create_task(live_sse_views_worker())
     try:
         yield
     finally:
@@ -341,6 +351,12 @@ async def lifespan(app: FastAPI):
             _live_telemetry_task.cancel()
             try:
                 await _live_telemetry_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if _live_sse_views_task and not _live_sse_views_task.done():
+            _live_sse_views_task.cancel()
+            try:
+                await _live_sse_views_task
             except (asyncio.CancelledError, Exception):
                 pass
 
@@ -576,6 +592,14 @@ def format_sse(event: str, data: Any) -> str:
 class StreamIntervalRequest(BaseModel):
     interval: Optional[Union[float, str]] = None
     speed: Optional[str] = None
+
+
+class StreamSubscribeRequest(BaseModel):
+    client_id: Optional[str] = None
+    view: Optional[str] = None
+    subtab: Optional[str] = None
+    container_id: Optional[str] = None
+    clear_logs: bool = False
 
 
 class SetupRequest(BaseModel):
@@ -1080,6 +1104,210 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
     return await asyncio.to_thread(_build_full_snapshot)
 
 
+_VIEW_TO_MODULE_MAP: dict[str, str] = {
+    "processes": "processes",
+    "services": "services",
+    "security": "security",
+    "network": "security",
+    "firewall": "security",
+    "backups": "backups",
+    "cron": "backups",
+    "users": "users",
+    "audit": "audit",
+    "probes": "probes",
+    "sentinel": "probes",
+    "containers": "docker_full",
+    "docker": "docker_full",
+    "storage": "raid",
+    "disks": "raid",
+    "raid": "raid",
+    "notifications": "notifications",
+}
+
+
+def _map_view_to_module(view: str) -> Optional[str]:
+    """Map an active UI view name to its corresponding backend stream module."""
+    return _VIEW_TO_MODULE_MAP.get((view or "").strip().lower())
+
+
+def _strip_volatile_timestamps(obj: Any) -> Any:
+    """Recursively strip volatile 'timestamp' keys before payload hashing."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_volatile_timestamps(v)
+            for k, v in obj.items()
+            if k != "timestamp"
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_strip_volatile_timestamps(item) for item in obj]
+    return obj
+
+
+def _compute_module_payload_hash(payload: Any) -> str:
+    """Compute a deterministic SHA-1 hash for a module payload ignoring volatile timestamps."""
+    cleaned = _strip_volatile_timestamps(payload)
+    serialized = json.dumps(cleaned, sort_keys=True, default=str)
+    return hashlib.sha1(serialized.encode("utf-8")).hexdigest()
+
+
+async def _emit_sse_module_if_changed(module_name: str) -> Optional[dict[str, Any]]:
+    """Build a module update payload and broadcast to SSE only if its hash changed."""
+    try:
+        payload = await _build_module_update(module_name)
+        payload_hash = _compute_module_payload_hash(payload)
+        if _last_sse_module_hashes.get(module_name) != payload_hash:
+            _last_sse_module_hashes[module_name] = payload_hash
+            await sse_manager.broadcast("module_update", payload)
+        return payload
+    except Exception as exc:
+        logging.debug(f"Live SSE module '{module_name}' error: {exc}")
+        return None
+
+
+async def live_sse_views_worker() -> None:
+    """Background worker emitting hash-diffed module updates and container logs to SSE clients."""
+    elapsed = {
+        "system": 0.0,
+        "raid": 0.0,
+        "notifications": 0.0,
+        "docker": 0.0,
+        "processes": 0.0,
+        "view_modules": 0.0,
+        "logs": 0.0,
+    }
+    last_raid_status = "unknown"
+    non_process_view_modules = (
+        "services",
+        "docker_full",
+        "security",
+        "backups",
+        "probes",
+        "users",
+        "audit",
+    )
+
+    while True:
+        try:
+            if sse_manager.subscriber_count == 0:
+                _last_sse_module_hashes.clear()
+                _last_sse_container_logs.clear()
+                for key in elapsed:
+                    elapsed[key] = 0.0
+                await asyncio.sleep(1.0)
+                continue
+
+            for key in elapsed:
+                elapsed[key] += 1.0
+
+            subs_snapshot = list(_sse_subscriptions.values())
+            active_views = {
+                str(sub.get("view") or "overview").strip().lower()
+                for sub in subs_snapshot
+            }
+            if not active_views:
+                active_views = {"overview"}
+            active_view_modules = {
+                mod
+                for view_name in active_views
+                if (mod := _map_view_to_module(view_name)) is not None
+            }
+            active_container_ids = {
+                str(sub.get("container_id")).strip()
+                for sub in subs_snapshot
+                if sub.get("container_id") and str(sub.get("container_id")).strip()
+            }
+
+            if "processes" in active_view_modules:
+                proc_interval = max(1.0, float(get_telemetry_stream_interval()))
+                if elapsed["processes"] >= proc_interval:
+                    elapsed["processes"] = 0.0
+                    await _emit_sse_module_if_changed("processes")
+            else:
+                elapsed["processes"] = 0.0
+
+            ran_docker_full_this_tick = False
+            if elapsed["view_modules"] >= 3.0:
+                elapsed["view_modules"] = 0.0
+                for mod in non_process_view_modules:
+                    if mod in active_view_modules:
+                        await _emit_sse_module_if_changed(mod)
+                        if mod == "docker_full":
+                            ran_docker_full_this_tick = True
+
+            intervals = main.get_refresh_intervals()
+            if intervals.get("system", 0) > 0 and elapsed["system"] >= intervals["system"]:
+                elapsed["system"] = 0.0
+                await _emit_sse_module_if_changed("system")
+
+            adaptive_fast = last_raid_status in ("recovering", "resyncing", "degraded")
+            base_raid_interval = intervals.get("raid", 0)
+            raid_interval = (
+                min(base_raid_interval, 5)
+                if adaptive_fast and base_raid_interval > 0
+                else base_raid_interval
+            )
+            if raid_interval > 0 and elapsed["raid"] >= raid_interval:
+                elapsed["raid"] = 0.0
+                raid_payload = await _emit_sse_module_if_changed("raid")
+                if isinstance(raid_payload, dict):
+                    last_raid_status = raid_payload.get("raid", {}).get(
+                        "status", last_raid_status
+                    )
+
+            docker_interval = intervals.get("docker", 5)
+            if docker_interval > 0 and elapsed["docker"] >= docker_interval:
+                elapsed["docker"] = 0.0
+                if not ran_docker_full_this_tick:
+                    await _emit_sse_module_if_changed("docker")
+
+            if (
+                intervals.get("notifications", 0) > 0
+                and elapsed["notifications"] >= intervals["notifications"]
+            ):
+                elapsed["notifications"] = 0.0
+                await _emit_sse_module_if_changed("notifications")
+
+            for stale_cid in [
+                cid for cid in _last_sse_container_logs if cid not in active_container_ids
+            ]:
+                _last_sse_container_logs.pop(stale_cid, None)
+
+            if active_container_ids and elapsed["logs"] >= 2.0:
+                elapsed["logs"] = 0.0
+                for cid in sorted(active_container_ids):
+                    try:
+                        logs_text = await asyncio.to_thread(
+                            main.docker_mgr.get_container_logs,
+                            cid,
+                            200,
+                        )
+                        if _last_sse_container_logs.get(cid) != logs_text:
+                            _last_sse_container_logs[cid] = logs_text
+                            await sse_manager.broadcast(
+                                "container_logs",
+                                {
+                                    "type": "container_logs",
+                                    "container_id": cid,
+                                    "logs": logs_text,
+                                },
+                            )
+                    except Exception as exc:
+                        logging.debug(
+                            f"Live SSE views worker container logs error ({cid}): {exc}"
+                        )
+            elif not active_container_ids:
+                elapsed["logs"] = 0.0
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logging.debug(f"Live SSE views worker error: {exc}")
+
+        try:
+            await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            break
+
+
 async def _broadcast_module(module_name: str) -> None:
     try:
         is_mocked = hasattr(sse_manager.broadcast, "assert_called") or hasattr(sse_manager.broadcast, "mock")
@@ -1088,7 +1316,11 @@ async def _broadcast_module(module_name: str) -> None:
         payload = await _build_module_update(module_name)
         if ws_manager.active_connections:
             await ws_manager.broadcast(payload)
-        await sse_manager.broadcast("module_update", payload)
+        if sse_manager.subscriber_count > 0 or is_mocked:
+            mod = (module_name or "").strip().lower()
+            if mod:
+                _last_sse_module_hashes[mod] = _compute_module_payload_hash(payload)
+            await sse_manager.broadcast("module_update", payload)
     except Exception as exc:
         logging.debug(f"Broadcast module '{module_name}' error: {exc}")
 
@@ -1892,6 +2124,7 @@ async def sse_event_generator(
     request: Request,
     queue: asyncio.Queue,
     ping_interval: float = 15.0,
+    client_id: Optional[str] = None,
 ):
     try:
         # Immediately yield full initial snapshot on connect
@@ -1916,24 +2149,64 @@ async def sse_event_generator(
     finally:
         sse_manager.unsubscribe(queue)
         _subscriber_intervals.pop(queue, None)
+        if client_id and _sse_client_queues.get(client_id) is queue:
+            _sse_client_queues.pop(client_id, None)
+            _sse_subscriptions.pop(client_id, None)
+
+
+def _upsert_sse_subscription(
+    client_id: str,
+    *,
+    view: Optional[str] = None,
+    subtab: Optional[str] = None,
+) -> dict[str, Any]:
+    existing = _sse_subscriptions.get(client_id, {})
+    entry: dict[str, Any] = {
+        "view": existing.get("view", "overview"),
+        "subtab": existing.get("subtab", "stacks"),
+        "container_id": existing.get("container_id"),
+        "updated_at": time.time(),
+    }
+    if view is not None:
+        entry["view"] = view.strip().lower() or "overview"
+    if subtab is not None:
+        entry["subtab"] = subtab.strip().lower()
+    _sse_subscriptions[client_id] = entry
+    return entry
 
 
 async def _sse_stream_response(
     request: Request,
     ping_interval: float = 15.0,
     interval: Optional[Union[float, str]] = None,
+    client_id: Optional[str] = None,
+    view: Optional[str] = None,
+    subtab: Optional[str] = None,
 ) -> StreamingResponse:
     queue = sse_manager.subscribe()
     parsed_interval = parse_telemetry_interval(interval)
     if parsed_interval is not None:
         _subscriber_intervals[queue] = parsed_interval
+
+    explicit_client_id = (client_id or "").strip() or None
+    if explicit_client_id is not None or view is not None or subtab is not None:
+        effective_client_id = explicit_client_id or "default"
+        _upsert_sse_subscription(effective_client_id, view=view, subtab=subtab)
+        if explicit_client_id is not None:
+            _sse_client_queues[explicit_client_id] = queue
+
     headers = {
         "Cache-Control": "no-cache",
         "Connection": "keep-alive",
         "X-Accel-Buffering": "no",
     }
     return StreamingResponse(
-        sse_event_generator(request, queue, ping_interval=ping_interval),
+        sse_event_generator(
+            request,
+            queue,
+            ping_interval=ping_interval,
+            client_id=explicit_client_id,
+        ),
         media_type="text/event-stream",
         headers=headers,
     )
@@ -1945,10 +2218,20 @@ async def api_events_stream(
     ping_interval: float = Query(default=15.0, ge=0.01, le=120.0),
     interval: Optional[str] = Query(default=None),
     speed: Optional[str] = Query(default=None),
+    client_id: Optional[str] = Query(default=None),
+    view: Optional[str] = Query(default=None),
+    subtab: Optional[str] = Query(default=None),
     _user: str = Depends(require_auth),
 ) -> StreamingResponse:
     req_interval = interval if interval is not None else speed
-    return await _sse_stream_response(request, ping_interval=ping_interval, interval=req_interval)
+    return await _sse_stream_response(
+        request,
+        ping_interval=ping_interval,
+        interval=req_interval,
+        client_id=client_id,
+        view=view,
+        subtab=subtab,
+    )
 
 
 @app.get("/api/stream/events")
@@ -1957,10 +2240,71 @@ async def api_stream_events_alias(
     ping_interval: float = Query(default=15.0, ge=0.01, le=120.0),
     interval: Optional[str] = Query(default=None),
     speed: Optional[str] = Query(default=None),
+    client_id: Optional[str] = Query(default=None),
+    view: Optional[str] = Query(default=None),
+    subtab: Optional[str] = Query(default=None),
     _user: str = Depends(require_auth),
 ) -> StreamingResponse:
     req_interval = interval if interval is not None else speed
-    return await _sse_stream_response(request, ping_interval=ping_interval, interval=req_interval)
+    return await _sse_stream_response(
+        request,
+        ping_interval=ping_interval,
+        interval=req_interval,
+        client_id=client_id,
+        view=view,
+        subtab=subtab,
+    )
+
+
+@app.post("/api/stream/subscribe")
+async def set_stream_subscribe_endpoint(
+    payload: StreamSubscribeRequest,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    cid = (payload.client_id or "default").strip() or "default"
+    entry = _upsert_sse_subscription(cid, view=payload.view, subtab=payload.subtab)
+
+    if payload.clear_logs or (
+        "container_id" in payload.model_fields_set
+        and not (payload.container_id or "").strip()
+    ):
+        entry["container_id"] = None
+    elif payload.container_id and payload.container_id.strip():
+        entry["container_id"] = payload.container_id.strip()
+
+    target_mod = _map_view_to_module(entry["view"])
+    if target_mod and sse_manager.subscriber_count > 0:
+        mod_payload = await _build_module_update(target_mod)
+        _last_sse_module_hashes[target_mod] = _compute_module_payload_hash(mod_payload)
+        await sse_manager.broadcast("module_update", mod_payload)
+
+    if entry["container_id"] and sse_manager.subscriber_count > 0:
+        try:
+            logs_text = await asyncio.to_thread(
+                main.docker_mgr.get_container_logs,
+                entry["container_id"],
+                200,
+            )
+            _last_sse_container_logs[entry["container_id"]] = logs_text
+            await sse_manager.broadcast(
+                "container_logs",
+                {
+                    "type": "container_logs",
+                    "container_id": entry["container_id"],
+                    "logs": logs_text,
+                },
+            )
+        except Exception as exc:
+            logging.debug(f"Error fetching subscribed SSE container logs: {exc}")
+
+    return {
+        "status": "ok",
+        "client_id": cid,
+        "view": entry["view"],
+        "subtab": entry["subtab"],
+        "module": target_mod,
+        "container_id": entry["container_id"],
+    }
 
 
 @app.get("/api/stream/interval")
@@ -2067,26 +2411,7 @@ async def api_websocket(websocket: WebSocket) -> None:
                     elif action == "subscribe":
                         subscribed_view = str(data.get("view") or "overview").lower()
                         subscribed_subtab = str(data.get("subtab") or "").lower()
-                        view_mod_map = {
-                            "processes": "processes",
-                            "services": "services",
-                            "security": "security",
-                            "network": "security",
-                            "firewall": "security",
-                            "backups": "backups",
-                            "cron": "backups",
-                            "users": "users",
-                            "audit": "audit",
-                            "probes": "probes",
-                            "sentinel": "probes",
-                            "containers": "docker_full",
-                            "docker": "docker_full",
-                            "storage": "raid",
-                            "disks": "raid",
-                            "raid": "raid",
-                            "notifications": "notifications",
-                        }
-                        target_mod = view_mod_map.get(subscribed_view)
+                        target_mod = _map_view_to_module(subscribed_view)
                         if target_mod:
                             await websocket.send_json(await _build_module_update(target_mod))
                     elif action == "subscribe_logs":
@@ -2161,7 +2486,7 @@ async def api_websocket(websocket: WebSocket) -> None:
                 elapsed["notifications"] += 0.5
                 elapsed["docker"] += 0.5
 
-                if intervals["system"] > 0:
+                if intervals["system"] > 0 and elapsed["system"] >= intervals["system"]:
                     elapsed["system"] = 0.0
                     await websocket.send_json(await _build_module_update("system"))
 

@@ -21,6 +21,9 @@ let sseConnected = false;
 let sseRetryCount = 0;
 let sseHasDisconnected = false;
 let sseReconnectTimerId = null;
+const sseClientId = "vigil_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+let lastSentSseSubscriptionKey = "";
+let backgroundWarmupTimerId = null;
 const SSE_ADAPTIVE_POLL_INTERVAL_MS = 60000;
 let localTickerTimerId = null;
 let currentBootTime = null;
@@ -372,6 +375,14 @@ let lastStacksRenderKey = "";
 let lastDockerUpdatesRenderKey = "";
 let lastSystemNetSample = null;
 
+const liveSliceUpdatedAt = {};
+
+function isLiveSliceFresh(slice, maxAgeMs = 5000) {
+  if (!sseConnected) return false;
+  const ts = liveSliceUpdatedAt[slice];
+  return typeof ts === "number" && Date.now() - ts < maxAgeMs;
+}
+
 /**
  * Global Reactive Live Store with Pub/Sub (VigilLiveStore)
  */
@@ -383,6 +394,15 @@ const VigilLiveStore = (function () {
     raid: null,
     notifications: null,
     probes: null,
+    services: null,
+    processes: null,
+    users: null,
+    groups: null,
+    audit: null,
+    security: null,
+    packages: null,
+    backups: null,
+    cron: null,
     connection: "disconnected",
   };
   const listeners = new Map(); // slice -> Set<Function>
@@ -414,6 +434,9 @@ const VigilLiveStore = (function () {
 
   function dispatch(slice, data) {
     if (!slice) return;
+    if (slice !== "connection") {
+      liveSliceUpdatedAt[slice] = Date.now();
+    }
     state[slice] = data;
     const directListeners = listeners.get(slice);
     if (directListeners) {
@@ -872,6 +895,231 @@ function setBadgeIfChanged(badgeEl, textEl, stateClass, text) {
   }
   const target = textEl || badgeEl;
   setTextIfChanged(target, text);
+}
+
+let _nativeTableDomPatchingSupported = null;
+function canUseNativeTableDomPatching() {
+  if (_nativeTableDomPatchingSupported !== null) {
+    return _nativeTableDomPatchingSupported;
+  }
+  try {
+    if (typeof document === "undefined" || typeof document.createElement !== "function") {
+      _nativeTableDomPatchingSupported = false;
+      return false;
+    }
+    const probe = document.createElement("tbody");
+    if (!probe) {
+      _nativeTableDomPatchingSupported = false;
+      return false;
+    }
+    probe.innerHTML = '<tr data-row-key="probe"><td>1</td></tr>';
+    const firstChild = probe.children && probe.children[0];
+    const ok = Boolean(
+      firstChild &&
+        typeof firstChild.getAttribute === "function" &&
+        firstChild.getAttribute("data-row-key") === "probe" &&
+        typeof firstChild.cloneNode === "function"
+    );
+    _nativeTableDomPatchingSupported = ok;
+    return ok;
+  } catch {
+    _nativeTableDomPatchingSupported = false;
+    return false;
+  }
+}
+
+function syncElementAttributes(targetEl, sourceEl) {
+  if (!targetEl || !sourceEl || !sourceEl.attributes || !targetEl.attributes) return;
+  const srcAttrs = sourceEl.attributes;
+  const tgtAttrs = targetEl.attributes;
+  for (let i = tgtAttrs.length - 1; i >= 0; i--) {
+    const name = tgtAttrs[i].name;
+    if (!sourceEl.hasAttribute(name)) {
+      targetEl.removeAttribute(name);
+    }
+  }
+  for (let i = 0; i < srcAttrs.length; i++) {
+    const { name, value } = srcAttrs[i];
+    if (targetEl.getAttribute(name) !== value) {
+      targetEl.setAttribute(name, value);
+    }
+  }
+}
+
+function patchKeyedElementContent(existingEl, nextEl) {
+  if (!existingEl || !nextEl) return;
+  syncElementAttributes(existingEl, nextEl);
+  if (existingEl.innerHTML === nextEl.innerHTML) return;
+
+  const hasInteractive =
+    (typeof existingEl.querySelector === "function" &&
+      existingEl.querySelector("button, input, select, textarea, a")) ||
+    (typeof nextEl.querySelector === "function" &&
+      nextEl.querySelector("button, input, select, textarea, a"));
+
+  if (!hasInteractive) {
+    if (existingEl.children.length === 0 && nextEl.children.length === 0) {
+      if (existingEl.textContent !== nextEl.textContent) {
+        existingEl.textContent = nextEl.textContent;
+      }
+      return;
+    }
+    if (
+      existingEl.childNodes &&
+      nextEl.childNodes &&
+      existingEl.childNodes.length === nextEl.childNodes.length
+    ) {
+      let structureMatches = true;
+      for (let i = 0; i < nextEl.childNodes.length; i++) {
+        const a = existingEl.childNodes[i];
+        const b = nextEl.childNodes[i];
+        if (a.nodeType !== b.nodeType || (a.nodeType === 1 && a.tagName !== b.tagName)) {
+          structureMatches = false;
+          break;
+        }
+      }
+      if (structureMatches) {
+        for (let i = 0; i < nextEl.childNodes.length; i++) {
+          const a = existingEl.childNodes[i];
+          const b = nextEl.childNodes[i];
+          if (b.nodeType === 3) {
+            if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue;
+          } else if (b.nodeType === 1) {
+            patchKeyedElementContent(a, b);
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  existingEl.innerHTML = nextEl.innerHTML;
+}
+
+function patchKeyedRow(existingRow, nextRow) {
+  syncElementAttributes(existingRow, nextRow);
+  const existingCells = existingRow.children;
+  const nextCells = nextRow.children;
+  if (!existingCells || !nextCells || existingCells.length !== nextCells.length) {
+    if (existingRow.innerHTML !== nextRow.innerHTML) {
+      existingRow.innerHTML = nextRow.innerHTML;
+    }
+    return;
+  }
+  for (let i = 0; i < nextCells.length; i++) {
+    if (existingCells[i].tagName !== nextCells[i].tagName) {
+      if (existingRow.innerHTML !== nextRow.innerHTML) {
+        existingRow.innerHTML = nextRow.innerHTML;
+      }
+      return;
+    }
+  }
+  for (let i = 0; i < nextCells.length; i++) {
+    patchKeyedElementContent(existingCells[i], nextCells[i]);
+  }
+}
+
+/**
+ * Reconcile a <tbody> (or keyed container) in place using `data-row-key` attributes
+ * so surviving DOM nodes, hover states, and button references are preserved across live updates.
+ */
+function reconcileKeyedTbody(tbody, htmlString) {
+  if (!tbody) return;
+  if (tbody.querySelector?.(".actions-dropdown-menu.show")) {
+    return;
+  }
+  if (
+    typeof document !== "undefined" &&
+    document.activeElement &&
+    typeof tbody.contains === "function" &&
+    tbody.contains(document.activeElement) &&
+    ["INPUT", "SELECT", "TEXTAREA"].includes(String(document.activeElement.tagName || "").toUpperCase())
+  ) {
+    return;
+  }
+
+  if (!canUseNativeTableDomPatching()) {
+    if (tbody.innerHTML !== htmlString) {
+      tbody.innerHTML = htmlString;
+    }
+    return;
+  }
+
+  const isTableBody = String(tbody.tagName || "").toUpperCase() === "TBODY";
+  const parser = document.createElement(isTableBody ? "tbody" : "div");
+  parser.innerHTML = htmlString;
+  const nextRows = Array.from(parser.children);
+
+  if (nextRows.length === 0) {
+    if (tbody.children.length > 0 || tbody.innerHTML !== "") {
+      tbody.innerHTML = "";
+    }
+    return;
+  }
+
+  const nextKeys = new Set();
+  let allKeyedUnique = true;
+  for (let i = 0; i < nextRows.length; i++) {
+    const key = nextRows[i].getAttribute("data-row-key");
+    if (!key || nextKeys.has(key)) {
+      allKeyedUnique = false;
+      break;
+    }
+    nextKeys.add(key);
+  }
+
+  if (!allKeyedUnique) {
+    if (tbody.innerHTML !== parser.innerHTML) {
+      tbody.innerHTML = htmlString;
+    }
+    return;
+  }
+
+  const existingByKey = new Map();
+  const staleRows = [];
+  for (let i = 0; i < tbody.children.length; i++) {
+    const row = tbody.children[i];
+    const key = row.getAttribute("data-row-key");
+    if (key && nextKeys.has(key) && !existingByKey.has(key)) {
+      existingByKey.set(key, row);
+    } else {
+      staleRows.push(row);
+    }
+  }
+  for (let i = 0; i < staleRows.length; i++) {
+    tbody.removeChild(staleRows[i]);
+  }
+
+  for (let i = 0; i < nextRows.length; i++) {
+    const newRow = nextRows[i];
+    const key = newRow.getAttribute("data-row-key");
+    let targetRow = existingByKey.get(key);
+    if (targetRow) {
+      if (isTableBody && targetRow.tagName === "TR" && newRow.tagName === "TR") {
+        patchKeyedRow(targetRow, newRow);
+      } else {
+        patchKeyedElementContent(targetRow, newRow);
+      }
+    } else {
+      targetRow = newRow;
+    }
+    const refNode = tbody.children[i] || null;
+    if (targetRow !== refNode) {
+      tbody.insertBefore(targetRow, refNode);
+    }
+  }
+}
+
+function syncDockerLiveStore(partial = {}) {
+  if (typeof VigilLiveStore === "undefined") return;
+  const prev = VigilLiveStore.getState("docker");
+  const base = prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {};
+  VigilLiveStore.dispatch("docker", {
+    ...base,
+    ...partial,
+    containers: partial.containers !== undefined ? partial.containers : cachedDockerContainers,
+    stacks: partial.stacks !== undefined ? partial.stacks : cachedDockerStacks,
+  });
 }
 
 /**
@@ -4258,6 +4506,7 @@ function closeSSEStream() {
     sseSource = null;
   }
   sseConnected = false;
+  lastSentSseSubscriptionKey = "";
   if (typeof VigilLiveStore !== "undefined") {
     VigilLiveStore.dispatch("connection", "disconnected");
   }
@@ -4832,34 +5081,210 @@ function handleSSEDockerEvent(data) {
 }
 
 /**
- * Handle SSE module update event.
+ * Handle SSE module update event (mirrors WebSocket module_update handling across all views).
  */
 function handleSSEModuleUpdate(data) {
   if (!data || typeof data !== "object") return;
   const mod = data.module;
-  if (mod === "raid" || data.raid) {
-    if (data.raid) renderRaidDetails(data.raid);
+
+  if (data.system || mod === "system") {
+    const sysPayload = data.system || data;
+    if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("system", sysPayload);
+    if (data.system || data.cpu_percent !== undefined) {
+      renderSystemMetrics(data.system || data);
+    }
+    setModuleLastUpdated("system");
+  }
+
+  if (data.raid || mod === "raid") {
+    const raidPayload = data.raid || data;
+    if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("raid", raidPayload);
+    if (data.raid || mod === "raid") {
+      renderRaidDetails(data.raid || data);
+    }
     setModuleLastUpdated("raid");
     const isAdaptive =
       Boolean(data.adaptive_fast) ||
-      (data.raid &&
+      (raidPayload &&
         ["recovering", "resyncing", "degraded"].includes(
-          String(data.raid.status || "").toLowerCase()
+          String(raidPayload.status || "").toLowerCase()
         ));
     updateRaidAdaptiveBadge(isAdaptive);
   }
-  if (mod === "system" || data.system) {
-    if (data.system) renderSystemMetrics(data.system);
-    setModuleLastUpdated("system");
-  }
-  if (mod === "docker" || mod === "containers" || data.docker) {
-    if (data.docker) renderDockerStatus(data.docker);
-    setModuleLastUpdated("docker");
-  }
-  if (mod === "notifications" || data.history || data.notification_state) {
-    if (data.history) renderNotificationHistory(data.history);
-    if (data.notification_state) renderWeeklyNotificationState(data.notification_state);
+
+  if ("notification_state" in data || data.history || mod === "notifications") {
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("notifications", data.history || data);
+    }
+    if ("notification_state" in data) {
+      renderWeeklyNotificationState(data.notification_state ?? null);
+    }
+    if (data.history) {
+      renderNotificationHistory(data.history);
+    }
     setModuleLastUpdated("notifications");
+  }
+
+  if (data.version || data.version_info || mod === "version_info") {
+    const verPayload = data.version_info || data.version || data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("version_info", verPayload);
+    }
+    updateVersionBadge(verPayload);
+  }
+
+  if (data.docker || mod === "docker" || mod === "containers") {
+    if (data.event || data.action) {
+      handleDockerEvent(data);
+    }
+    const dockerStatus = data.docker || data;
+    renderDockerStatus(dockerStatus);
+    setModuleLastUpdated("docker");
+    if (Array.isArray(data.containers)) {
+      cachedDockerContainers = data.containers;
+      renderDockerContainers(null, data.containers);
+    }
+    if (Array.isArray(data.stacks)) {
+      cachedDockerStacks = data.stacks;
+      renderDockerStacks(data.stacks);
+    }
+    if (typeof syncDockerLiveStore === "function") {
+      syncDockerLiveStore({
+        ...(dockerStatus && typeof dockerStatus === "object" ? dockerStatus : {}),
+        ...(Array.isArray(data.containers) ? { containers: data.containers } : {}),
+        ...(Array.isArray(data.stacks) ? { stacks: data.stacks } : {}),
+      });
+    } else if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("docker", dockerStatus);
+    }
+    if (
+      currentViewTab === "containers" &&
+      !Array.isArray(data.containers) &&
+      !Array.isArray(data.stacks)
+    ) {
+      throttledRefreshDockerSubtab(currentDockerSubtab);
+    }
+  }
+
+  if (data.services || mod === "services") {
+    const svcPayload = Array.isArray(data.services)
+      ? { services: data.services, summary: data.summary }
+      : (data.services || data);
+    cachedServicesData = svcPayload;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("services", svcPayload);
+    }
+    renderSystemServices(svcPayload);
+  }
+
+  if (data.processes || mod === "processes") {
+    const procPayload = Array.isArray(data.processes)
+      ? { processes: data.processes, summary: data.summary }
+      : (data.processes || data);
+    cachedProcessesData = procPayload;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("processes", procPayload);
+    }
+    renderProcesses(procPayload);
+  }
+
+  if (data.users || mod === "users") {
+    const usersPayload = Array.isArray(data.users)
+      ? { users: data.users, summary: data.summary }
+      : (data.users || data);
+    cachedUsersData = usersPayload;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("users", usersPayload);
+    }
+    renderSystemUsers(usersPayload);
+    if (data.groups) {
+      const groupsPayload = Array.isArray(data.groups)
+        ? { groups: data.groups, summary: data.groups_summary || data.summary }
+        : data.groups;
+      cachedGroupsData = groupsPayload;
+      if (typeof VigilLiveStore !== "undefined") {
+        VigilLiveStore.dispatch("groups", groupsPayload);
+      }
+      renderSystemGroups(groupsPayload);
+    }
+  }
+
+  if (mod === "audit" || data.logs) {
+    cachedAuditData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("audit", data);
+    }
+    if (data.logs) {
+      renderAuditLogs(data);
+    }
+  }
+
+  if (data.security || mod === "security") {
+    const sec = data.security || data;
+    const portsPayload = Array.isArray(sec.ports)
+      ? { ports: sec.ports, summary: sec.summary }
+      : (sec.ports || sec);
+    const fwPayload = sec.firewall || sec;
+    cachedSecurityPortsData = portsPayload;
+    cachedSecurityFirewallData = fwPayload;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("security", sec);
+    }
+    renderNetworkSecurity(portsPayload, fwPayload);
+    if (sec.ssh || sec.ssh_security) {
+      cachedSecuritySshData = sec.ssh || sec.ssh_security;
+      renderSshSecurity(cachedSecuritySshData);
+    }
+  }
+
+  if (data.backups || data.cron_jobs || data.cron_runs || mod === "backups") {
+    if (data.backups) {
+      cachedBackupsData = data.backups;
+      if (typeof VigilLiveStore !== "undefined") {
+        VigilLiveStore.dispatch("backups", data.backups);
+      }
+      renderBackups(data.backups);
+    }
+    if (data.cron_jobs || data.cron_runs) {
+      const cronPayload = Array.isArray(data.cron_jobs)
+        ? {
+            jobs: data.cron_jobs,
+            recent_runs: data.cron_runs || cachedCronData?.recent_runs || [],
+            supported_task_types: cachedCronData?.supported_task_types || [],
+          }
+        : data.cron_jobs && typeof data.cron_jobs === "object"
+          ? {
+              ...data.cron_jobs,
+              recent_runs: data.cron_runs || data.cron_jobs.recent_runs || [],
+            }
+          : {
+              ...(cachedCronData || {}),
+              recent_runs: data.cron_runs || [],
+            };
+      cachedCronData = cronPayload;
+      if (typeof VigilLiveStore !== "undefined") {
+        VigilLiveStore.dispatch("cron", cronPayload);
+      }
+      renderCronJobs(cronPayload);
+    }
+    if (typeof updateBackupsNavBadge === "function") {
+      updateBackupsNavBadge();
+    }
+  }
+
+  if (data.probes || mod === "probes" || data.type === "probe_update") {
+    if (data.probes) {
+      const probesPayload = Array.isArray(data.probes)
+        ? { probes: data.probes }
+        : data.probes;
+      cachedProbesData = probesPayload;
+      if (typeof VigilLiveStore !== "undefined") {
+        VigilLiveStore.dispatch("probes", probesPayload);
+      }
+      renderProbes(probesPayload);
+    } else if (typeof fetchProbes === "function") {
+      fetchProbes();
+    }
   }
 }
 
@@ -4877,6 +5302,50 @@ function handleSSENotification(data) {
     drawerBadge.classList.remove("hidden");
   }
   setModuleLastUpdated("notifications");
+}
+
+/**
+ * Push active view, subtab, and container log subscriptions for the active SSE stream.
+ */
+async function postSseSubscription({
+  view = currentViewTab || "overview",
+  subtab = currentDockerSubtab || "stacks",
+  container_id = activeLogContainerId || null,
+  clear_logs = false,
+} = {}) {
+  if (!isAuthenticated || typeof apiFetch !== "function") return;
+  const normView = view || "overview";
+  const normSubtab = subtab || "stacks";
+  const normCid = container_id || "";
+  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}`;
+  if (lastSentSseSubscriptionKey === subKey) return;
+  lastSentSseSubscriptionKey = subKey;
+  try {
+    await apiFetch("/api/stream/subscribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: sseClientId,
+        view: normView,
+        subtab: normSubtab,
+        container_id: container_id || null,
+        clear_logs: Boolean(clear_logs),
+      }),
+    });
+  } catch (err) {
+    lastSentSseSubscriptionKey = "";
+    console.debug("postSseSubscription error:", err);
+  }
+}
+
+function syncLiveStreamSubscription() {
+  lastSentSseSubscriptionKey = "";
+  postSseSubscription({
+    view: currentViewTab || "overview",
+    subtab: currentDockerSubtab || "stacks",
+    container_id: activeLogContainerId || null,
+    clear_logs: !activeLogContainerId,
+  });
 }
 
 /**
@@ -4900,6 +5369,9 @@ function initSSEStream() {
   if (currentTaskMgrSpeed && currentTaskMgrSpeed !== "paused") {
     params.push(`interval=${encodeURIComponent(currentTaskMgrSpeed)}`);
   }
+  params.push(`client_id=${encodeURIComponent(sseClientId)}`);
+  params.push(`view=${encodeURIComponent(currentViewTab || "overview")}`);
+  params.push(`subtab=${encodeURIComponent(currentDockerSubtab || "stacks")}`);
   const query = params.length > 0 ? `?${params.join("&")}` : "";
   const sseUrl = `/api/events${query}`;
 
@@ -4923,6 +5395,7 @@ function initSSEStream() {
     }
     updateConnectionIndicator("live");
     adjustAdaptivePolling(true);
+    syncLiveStreamSubscription();
     if (wasReconnect && isAuthenticated && typeof fetchPrivilegeStatus === "function") {
       fetchPrivilegeStatus({ reason: "reconnect" });
     }
@@ -4975,7 +5448,9 @@ function initSSEStream() {
     try {
       const data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
       if (!data || typeof data !== "object") return;
-      if (typeof VigilLiveStore !== "undefined") {
+      if (typeof syncDockerLiveStore === "function" && data.docker) {
+        syncDockerLiveStore(data.docker);
+      } else if (typeof VigilLiveStore !== "undefined") {
         VigilLiveStore.dispatch("docker", data.docker || data);
       }
       handleSSEDockerEvent(data);
@@ -4988,16 +5463,36 @@ function initSSEStream() {
     try {
       const data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
       if (!data || typeof data !== "object") return;
-      if (typeof VigilLiveStore !== "undefined") {
-        if (data.module) VigilLiveStore.dispatch(data.module, data);
-        if (data.module === "raid" || data.raid) VigilLiveStore.dispatch("raid", data.raid || data);
-        if (data.module === "system" || data.system) VigilLiveStore.dispatch("system", data.system || data);
-        if (data.module === "docker" || data.module === "containers" || data.docker) VigilLiveStore.dispatch("docker", data.docker || data);
-        if (data.module === "notifications" || data.history) VigilLiveStore.dispatch("notifications", data.history || data);
+      if (typeof VigilLiveStore !== "undefined" && data.module) {
+        VigilLiveStore.dispatch(data.module, data);
       }
       handleSSEModuleUpdate(data);
     } catch (err) {
       console.warn("Failed to parse SSE module_update payload:", err);
+    }
+  });
+
+  sseSource.addEventListener("container_logs", (e) => {
+    try {
+      const data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
+      if (!data || typeof data !== "object") return;
+      if (activeLogContainerId && data.container_id === activeLogContainerId) {
+        const viewer = document.getElementById("container-logs-viewer");
+        if (viewer) {
+          const isScrolledToBottom =
+            viewer.scrollHeight - viewer.clientHeight <= viewer.scrollTop + 50;
+          viewer.textContent = data.logs || "No logs available.";
+          if (isScrolledToBottom) {
+            viewer.scrollTop = viewer.scrollHeight;
+          }
+        }
+        if (logsTimerId) {
+          clearInterval(logsTimerId);
+          logsTimerId = null;
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to parse SSE container_logs payload:", err);
     }
   });
 
@@ -5393,7 +5888,7 @@ function handleDockerEvent(msg) {
 }
 
 /**
- * Send active view & subtab subscription to backend WebSocket multiplexer.
+ * Send active view & subtab subscription to backend live stream (WebSocket fallback or SSE REST subscription).
  */
 function sendWsSubscription(view = currentViewTab, subtab = currentDockerSubtab) {
   if (
@@ -5412,11 +5907,18 @@ function sendWsSubscription(view = currentViewTab, subtab = currentDockerSubtab)
     } catch (err) {
       console.debug("sendWsSubscription error:", err);
     }
+  } else if (sseConnected && isAuthenticated) {
+    postSseSubscription({
+      view: view || "overview",
+      subtab: subtab || "stacks",
+      container_id: activeLogContainerId || null,
+      clear_logs: !activeLogContainerId,
+    });
   }
 }
 
 /**
- * Subscribe or unsubscribe live container log streaming over WebSocket.
+ * Subscribe or unsubscribe live container log streaming over WebSocket or SSE.
  */
 function sendWsLogSubscription(containerId) {
   if (
@@ -5434,6 +5936,13 @@ function sendWsLogSubscription(containerId) {
     } catch (err) {
       console.debug("sendWsLogSubscription error:", err);
     }
+  } else if (sseConnected && isAuthenticated) {
+    postSseSubscription({
+      view: currentViewTab || "overview",
+      subtab: currentDockerSubtab || "stacks",
+      container_id: containerId || null,
+      clear_logs: !containerId,
+    });
   }
 }
 
@@ -5504,141 +6013,7 @@ function handleWebSocketMessage(rawData) {
     if (typeof VigilLiveStore !== "undefined" && msg.module) {
       VigilLiveStore.dispatch(msg.module, msg);
     }
-    if (msg.system || msg.module === "system") {
-      if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("system", msg.system || msg);
-      renderSystemMetrics(msg.system);
-      setModuleLastUpdated("system");
-    }
-    if (msg.raid || msg.module === "raid") {
-      if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("raid", msg.raid || msg);
-      renderRaidDetails(msg.raid);
-      setModuleLastUpdated("raid");
-      const isAdaptive =
-        Boolean(msg.adaptive_fast) ||
-        (msg.raid &&
-          ["recovering", "resyncing", "degraded"].includes(
-            String(msg.raid.status || "").toLowerCase()
-          ));
-      updateRaidAdaptiveBadge(isAdaptive);
-    }
-    if (
-      "notification_state" in msg ||
-      msg.history ||
-      msg.module === "notifications"
-    ) {
-      if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("notifications", msg.history || msg);
-      if ("notification_state" in msg) {
-        renderWeeklyNotificationState(msg.notification_state ?? null);
-      }
-      if (msg.history) {
-        renderNotificationHistory(msg.history);
-      }
-      setModuleLastUpdated("notifications");
-    }
-    if (msg.version || msg.version_info) {
-      updateVersionBadge(msg.version_info || msg.version);
-    }
-    if (msg.docker || msg.module === "docker" || msg.module === "containers") {
-      if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("docker", msg.docker || msg);
-      if (msg.event || msg.action) {
-        handleDockerEvent(msg);
-      }
-      renderDockerStatus(msg.docker || msg);
-      setModuleLastUpdated("docker");
-      if (Array.isArray(msg.containers)) {
-        cachedDockerContainers = msg.containers;
-        renderDockerContainers(null, msg.containers);
-      }
-      if (Array.isArray(msg.stacks)) {
-        cachedDockerStacks = msg.stacks;
-        renderDockerStacks(msg.stacks);
-      }
-      if (
-        currentViewTab === "containers" &&
-        !Array.isArray(msg.containers) &&
-        !Array.isArray(msg.stacks)
-      ) {
-        throttledRefreshDockerSubtab(currentDockerSubtab);
-      }
-    }
-    if (msg.services || msg.module === "services") {
-      const svcPayload = Array.isArray(msg.services) ? msg : (msg.services || msg);
-      cachedServicesData = svcPayload;
-      renderSystemServices(msg.services || msg);
-    }
-    if (msg.processes || msg.module === "processes") {
-      const procPayload = Array.isArray(msg.processes) ? msg : (msg.processes || msg);
-      cachedProcessesData = procPayload;
-      renderProcesses(msg.processes || msg);
-    }
-    if (msg.users || msg.module === "users") {
-      const usersPayload = Array.isArray(msg.users) ? msg : (msg.users || msg);
-      cachedUsersData = usersPayload;
-      renderSystemUsers(usersPayload);
-      if (msg.groups) {
-        const groupsPayload = Array.isArray(msg.groups)
-          ? { groups: msg.groups, summary: msg.groups_summary || msg.summary }
-          : msg.groups;
-        cachedGroupsData = groupsPayload;
-        renderSystemGroups(groupsPayload);
-      }
-    }
-    if (msg.module === "audit" && msg.logs) {
-      renderAuditLogs(msg);
-    }
-    if (msg.security || msg.module === "security") {
-      const sec = msg.security || msg;
-      const portsPayload = Array.isArray(sec.ports)
-        ? { ports: sec.ports, summary: sec.summary }
-        : (sec.ports || sec);
-      const fwPayload = sec.firewall || sec;
-      cachedSecurityPortsData = portsPayload;
-      cachedSecurityFirewallData = fwPayload;
-      renderNetworkSecurity(portsPayload, fwPayload);
-      if (sec.ssh || sec.ssh_security) {
-        cachedSecuritySshData = sec.ssh || sec.ssh_security;
-        renderSshSecurity(sec.ssh || sec.ssh_security);
-      }
-    }
-    if (msg.backups || msg.cron_jobs || msg.module === "backups") {
-      if (msg.backups) {
-        cachedBackupsData = msg.backups;
-        renderBackups(msg.backups);
-      }
-      if (msg.cron_jobs || msg.cron_runs) {
-        const cronPayload = Array.isArray(msg.cron_jobs)
-          ? {
-              jobs: msg.cron_jobs,
-              recent_runs: msg.cron_runs || cachedCronData?.recent_runs || [],
-              supported_task_types: cachedCronData?.supported_task_types || [],
-            }
-          : msg.cron_jobs && typeof msg.cron_jobs === "object"
-            ? {
-                ...msg.cron_jobs,
-                recent_runs: msg.cron_runs || msg.cron_jobs.recent_runs || [],
-              }
-            : {
-                ...(cachedCronData || {}),
-                recent_runs: msg.cron_runs || [],
-              };
-        cachedCronData = cronPayload;
-        renderCronJobs(cronPayload);
-      }
-      if (typeof updateBackupsNavBadge === "function") {
-        updateBackupsNavBadge();
-      }
-    }
-    if (msg.probes || msg.module === "probes" || msg.type === "probe_update") {
-      if (msg.probes) {
-        const probesPayload = Array.isArray(msg.probes)
-          ? { probes: msg.probes }
-          : msg.probes;
-        cachedProbesData = probesPayload;
-        renderProbes(probesPayload);
-      } else if (typeof fetchProbes === "function") {
-        fetchProbes();
-      }
-    }
+    handleSSEModuleUpdate(msg);
   } else {
     // 'snapshot' or full payload
     if (msg.boot_id && typeof reconcileServerBootId === "function") {
@@ -5861,6 +6236,25 @@ function handleManualRefresh() {
   if (currentViewTab === "containers") {
     fetchDockerStatus();
     refreshDockerSubtab(currentDockerSubtab);
+  } else if (currentViewTab === "services") {
+    fetchSystemServices();
+  } else if (currentViewTab === "processes") {
+    fetchProcesses();
+  } else if (currentViewTab === "users") {
+    fetchSystemUsers();
+    fetchSystemGroups();
+  } else if (currentViewTab === "audit") {
+    fetchAuditLogs();
+  } else if (currentViewTab === "probes") {
+    fetchProbes(true);
+  } else if (currentViewTab === "security") {
+    fetchNetworkSecurity(true);
+  } else if (currentViewTab === "backups" || currentViewTab === "cron") {
+    refreshBackupsAndCron(true);
+  } else if (currentViewTab === "packages") {
+    refreshPackagesView();
+  } else if (currentViewTab === "raid") {
+    fetchSmartDisks();
   }
 }
 
@@ -5973,6 +6367,30 @@ function openAuthOverlay({ setupRequired = false, googleClientId = "" } = {}) {
   }
 }
 
+function scheduleBackgroundWarmup() {
+  if (backgroundWarmupTimerId) {
+    window.clearTimeout(backgroundWarmupTimerId);
+    backgroundWarmupTimerId = null;
+  }
+  backgroundWarmupTimerId = window.setTimeout(() => {
+    backgroundWarmupTimerId = null;
+    if (!isAuthenticated) return;
+    fetchDiscordSettings();
+    fetchNotificationCenterConfig();
+    fetchDockerUpdatesConfig();
+    fetchDockerUpdates({ background: true });
+    fetchContainerRegistries();
+    fetchPackageUpdates();
+    fetchInstalledPackages("", 1);
+    fetchSmartDisks();
+    fetchHardwareThermals();
+    if (currentViewTab !== "users" && !cachedUsersData) fetchSystemUsers();
+    if (currentViewTab !== "users" && !cachedGroupsData) fetchSystemGroups();
+    if (currentViewTab !== "probes" && !cachedProbesData) fetchProbes();
+    if (currentViewTab !== "security" && !cachedSecurityPortsData) fetchNetworkSecurity();
+  }, 1500);
+}
+
 function onAuthenticatedSuccess(username, authData = null) {
   isAuthenticated = true;
   if (authData && typeof authData === "object") {
@@ -5990,18 +6408,16 @@ function onAuthenticatedSuccess(username, authData = null) {
   if (usernameEl) usernameEl.textContent = username || "admin";
   if (userBox) userBox.classList.remove("hidden");
 
+  if (typeof window !== "undefined" && typeof window.EventSource === "function") {
+    closeWebSocket();
+    initSSEStream();
+  } else {
+    connectWebSocket();
+  }
   startPolling();
-  connectWebSocket();
-  initSSEStream();
-  fetchDiscordSettings();
-  fetchNotificationCenterConfig();
-  checkForUpdates({ silent: true });
-  fetchDockerUpdatesConfig();
-  // Preload container updates, container registries, package updates, and installed packages in background
-  fetchDockerUpdates({ background: true });
-  fetchContainerRegistries();
-  fetchSystemDependencies({ silent: true });
   fetchPrivilegeStatus();
+  fetchSystemDependencies({ silent: true });
+  checkForUpdates({ silent: true });
   if (!authData || authData.can_migrate === undefined) {
     refreshAuthStatusMetadata();
   } else {
@@ -6010,20 +6426,33 @@ function onAuthenticatedSuccess(username, authData = null) {
       fetchEligibleLinuxUsers();
     }
   }
-  fetchPackageUpdates();
-  fetchInstalledPackages("", 1);
-  fetchSystemUsers();
-  fetchSystemGroups();
-  fetchProbes();
-  fetchSmartDisks();
-  fetchHardwareThermals();
-  fetchNetworkSecurity();
   refreshBackupsAndCron();
   updateBackupsNavBadge();
   if (currentViewTab === "backups" || currentViewTab === "cron") {
     refreshBackupsAndCron();
+  } else if (currentViewTab === "containers") {
+    fetchDockerStatus();
+    refreshDockerSubtab(currentDockerSubtab);
+  } else if (currentViewTab === "services" && !cachedServicesData) {
+    fetchSystemServices();
+  } else if (currentViewTab === "processes" && !cachedProcessesData) {
+    fetchProcesses();
+  } else if (currentViewTab === "users") {
+    if (!cachedUsersData) fetchSystemUsers();
+    if (!cachedGroupsData) fetchSystemGroups();
+  } else if (currentViewTab === "audit" && !cachedAuditData) {
+    fetchAuditLogs();
+  } else if (currentViewTab === "probes" && !cachedProbesData) {
+    fetchProbes();
+  } else if (currentViewTab === "security" && !cachedSecurityPortsData) {
+    fetchNetworkSecurity();
+  } else if (currentViewTab === "packages") {
+    refreshPackagesView();
+  } else if (currentViewTab === "notifications") {
+    fetchNotificationCenterConfig();
   }
   startSystemUpdatePolling();
+  scheduleBackgroundWarmup();
 }
 
 async function refreshAuthStatusMetadata() {
@@ -6045,6 +6474,10 @@ async function refreshAuthStatusMetadata() {
 }
 
 async function handleUnauthorized() {
+  if (backgroundWarmupTimerId) {
+    window.clearTimeout(backgroundWarmupTimerId);
+    backgroundWarmupTimerId = null;
+  }
   stopPrivilegeCountdownTimer();
   currentAuthStatus = null;
   eligibleLinuxUsers = [];
@@ -6156,6 +6589,10 @@ async function handleLoginSubmit(event) {
 }
 
 async function handleLogout() {
+  if (backgroundWarmupTimerId) {
+    window.clearTimeout(backgroundWarmupTimerId);
+    backgroundWarmupTimerId = null;
+  }
   closeWebSocket();
   closeSSEStream();
   sseHasDisconnected = false;
@@ -9109,22 +9546,39 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
 
     const cachedDocker = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("docker") : null;
     if (cachedDocker) {
-      renderDockerStatus(cachedDocker);
-      if (Array.isArray(cachedDocker.containers || cachedDocker)) {
-        renderDockerContainers(null, cachedDocker.containers || cachedDocker);
+      if (typeof renderDockerStatus === "function") renderDockerStatus(cachedDocker);
+      const cachedContainers = Array.isArray(cachedDocker.containers)
+        ? cachedDocker.containers
+        : Array.isArray(cachedDocker)
+          ? cachedDocker
+          : typeof cachedDockerContainers !== "undefined" && Array.isArray(cachedDockerContainers) && cachedDockerContainers.length > 0
+            ? cachedDockerContainers
+            : null;
+      if (cachedContainers && typeof renderDockerContainers === "function") {
+        renderDockerContainers(null, cachedContainers);
       }
-      if (Array.isArray(cachedDocker.stacks)) {
-        renderDockerStacks(cachedDocker.stacks);
+      const cachedStacks = Array.isArray(cachedDocker.stacks)
+        ? cachedDocker.stacks
+        : typeof cachedDockerStacks !== "undefined" && Array.isArray(cachedDockerStacks) && cachedDockerStacks.length > 0
+          ? cachedDockerStacks
+          : null;
+      if (cachedStacks && typeof renderDockerStacks === "function") {
+        renderDockerStacks(cachedStacks);
       }
     }
 
     if (isAuthenticated) {
-      fetchDockerStatus();
-      refreshDockerSubtab(currentDockerSubtab);
-      if (!cachedDockerUpdates || cachedDockerUpdates.length === 0) {
+      const dockerFresh = typeof isLiveSliceFresh === "function" && isLiveSliceFresh("docker");
+      if (!dockerFresh && typeof fetchDockerStatus === "function") {
+        fetchDockerStatus();
+      }
+      if ((!dockerFresh || (currentDockerSubtab !== "stacks" && currentDockerSubtab !== "containers")) && typeof refreshDockerSubtab === "function") {
+        refreshDockerSubtab(currentDockerSubtab);
+      }
+      if ((typeof cachedDockerUpdates === "undefined" || !cachedDockerUpdates || cachedDockerUpdates.length === 0) && typeof fetchDockerUpdates === "function") {
         fetchDockerUpdates({ background: true });
       }
-      if (currentDockerSubtab !== "registries") {
+      if (currentDockerSubtab !== "registries" && (typeof containerRegistries === "undefined" || !containerRegistries || containerRegistries.length === 0) && typeof fetchContainerRegistries === "function") {
         fetchContainerRegistries();
       }
       if (typeof fetchSystemDependencies === "function") {
@@ -9142,13 +9596,18 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     }
 
     const cachedRaid = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("raid") : null;
-    if (cachedRaid) {
+    if (cachedRaid && typeof renderRaidDetails === "function") {
       renderRaidDetails(cachedRaid);
     }
 
-    renderStorageMounts(cachedStorageDisks);
+    const cachedSys = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("system") : null;
+    if (typeof renderStorageMounts === "function") {
+      renderStorageMounts((typeof cachedStorageDisks !== "undefined" ? cachedStorageDisks : null) || cachedSys?.disks);
+    }
     if (isAuthenticated) {
-      fetchSmartDisks();
+      if (!(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("raid")) && typeof fetchSmartDisks === "function") {
+        fetchSmartDisks();
+      }
       if (typeof fetchSystemDependencies === "function") {
         fetchSystemDependencies({ silent: true });
       }
@@ -9163,7 +9622,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#notifications");
     }
 
-    if (isAuthenticated) {
+    if (isAuthenticated && typeof fetchNotificationCenterConfig === "function") {
       fetchNotificationCenterConfig();
     }
   } else if (isServices) {
@@ -9176,7 +9635,12 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#services");
     }
 
-    if (isAuthenticated) {
+    const cachedSvc = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("services") : null) || (typeof cachedServicesData !== "undefined" ? cachedServicesData : null);
+    if (cachedSvc && typeof renderSystemServices === "function") {
+      renderSystemServices(cachedSvc);
+    }
+
+    if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("services")) && typeof fetchSystemServices === "function") {
       fetchSystemServices();
     }
   } else if (isProcesses) {
@@ -9189,7 +9653,12 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#processes");
     }
 
-    if (isAuthenticated) {
+    const cachedProc = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("processes") : null) || (typeof cachedProcessesData !== "undefined" ? cachedProcessesData : null);
+    if (cachedProc && typeof renderProcesses === "function") {
+      renderProcesses(cachedProc);
+    }
+
+    if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("processes")) && typeof fetchProcesses === "function") {
       fetchProcesses();
     }
   } else if (isUsers) {
@@ -9202,10 +9671,27 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#users");
     }
 
+    const cachedU = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("users") : null) || (typeof cachedUsersData !== "undefined" ? cachedUsersData : null);
+    if (cachedU && typeof renderSystemUsers === "function") {
+      renderSystemUsers(cachedU);
+    }
+    const cachedG = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("groups") : null) || (typeof cachedGroupsData !== "undefined" ? cachedGroupsData : null);
+    if (cachedG && typeof renderSystemGroups === "function") {
+      renderSystemGroups(cachedG);
+    }
+
     if (isAuthenticated) {
-      switchUsersSubtab(currentUsersSubtab);
-      fetchSystemUsers();
-      fetchSystemGroups();
+      const usersFresh = typeof isLiveSliceFresh === "function" && isLiveSliceFresh("users");
+      if (typeof switchUsersSubtab === "function") {
+        switchUsersSubtab(currentUsersSubtab, { skipFetch: usersFresh });
+      }
+      if (!usersFresh) {
+        if (currentUsersSubtab === "users") {
+          if (typeof fetchSystemGroups === "function") fetchSystemGroups();
+        } else {
+          if (typeof fetchSystemUsers === "function") fetchSystemUsers();
+        }
+      }
     }
   } else if (isAudit) {
     auditTab?.classList.add("active");
@@ -9217,8 +9703,13 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#audit");
     }
 
-    if (isAuthenticated) {
-      switchAuditSubtab(currentAuditSubtab);
+    const cachedAud = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("audit") : null) || (typeof cachedAuditData !== "undefined" ? cachedAuditData : null);
+    if (cachedAud && typeof renderAuditLogs === "function") {
+      renderAuditLogs(cachedAud);
+    }
+
+    if (isAuthenticated && typeof switchAuditSubtab === "function") {
+      switchAuditSubtab(currentAuditSubtab, { skipFetch: typeof isLiveSliceFresh === "function" && isLiveSliceFresh("audit") });
     }
   } else if (isPackages) {
     packagesTab?.classList.add("active");
@@ -9230,8 +9721,10 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#packages");
     }
 
-    switchPackagesSubtab(currentPackagesSubtab, { skipFetch: true });
-    if (isAuthenticated) {
+    if (typeof switchPackagesSubtab === "function") {
+      switchPackagesSubtab(currentPackagesSubtab, { skipFetch: true });
+    }
+    if (isAuthenticated && typeof refreshPackagesView === "function") {
       refreshPackagesView();
     }
   } else if (isProbes) {
@@ -9244,7 +9737,12 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#probes");
     }
 
-    if (isAuthenticated) {
+    const cachedPr = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("probes") : null) || (typeof cachedProbesData !== "undefined" ? cachedProbesData : null);
+    if (cachedPr && typeof renderProbes === "function") {
+      renderProbes(cachedPr);
+    }
+
+    if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("probes")) && typeof fetchProbes === "function") {
       fetchProbes();
     }
   } else if (isSecurity) {
@@ -9265,8 +9763,34 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#/security");
     }
 
+    const cachedSec = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("security") : null;
+    const fallbackPorts = typeof cachedSecurityPortsData !== "undefined" ? cachedSecurityPortsData : null;
+    const fallbackFw = typeof cachedSecurityFirewallData !== "undefined" ? cachedSecurityFirewallData : null;
+    const fallbackSsh = typeof cachedSecuritySshData !== "undefined" ? cachedSecuritySshData : null;
+    if (cachedSec) {
+      const portsPayload = Array.isArray(cachedSec.ports)
+        ? { ports: cachedSec.ports, summary: cachedSec.summary }
+        : (cachedSec.ports || fallbackPorts);
+      const fwPayload = cachedSec.firewall || fallbackFw;
+      if ((portsPayload || fwPayload) && typeof renderNetworkSecurity === "function") {
+        renderNetworkSecurity(portsPayload, fwPayload);
+      }
+      if ((cachedSec.ssh || cachedSec.ssh_security || fallbackSsh) && typeof renderSshSecurity === "function") {
+        renderSshSecurity(cachedSec.ssh || cachedSec.ssh_security || fallbackSsh);
+      }
+    } else if (fallbackPorts || fallbackFw) {
+      if (typeof renderNetworkSecurity === "function") {
+        renderNetworkSecurity(fallbackPorts, fallbackFw);
+      }
+      if (fallbackSsh && typeof renderSshSecurity === "function") {
+        renderSshSecurity(fallbackSsh);
+      }
+    }
+
     if (isAuthenticated) {
-      fetchNetworkSecurity();
+      if (!(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("security")) && typeof fetchNetworkSecurity === "function") {
+        fetchNetworkSecurity();
+      }
       if (typeof fetchSystemDependencies === "function") {
         fetchSystemDependencies({ silent: true });
       }
@@ -9285,7 +9809,12 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#backups");
     }
 
-    if (isAuthenticated) {
+    const cachedBk = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("backups") : null) || (typeof cachedBackupsData !== "undefined" ? cachedBackupsData : null);
+    if (cachedBk && typeof renderBackups === "function") {
+      renderBackups(cachedBk.backups || cachedBk);
+    }
+
+    if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("backups")) && typeof refreshBackupsAndCron === "function") {
       refreshBackupsAndCron();
     }
   } else if (isCron) {
@@ -9303,7 +9832,12 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#cron");
     }
 
-    if (isAuthenticated) {
+    const cachedCr = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("cron") : null) || (typeof cachedCronData !== "undefined" ? cachedCronData : null);
+    if (cachedCr && typeof renderCronJobs === "function") {
+      renderCronJobs(cachedCr);
+    }
+
+    if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("cron")) && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("backups")) && typeof fetchCronJobs === "function") {
       fetchCronJobs();
     }
   } else {
@@ -9422,6 +9956,9 @@ async function fetchSystemServices() {
     }
     const data = await resp.json();
     cachedServicesData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("services", data);
+    }
     renderSystemServices(data);
   } catch (err) {
     console.error("fetchSystemServices error:", err);
@@ -9510,11 +10047,16 @@ function renderSystemServices(data) {
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No matching services found.</td></tr>`;
+    const emptyHtml = `<tr><td colspan="5" class="empty-state">No matching services found.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = filtered.map((s) => {
+  const rowsHtml = filtered.map((s) => {
     const isFailed = s.active_state === "failed";
     const isActive = s.active_state === "active";
     let stateBadgeClass = "status-badge status-muted";
@@ -9525,7 +10067,7 @@ function renderSystemServices(data) {
     const safeUnit = escapeHtml(s.unit || "");
 
     return `
-      <tr>
+      <tr data-row-key="svc:${safeUnit}">
         <td class="mono-text font-bold">${safeUnit}</td>
         <td><span class="${stateBadgeClass}">${escapeHtml(s.active_state || "unknown")}</span></td>
         <td><span class="kind-badge">${escapeHtml(s.sub_state || "-")}</span></td>
@@ -9544,16 +10086,30 @@ function renderSystemServices(data) {
     `;
   }).join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml);
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
   tbody.querySelectorAll(".btn-service-restart").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => handleServiceAction(btn.getAttribute("data-service"), "restart"));
   });
   tbody.querySelectorAll(".btn-service-stop").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => handleServiceAction(btn.getAttribute("data-service"), "stop"));
   });
   tbody.querySelectorAll(".btn-service-start").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => handleServiceAction(btn.getAttribute("data-service"), "start"));
   });
   tbody.querySelectorAll(".btn-service-logs").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => openServiceLogsModal(btn.getAttribute("data-service")));
   });
 }
@@ -9667,6 +10223,9 @@ async function fetchProcesses() {
     }
     const data = await resp.json();
     cachedProcessesData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("processes", data);
+    }
     renderProcesses(data);
   } catch (err) {
     console.error("fetchProcesses error:", err);
@@ -9728,11 +10287,16 @@ function renderProcesses(data) {
 
   const procs = Array.isArray(data.processes) ? data.processes : [];
   if (procs.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">No matching processes found.</td></tr>`;
+    const emptyHtml = `<tr><td colspan="8" class="empty-state">No matching processes found.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = procs.map((p) => {
+  const rowsHtml = procs.map((p) => {
     const cpuPct = Math.max(0, Math.min(100, Number(p.cpu_percent) || 0));
     const memPct = Math.max(0, Math.min(100, Number(p.memory_percent) || 0));
 
@@ -9751,7 +10315,7 @@ function renderProcesses(data) {
     const memHeatStyle = getTaskMgrProcessHeatStyle(memPct);
 
     return `
-      <tr>
+      <tr data-row-key="pid:${p.pid}">
         <td class="mono-text font-bold">${p.pid}</td>
         <td class="font-bold">${escapeHtml(p.name || "unknown")}</td>
         <td class="text-secondary mono-text">${escapeHtml(p.username || "-")}</td>
@@ -9782,7 +10346,15 @@ function renderProcesses(data) {
     `;
   }).join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml);
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
   tbody.querySelectorAll(".btn-kill-proc").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const pid = parseInt(btn.getAttribute("data-pid") || "0", 10);
       const name = btn.getAttribute("data-name") || "";
@@ -9855,8 +10427,9 @@ let groupsSearchTerm = "";
 let editingUser = null;
 let managingGroup = null;
 
-function switchUsersSubtab(subtab) {
+function switchUsersSubtab(subtab, options = {}) {
   currentUsersSubtab = subtab;
+  const skipFetch = Boolean(options && options.skipFetch);
   const isUsers = subtab === "users";
   const usersBtn = document.getElementById("subtab-users-btn");
   const groupsBtn = document.getElementById("subtab-groups-btn");
@@ -9874,7 +10447,7 @@ function switchUsersSubtab(subtab) {
     groupsBtn?.setAttribute("aria-selected", "false");
     usersPanel?.classList.remove("hidden");
     groupsPanel?.classList.add("hidden");
-    fetchSystemUsers();
+    if (!skipFetch) fetchSystemUsers();
   } else {
     groupsBtn?.classList.add("active");
     groupsBtn?.setAttribute("aria-selected", "true");
@@ -9882,7 +10455,7 @@ function switchUsersSubtab(subtab) {
     usersBtn?.setAttribute("aria-selected", "false");
     groupsPanel?.classList.remove("hidden");
     usersPanel?.classList.add("hidden");
-    fetchSystemGroups();
+    if (!skipFetch) fetchSystemGroups();
   }
 }
 
@@ -9901,6 +10474,9 @@ async function fetchSystemUsers() {
     }
     const data = await resp.json();
     cachedUsersData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("users", data);
+    }
     renderSystemUsers(data);
   } catch (err) {
     console.error("fetchSystemUsers error:", err);
@@ -9958,11 +10534,16 @@ function renderSystemUsers(data) {
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">No matching users found.</td></tr>`;
+    const emptyHtml = `<tr><td colspan="8" class="empty-state">No matching users found.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = filtered.map((u) => {
+  const rowsHtml = filtered.map((u) => {
     const isSys = Boolean(u.is_system);
     const typeBadge = isSys
       ? `<span class="kind-badge">System</span>`
@@ -9976,7 +10557,7 @@ function renderSystemUsers(data) {
     const safeUser = escapeHtml(u.username || "");
 
     return `
-      <tr>
+      <tr data-row-key="user:${safeUser}">
         <td class="mono-text font-bold">${safeUser}</td>
         <td class="mono-text text-secondary">${u.uid} / ${u.gid}</td>
         <td>${escapeHtml(u.name || "-")}</td>
@@ -9986,7 +10567,7 @@ function renderSystemUsers(data) {
         <td>${typeBadge}</td>
         <td>
           <div class="table-actions-cell">
-            <button class="btn-action-sm btn-edit-user" data-user='${JSON.stringify({ username: u.username, shell: u.shell, groups: u.groups })}'>Edit</button>
+            <button class="btn-action-sm btn-edit-user" data-user='${escapeHtml(JSON.stringify({ username: u.username, shell: u.shell, groups: u.groups }))}'>Edit</button>
             ${isSys ? "" : `<button class="btn-action-sm btn-action-danger btn-delete-user" data-username="${safeUser}">Delete</button>`}
           </div>
         </td>
@@ -9994,7 +10575,15 @@ function renderSystemUsers(data) {
     `;
   }).join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml);
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
   tbody.querySelectorAll(".btn-edit-user").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       try {
         const udata = JSON.parse(btn.getAttribute("data-user") || "{}");
@@ -10004,6 +10593,8 @@ function renderSystemUsers(data) {
   });
 
   tbody.querySelectorAll(".btn-delete-user").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const username = btn.getAttribute("data-username");
       if (username) handleDeleteUser(username);
@@ -10188,6 +10779,9 @@ async function fetchSystemGroups() {
     }
     const data = await resp.json();
     cachedGroupsData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("groups", data);
+    }
     renderSystemGroups(data);
   } catch (err) {
     console.error("fetchSystemGroups error:", err);
@@ -10233,11 +10827,16 @@ function renderSystemGroups(data) {
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="4" class="empty-state">No matching groups found.</td></tr>`;
+    const emptyHtml = `<tr><td colspan="4" class="empty-state">No matching groups found.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = filtered.map((g) => {
+  const rowsHtml = filtered.map((g) => {
     const members = Array.isArray(g.members) ? g.members : [];
     const memberChips = members.length > 0
       ? members.map((m) => `<span class="chip-tag chip-primary">${escapeHtml(m)}</span>`).join("")
@@ -10247,7 +10846,7 @@ function renderSystemGroups(data) {
     const isSys = Boolean(g.is_system);
 
     return `
-      <tr>
+      <tr data-row-key="group:${safeGroup}">
         <td class="mono-text font-bold">${safeGroup}</td>
         <td class="mono-text text-secondary">${g.gid}</td>
         <td><div class="chips-wrap">${memberChips}</div></td>
@@ -10261,7 +10860,15 @@ function renderSystemGroups(data) {
     `;
   }).join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml);
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
   tbody.querySelectorAll(".btn-manage-members").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const gname = btn.getAttribute("data-group");
       if (gname) openGroupMemberModal(gname);
@@ -10269,6 +10876,8 @@ function renderSystemGroups(data) {
   });
 
   tbody.querySelectorAll(".btn-delete-group").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const gname = btn.getAttribute("data-group");
       if (gname) handleDeleteGroup(gname);
@@ -10558,8 +11167,9 @@ let auditOffset = 0;
 
 let currentAuditSubtab = "security";
 
-function switchAuditSubtab(subtab) {
+function switchAuditSubtab(subtab, options = {}) {
   currentAuditSubtab = subtab;
+  const skipFetch = Boolean(options && options.skipFetch);
   const isSecurity = subtab === "security";
   const secBtn = document.getElementById("subtab-audit-security-btn");
   const alertsBtn = document.getElementById("subtab-audit-alerts-btn");
@@ -10577,7 +11187,7 @@ function switchAuditSubtab(subtab) {
     alertsBtn?.setAttribute("aria-selected", "false");
     secPanel?.classList.remove("hidden");
     alertsPanel?.classList.add("hidden");
-    fetchAuditLogs();
+    if (!skipFetch) fetchAuditLogs();
   } else {
     alertsBtn?.classList.add("active");
     alertsBtn?.setAttribute("aria-selected", "true");
@@ -10585,7 +11195,7 @@ function switchAuditSubtab(subtab) {
     secBtn?.setAttribute("aria-selected", "false");
     alertsPanel?.classList.remove("hidden");
     secPanel?.classList.add("hidden");
-    fetchNotificationHistory();
+    if (!skipFetch) fetchNotificationHistory();
   }
 }
 
@@ -10605,6 +11215,9 @@ async function fetchAuditLogs() {
     }
     const data = await resp.json();
     cachedAuditData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("audit", data);
+    }
     renderAuditLogs(data);
   } catch (err) {
     console.error("fetchAuditLogs error:", err);
@@ -10649,11 +11262,16 @@ function renderAuditLogs(data) {
   if (!tbody) return;
 
   if (logs.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No security audit logs recorded.</td></tr>`;
+    const emptyHtml = `<tr><td colspan="7" class="empty-state">No security audit logs recorded.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = logs.map((log) => {
+  const rowsHtml = logs.map((log, idx) => {
     const sev = String(log.severity || "info").toLowerCase();
     let badgeClass = "badge-audit-info";
     if (sev === "warning") badgeClass = "badge-audit-warning";
@@ -10661,9 +11279,10 @@ function renderAuditLogs(data) {
 
     const hasMeta = Boolean(log.metadata && Object.keys(log.metadata).length > 0);
     const metaJson = hasMeta ? JSON.stringify(log.metadata, null, 2) : "";
+    const rowKey = escapeHtml(String(log.id ?? idx));
 
     return `
-      <tr>
+      <tr data-row-key="audit:${rowKey}">
         <td class="mono-text text-secondary">${formatTimestampLocal(log.timestamp)}</td>
         <td><span class="status-badge ${badgeClass}">${sev.toUpperCase()}</span></td>
         <td><span class="kind-badge font-bold">${escapeHtml(log.event_type || "-")}</span></td>
@@ -10685,7 +11304,15 @@ function renderAuditLogs(data) {
     `;
   }).join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml);
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
   tbody.querySelectorAll(".btn-toggle-meta").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const lid = btn.getAttribute("data-id");
       const pre = document.getElementById(`meta-log-${lid}`);
@@ -10973,6 +11600,9 @@ async function fetchDockerStatus() {
     const resp = await apiFetch("/api/docker/status");
     if (!resp.ok) return;
     const data = await resp.json();
+    if (typeof syncDockerLiveStore === "function") {
+      syncDockerLiveStore(data);
+    }
     renderDockerStatus(data);
   } catch (err) {
     console.warn("Failed to fetch Docker status:", err);
@@ -11233,7 +11863,12 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
   syncStacksFilterBarUI();
 
   if (stackList.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No Compose stacks configured yet. Click 'Deploy New Stack' to add one.</td></tr>`;
+    const emptyHtml = `<tr><td colspan="5" class="empty-state">No Compose stacks configured yet. Click 'Deploy New Stack' to add one.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
@@ -11254,11 +11889,16 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
   });
 
   if (filteredStacks.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No stacks match the selected filter.</td></tr>`;
+    const noMatchHtml = `<tr><td colspan="5" class="empty-state">No stacks match the selected filter.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, noMatchHtml);
+    } else {
+      tbody.innerHTML = noMatchHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = filteredStacks
+  const stacksHtml = filteredStacks
     .map((s) => {
       const members = getStackMemberContainers(s);
       const servicesCount = Number(s.services_count ?? s.containers_count ?? members.length ?? 0);
@@ -11354,7 +11994,7 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
       `;
       }
 
-      const parentRowHtml = `<tr class="docker-stack-row${isExpanded ? " is-expanded" : ""}" data-stack-row="${safeName}">
+      const parentRowHtml = `<tr class="docker-stack-row${isExpanded ? " is-expanded" : ""}" data-row-key="stack:${safeName}" data-stack-row="${safeName}">
       <td>
         <div class="docker-stack-name-cell">
           <button type="button" class="btn-stack-expand" data-stack-expand="${safeName}" aria-expanded="${isExpanded ? "true" : "false"}" title="${isExpanded ? "Collapse services" : "Expand services"}">${isExpanded ? "▾" : "▸"}</button>
@@ -11453,12 +12093,20 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
         `;
       }
 
-      const childRowHtml = `<tr class="docker-stack-children-row" data-stack-children="${safeName}"><td colspan="5">${childrenContentHtml}</td></tr>`;
+      const childRowHtml = `<tr class="docker-stack-children-row" data-row-key="stack-children:${safeName}" data-stack-children="${safeName}"><td colspan="5">${childrenContentHtml}</td></tr>`;
       return parentRowHtml + childRowHtml;
     })
     .join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, stacksHtml);
+  } else {
+    tbody.innerHTML = stacksHtml;
+  }
+
   tbody.querySelectorAll("button[data-stack-expand]").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const stackName = btn.getAttribute("data-stack-expand");
       if (!stackName) return;
@@ -11472,6 +12120,8 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
   });
 
   tbody.querySelectorAll("button[data-stack-redeploy]").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       closeAllActionsDropdowns();
       const stackName = btn.getAttribute("data-stack-redeploy");
@@ -11482,6 +12132,8 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
   });
 
   tbody.querySelectorAll("button[data-stack-action]").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       closeAllActionsDropdowns();
       const action = btn.getAttribute("data-stack-action");
@@ -11497,6 +12149,8 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
   });
 
   tbody.querySelectorAll("button[data-stack-child-action]").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       const action = btn.getAttribute("data-stack-child-action");
       const cid = btn.getAttribute("data-cid");
@@ -11526,6 +12180,9 @@ async function fetchDockerStacks() {
     const data = await resp.json();
     const stacks = data.stacks || [];
     cachedDockerStacks = stacks;
+    if (typeof syncDockerLiveStore === "function") {
+      syncDockerLiveStore({ stacks });
+    }
 
     const stacksKey = JSON.stringify(stacks);
     if (lastStacksRenderKey === stacksKey && tbody.children.length > 0) {
@@ -13579,6 +14236,9 @@ async function fetchDockerContainers(highlightCid = null) {
     if (!resp.ok) return;
     const data = await resp.json();
     cachedDockerContainers = data.containers || [];
+    if (typeof syncDockerLiveStore === "function") {
+      syncDockerLiveStore({ containers: cachedDockerContainers });
+    }
 
     // Populate stack filter dropdown only if options changed
     const stackFilterEl = document.getElementById("containers-filter-stack");
@@ -13704,11 +14364,16 @@ function renderDockerContainers(highlightCid = null, containers = null) {
   }
 
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">${query || effectiveStatusFilter !== "all" || quickFilter !== "all" || stackFilter !== "all" ? "No containers matching current filters." : "No containers found."}</td></tr>`;
+    const emptyHtml = `<tr><td colspan="6" class="empty-state">${query || effectiveStatusFilter !== "all" || quickFilter !== "all" || stackFilter !== "all" ? "No containers matching current filters." : "No containers found."}</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml);
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
     return;
   }
 
-  tbody.innerHTML = filtered.map((c) => {
+  const rowsHtml = filtered.map((c) => {
     const state = (c.state || "").toLowerCase();
     const statusStr = (c.status || "").toLowerCase();
     let statusClass = "status-none";
@@ -13778,7 +14443,7 @@ function renderDockerContainers(highlightCid = null, containers = null) {
       `;
     }
 
-    return `<tr${rowClass}>
+    return `<tr data-row-key="cid:${safeId}"${rowClass}>
       <td>
         <div class="container-cell-primary">
           <strong title="${safeName}">${safeName}</strong>
@@ -13808,7 +14473,15 @@ function renderDockerContainers(highlightCid = null, containers = null) {
     </tr>`;
   }).join("");
 
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml);
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
   tbody.querySelectorAll("button[data-c-action]").forEach((btn) => {
+    if (btn._vigilClickBound) return;
+    btn._vigilClickBound = true;
     btn.addEventListener("click", () => {
       closeAllActionsDropdowns();
       const action = btn.getAttribute("data-c-action");
@@ -13912,7 +14585,7 @@ function openContainerLogs(containerId, containerName) {
     wsConnection &&
     typeof window.WebSocket === "function" &&
     wsConnection.readyState === window.WebSocket.OPEN;
-  if (autoToggle?.checked && !isWsOpen) {
+  if (autoToggle?.checked && !isWsOpen && !sseConnected) {
     logsTimerId = setInterval(fetchContainerLogs, 3000);
   }
 }
@@ -17849,6 +18522,9 @@ async function fetchProbes(isUserTriggered = false) {
     }
     const data = await resp.json();
     cachedProbesData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("probes", data);
+    }
     renderProbes(data);
     if (isUserTriggered) {
       showToast({
@@ -17935,7 +18611,7 @@ function renderProbes(data) {
   emptyState?.classList.add("hidden");
 
   // Render cards
-  cardsGrid.innerHTML = probes
+  const probesHtml = probes
     .map((probe) => {
       const status = probe.last_status || "pending";
       let statusBadgeClass = "status-muted";
@@ -17998,7 +18674,7 @@ function renderProbes(data) {
       const disabledClass = !probe.enabled ? "probe-disabled" : "";
 
       return `
-        <article class="probe-card ${cardStatusClass} ${disabledClass}" id="probe-card-${probe.id}">
+        <article class="probe-card ${cardStatusClass} ${disabledClass}" id="probe-card-${probe.id}" data-row-key="probe:${escapeHtml(String(probe.id))}">
           <div class="probe-card-header">
             <div class="probe-header-title-col">
               <span class="probe-card-name" title="${escapeHtml(probe.name)}">${escapeHtml(probe.name)}</span>
@@ -18087,6 +18763,11 @@ function renderProbes(data) {
       `;
     })
     .join("");
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(cardsGrid, probesHtml);
+  } else {
+    cardsGrid.innerHTML = probesHtml;
+  }
 }
 
 /**
@@ -18464,6 +19145,14 @@ async function fetchNetworkSecurity(isUserTriggered = false) {
       cachedSecuritySshData = sshData;
     }
 
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("security", {
+        ports: portsData,
+        firewall: firewallData,
+        ssh_security: sshData,
+      });
+    }
+
     renderNetworkSecurity(portsData, firewallData);
     if (sshData) {
       renderSshSecurity(sshData);
@@ -18543,10 +19232,15 @@ function renderNetworkSecurity(portsData, firewallData) {
   const portsTbody = document.getElementById("sec-ports-tbody");
   if (portsTbody) {
     if (ports.length === 0) {
-      portsTbody.innerHTML = `<tr><td colspan="8" class="empty-state">No open listening sockets detected.</td></tr>`;
+      const emptyPortsHtml = `<tr><td colspan="8" class="empty-state">No open listening sockets detected.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(portsTbody, emptyPortsHtml);
+      } else {
+        portsTbody.innerHTML = emptyPortsHtml;
+      }
     } else {
-      portsTbody.innerHTML = ports
-        .map((p) => {
+      const portsRowsHtml = ports
+        .map((p, idx) => {
           const proto = String(p.proto || "tcp").toLowerCase();
           const portNum = p.port ?? "";
           const bindIp = p.ip || "0.0.0.0";
@@ -18562,9 +19256,10 @@ function renderNetworkSecurity(portsData, firewallData) {
             : `<span class="text-muted">-</span>`;
 
           const searchBlob = `${proto} ${portNum} ${bindIp} ${isPublic ? "public" : "local"} ${procName} ${p.pid || ""} ${user} ${p.container_name || ""}`.toLowerCase();
+          const portRowKey = `port:${escapeHtml(proto)}:${escapeHtml(bindIp)}:${escapeHtml(String(portNum))}:${escapeHtml(String(p.pid || idx))}`;
 
           return `
-            <tr data-search="${escapeHtml(searchBlob)}">
+            <tr data-row-key="${portRowKey}" data-search="${escapeHtml(searchBlob)}">
               <td><span class="kind-badge">${escapeHtml(proto.toUpperCase())}</span></td>
               <td class="mono-text font-bold">${escapeHtml(portNum)}</td>
               <td class="mono-text">${escapeHtml(bindIp)}</td>
@@ -18582,7 +19277,15 @@ function renderNetworkSecurity(portsData, firewallData) {
         })
         .join("");
 
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(portsTbody, portsRowsHtml);
+      } else {
+        portsTbody.innerHTML = portsRowsHtml;
+      }
+
       portsTbody.querySelectorAll(".btn-port-add-rule").forEach((btn) => {
+        if (btn._vigilClickBound) return;
+        btn._vigilClickBound = true;
         btn.addEventListener("click", () => {
           const portVal = btn.getAttribute("data-port") || "";
           const protoVal = btn.getAttribute("data-proto") || "any";
@@ -18598,17 +19301,27 @@ function renderNetworkSecurity(portsData, firewallData) {
   const fwTbody = document.getElementById("sec-firewall-tbody");
   if (fwTbody) {
     if (!firewallData || !firewallData.available) {
-      fwTbody.innerHTML = `<tr><td colspan="6" class="empty-state">UFW firewall is not available on this host.</td></tr>`;
+      const unavailHtml = `<tr><td colspan="6" class="empty-state">UFW firewall is not available on this host.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(fwTbody, unavailHtml);
+      } else {
+        fwTbody.innerHTML = unavailHtml;
+      }
     } else {
       const rules = Array.isArray(firewallData.rules) ? firewallData.rules : [];
       if (rules.length === 0) {
         const msg = firewallData.enabled
           ? "No UFW firewall rules configured."
           : "UFW firewall is inactive or has no rules configured.";
-        fwTbody.innerHTML = `<tr><td colspan="6" class="empty-state">${escapeHtml(msg)}</td></tr>`;
+        const emptyFwHtml = `<tr><td colspan="6" class="empty-state">${escapeHtml(msg)}</td></tr>`;
+        if (typeof reconcileKeyedTbody === "function") {
+          reconcileKeyedTbody(fwTbody, emptyFwHtml);
+        } else {
+          fwTbody.innerHTML = emptyFwHtml;
+        }
       } else {
-        fwTbody.innerHTML = rules
-          .map((r) => {
+        const fwRowsHtml = rules
+          .map((r, idx) => {
             const actUpper = String(r.action || "ALLOW").toUpperCase();
             let actClass = "status-badge status-ok";
             if (actUpper.includes("DENY") || actUpper.includes("REJECT")) {
@@ -18622,9 +19335,10 @@ function renderNetworkSecurity(portsData, firewallData) {
             const toDisplay = `${r.to_port || "-"}${protoSuffix}`;
             const fromDisplay = r.from_ip || "Anywhere";
             const typeLabel = r.v6 ? "IPv6" : "IPv4";
+            const fwKey = `fw:${escapeHtml(String(r.index ?? idx))}:${r.v6 ? "6" : "4"}`;
 
             return `
-              <tr>
+              <tr data-row-key="${fwKey}">
                 <td class="mono-text font-bold">${escapeHtml(r.index)}</td>
                 <td><span class="${actClass}">${escapeHtml(actUpper)}</span></td>
                 <td class="mono-text font-bold">${escapeHtml(toDisplay)}</td>
@@ -18640,7 +19354,15 @@ function renderNetworkSecurity(portsData, firewallData) {
           })
           .join("");
 
+        if (typeof reconcileKeyedTbody === "function") {
+          reconcileKeyedTbody(fwTbody, fwRowsHtml);
+        } else {
+          fwTbody.innerHTML = fwRowsHtml;
+        }
+
         fwTbody.querySelectorAll(".btn-firewall-delete-rule").forEach((btn) => {
+          if (btn._vigilClickBound) return;
+          btn._vigilClickBound = true;
           btn.addEventListener("click", () => {
             const idx = parseInt(btn.getAttribute("data-index") || "0", 10);
             if (idx > 0) {
@@ -18928,9 +19650,14 @@ function renderSshSecurity(sshData) {
     const combinedOffenders = Array.from(offenderMap.values());
 
     if (combinedOffenders.length === 0) {
-      offendersTbody.innerHTML = `<tr><td colspan="6" class="empty-state">No failed SSH login offenders or banned IPs detected.</td></tr>`;
+      const emptyOffHtml = `<tr><td colspan="6" class="empty-state">No failed SSH login offenders or banned IPs detected.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(offendersTbody, emptyOffHtml);
+      } else {
+        offendersTbody.innerHTML = emptyOffHtml;
+      }
     } else {
-      offendersTbody.innerHTML = combinedOffenders
+      const offRowsHtml = combinedOffenders
         .map((item) => {
           const ipSafe = escapeHtml(item.ip);
           const countDisplay = item.count > 0 ? String(item.count) : "-";
@@ -18954,7 +19681,7 @@ function renderSshSecurity(sshData) {
             : `<button type="button" class="btn-ban-ip" data-ban-ip="${ipSafe}" title="Ban ${ipSafe}">Ban IP</button>`;
 
           return `
-            <tr>
+            <tr data-row-key="offender:${ipSafe}">
               <td class="mono-text font-bold">${ipSafe}</td>
               <td class="mono-text font-bold">${escapeHtml(countDisplay)}</td>
               <td>${usersList}</td>
@@ -18969,6 +19696,11 @@ function renderSshSecurity(sshData) {
           `;
         })
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(offendersTbody, offRowsHtml);
+      } else {
+        offendersTbody.innerHTML = offRowsHtml;
+      }
     }
   }
 
@@ -18983,17 +19715,22 @@ function renderSshSecurity(sshData) {
   const sessionsTbody = document.getElementById("sec-sessions-tbody");
   if (sessionsTbody) {
     if (activeSessions.length === 0) {
-      sessionsTbody.innerHTML = `<tr><td colspan="5" class="empty-state">No active interactive SSH or TTY login sessions.</td></tr>`;
+      const emptySessHtml = `<tr><td colspan="5" class="empty-state">No active interactive SSH or TTY login sessions.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(sessionsTbody, emptySessHtml);
+      } else {
+        sessionsTbody.innerHTML = emptySessHtml;
+      }
     } else {
-      sessionsTbody.innerHTML = activeSessions
-        .map((s) => {
+      const sessRowsHtml = activeSessions
+        .map((s, idx) => {
           const user = escapeHtml(s.username || "unknown");
           const tty = escapeHtml(s.terminal || "-");
           const host = escapeHtml(s.host || "local");
           const pid = s.pid ? escapeHtml(String(s.pid)) : "-";
           const started = escapeHtml(s.started_iso || "-");
           return `
-            <tr>
+            <tr data-row-key="sess:${user}:${tty}:${pid}:${idx}">
               <td class="font-bold">${user}</td>
               <td><span class="kind-badge">${tty}</span></td>
               <td class="mono-text">${host}</td>
@@ -19003,6 +19740,11 @@ function renderSshSecurity(sshData) {
           `;
         })
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(sessionsTbody, sessRowsHtml);
+      } else {
+        sessionsTbody.innerHTML = sessRowsHtml;
+      }
     }
   }
 
@@ -19032,12 +19774,17 @@ function renderSshSecurity(sshData) {
     });
 
     if (rows.length === 0) {
-      recentAuthTbody.innerHTML = `<tr><td colspan="5" class="empty-state">No recent authentication failures or login history recorded.</td></tr>`;
+      const emptyAuthHtml = `<tr><td colspan="5" class="empty-state">No recent authentication failures or login history recorded.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(recentAuthTbody, emptyAuthHtml);
+      } else {
+        recentAuthTbody.innerHTML = emptyAuthHtml;
+      }
     } else {
-      recentAuthTbody.innerHTML = rows
+      const authRowsHtml = rows
         .map(
-          (r) => `
-            <tr>
+          (r, idx) => `
+            <tr data-row-key="auth:${idx}:${escapeHtml(r.user)}:${escapeHtml(r.host)}">
               <td class="mono-text text-secondary">${escapeHtml(r.time)}</td>
               <td>${r.badge}</td>
               <td class="font-bold">${escapeHtml(r.user)}</td>
@@ -19047,6 +19794,11 @@ function renderSshSecurity(sshData) {
           `
         )
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(recentAuthTbody, authRowsHtml);
+      } else {
+        recentAuthTbody.innerHTML = authRowsHtml;
+      }
     }
   }
 }
@@ -19202,6 +19954,9 @@ async function fetchBackups() {
     }
     const data = await resp.json();
     cachedBackupsData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("backups", data);
+    }
     renderBackups(data);
     updateBackupsNavBadge();
   } catch (err) {
@@ -19248,9 +20003,14 @@ function renderBackups(data) {
   const targetsTbody = document.getElementById("backup-targets-tbody");
   if (targetsTbody) {
     if (savedTargets.length === 0) {
-      targetsTbody.innerHTML = `<tr><td colspan="4" class="empty-state">No saved directory backup targets found. Add a host directory above.</td></tr>`;
+      const emptyTargetsHtml = `<tr><td colspan="4" class="empty-state">No saved directory backup targets found. Add a host directory above.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(targetsTbody, emptyTargetsHtml);
+      } else {
+        targetsTbody.innerHTML = emptyTargetsHtml;
+      }
     } else {
-      targetsTbody.innerHTML = savedTargets
+      const targetsRowsHtml = savedTargets
         .map((t) => {
           const targetId = t.id;
           const name = t.name || t.target_name || "backup";
@@ -19261,7 +20021,7 @@ function renderBackups(data) {
           if (excludesList) detailsParts.push(`Excludes: ${excludesList}`);
 
           return `
-            <tr>
+            <tr data-row-key="target:${escapeHtml(String(targetId ?? name))}">
               <td class="font-bold">
                 <span class="target-kind-badge kind-directory" style="margin-right: 6px;">DIR</span>
                 ${escapeHtml(name)}
@@ -19307,6 +20067,11 @@ function renderBackups(data) {
           `;
         })
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(targetsTbody, targetsRowsHtml);
+      } else {
+        targetsTbody.innerHTML = targetsRowsHtml;
+      }
     }
   }
 
@@ -19314,9 +20079,14 @@ function renderBackups(data) {
   const archivesTbody = document.getElementById("backup-archives-tbody");
   if (archivesTbody) {
     if (archives.length === 0) {
-      archivesTbody.innerHTML = `<tr><td colspan="7" class="empty-state">No backup archives created yet. Run a backup above or schedule a job in Cron.</td></tr>`;
+      const emptyArchivesHtml = `<tr><td colspan="7" class="empty-state">No backup archives created yet. Run a backup above or schedule a job in Cron.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(archivesTbody, emptyArchivesHtml);
+      } else {
+        archivesTbody.innerHTML = emptyArchivesHtml;
+      }
     } else {
-      archivesTbody.innerHTML = archives
+      const archivesRowsHtml = archives
         .map((a) => {
           const filename = a.filename || "";
           const filenameSafe = escapeHtml(filename);
@@ -19332,7 +20102,7 @@ function renderBackups(data) {
           const downloadUrl = `/api/backups/archives/${encodeURIComponent(filename)}/download`;
 
           return `
-            <tr>
+            <tr data-row-key="archive:${filenameSafe}">
               <td class="mono-text font-bold">${filenameSafe}</td>
               <td>
                 <span class="target-kind-badge ${badgeClass}">${tType}</span>
@@ -19375,6 +20145,11 @@ function renderBackups(data) {
           `;
         })
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(archivesTbody, archivesRowsHtml);
+      } else {
+        archivesTbody.innerHTML = archivesRowsHtml;
+      }
     }
   }
 }
@@ -19847,6 +20622,9 @@ async function fetchCronJobs() {
     }
     const data = await resp.json();
     cachedCronData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("cron", data);
+    }
     renderCronJobs(data);
     updateBackupsNavBadge();
     const cronUpdatedEl = document.getElementById("cron-last-updated");
@@ -19885,9 +20663,14 @@ function renderCronJobs(data) {
   const jobsTbody = document.getElementById("cron-jobs-tbody");
   if (jobsTbody) {
     if (jobs.length === 0) {
-      jobsTbody.innerHTML = `<tr><td colspan="7" class="empty-state">No scheduled cron jobs configured. Create a job above to automate backups or maintenance tasks.</td></tr>`;
+      const emptyJobsHtml = `<tr><td colspan="7" class="empty-state">No scheduled cron jobs configured. Create a job above to automate backups or maintenance tasks.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(jobsTbody, emptyJobsHtml);
+      } else {
+        jobsTbody.innerHTML = emptyJobsHtml;
+      }
     } else {
-      jobsTbody.innerHTML = jobs
+      const jobsRowsHtml = jobs
         .map((job) => {
           const jobId = escapeHtml(String(job.id));
           const nameSafe = escapeHtml(job.name || "Unnamed Job");
@@ -19945,7 +20728,7 @@ function renderCronJobs(data) {
           const toggleLabel = job.enabled ? "Disable" : "Enable";
 
           return `
-            <tr>
+            <tr data-row-key="cron:${jobId}">
               <td class="font-bold">${nameSafe}</td>
               <td>
                 <div class="font-bold">${taskLabel}</div>
@@ -19996,6 +20779,11 @@ function renderCronJobs(data) {
           `;
         })
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(jobsTbody, jobsRowsHtml);
+      } else {
+        jobsTbody.innerHTML = jobsRowsHtml;
+      }
     }
   }
 
@@ -20003,10 +20791,15 @@ function renderCronJobs(data) {
   const runsTbody = document.getElementById("cron-runs-tbody");
   if (runsTbody) {
     if (recentRuns.length === 0) {
-      runsTbody.innerHTML = `<tr><td colspan="7" class="empty-state">No recent cron job executions recorded.</td></tr>`;
+      const emptyRunsHtml = `<tr><td colspan="7" class="empty-state">No recent cron job executions recorded.</td></tr>`;
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(runsTbody, emptyRunsHtml);
+      } else {
+        runsTbody.innerHTML = emptyRunsHtml;
+      }
     } else {
-      runsTbody.innerHTML = recentRuns
-        .map((r) => {
+      const runsRowsHtml = recentRuns
+        .map((r, idx) => {
           const jobName = escapeHtml(r.job_name || `Job #${r.job_id || ""}`);
           const taskType = escapeHtml(typeLabelMap.get(r.task_type) || r.task_type || "-");
           const trigger = escapeHtml(String(r.trigger_source || "schedule").toUpperCase());
@@ -20021,9 +20814,10 @@ function renderCronJobs(data) {
                 ? "status-info"
                 : "status-danger";
           const outputSafe = escapeHtml(r.output || "-");
+          const runKey = escapeHtml(String(r.id ?? `${r.job_id || ""}:${r.started_at || ""}:${idx}`));
 
           return `
-            <tr>
+            <tr data-row-key="cronrun:${runKey}">
               <td class="font-bold">${jobName}</td>
               <td>${taskType}</td>
               <td><span class="kind-badge">${trigger}</span></td>
@@ -20035,6 +20829,11 @@ function renderCronJobs(data) {
           `;
         })
         .join("");
+      if (typeof reconcileKeyedTbody === "function") {
+        reconcileKeyedTbody(runsTbody, runsRowsHtml);
+      } else {
+        runsTbody.innerHTML = runsRowsHtml;
+      }
     }
   }
 }
@@ -20562,7 +21361,9 @@ function initDashboard() {
   function toggleMobileNavDrawer() {
     if (appSidebar) {
       const isOpen = appSidebar.classList.toggle("mobile-open");
+      appSidebar.classList.remove("open");
       mobileNavBackdrop?.classList.toggle("active", isOpen);
+      sidebarBackdrop?.classList.remove("active");
     }
   }
 
@@ -20583,7 +21384,7 @@ function initDashboard() {
   // Auto-close mobile drawer when navigation links are clicked on mobile
   document.querySelectorAll(".sidebar-nav-item:not(.sidebar-nav-parent), .sidebar-submenu-item, .nav-link, .btn-sidebar-footer, .sidebar-footer button").forEach((el) => {
     el.addEventListener("click", () => {
-      if (window.innerWidth <= 768) {
+      if (window.innerWidth <= 768 || window.innerWidth <= 1024) {
         closeMobileNavDrawer();
       }
     });
@@ -20993,7 +21794,7 @@ function initDashboard() {
           wsConnection &&
           typeof window.WebSocket === "function" &&
           wsConnection.readyState === window.WebSocket.OPEN;
-        if (!isWsOpen) {
+        if (!isWsOpen && !sseConnected) {
           logsTimerId = setInterval(fetchContainerLogs, 3000);
         }
       } else {
