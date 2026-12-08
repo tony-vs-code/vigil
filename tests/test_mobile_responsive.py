@@ -115,6 +115,19 @@ class TestMobileResponsiveHTML(unittest.TestCase):
         elem = self.parser.elements_id = self.parser.elements_by_id["app-sidebar"]
         self.assertEqual(elem["tag"], "aside")
 
+    def test_single_hamburger_buttons_in_dom(self):
+        """Verify mobile (#btn-mobile-nav-toggle) and tablet (#sidebar-toggle-btn) hamburger buttons exist once each."""
+        self.assertIn("btn-mobile-nav-toggle", self.parser.elements_by_id)
+        self.assertIn("sidebar-toggle-btn", self.parser.elements_by_id)
+        self.assertIn("btn-toggle-sidebar", self.parser.elements_by_id)
+        hamburger_ids = [
+            attrs["id"]
+            for tag, attrs in self.parser.tags
+            if tag == "button"
+            and attrs.get("id") in ("btn-mobile-nav-toggle", "sidebar-toggle-btn")
+        ]
+        self.assertEqual(sorted(hamburger_ids), ["btn-mobile-nav-toggle", "sidebar-toggle-btn"])
+
 
 class TestMobileResponsiveCSS(unittest.TestCase):
     """Validates mobile-first and responsive CSS rules in static/styles.css."""
@@ -122,6 +135,8 @@ class TestMobileResponsiveCSS(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.css_content = STYLES_CSS.read_text(encoding="utf-8")
+        cls.tablet_blocks_1024 = extract_media_blocks(cls.css_content, "max-width: 1024px")
+        cls.all_1024_content = "\n".join(cls.tablet_blocks_1024)
         cls.mobile_blocks_768 = extract_media_blocks(cls.css_content, "max-width: 768px")
         cls.all_768_content = "\n".join(cls.mobile_blocks_768)
         cls.mobile_blocks_600 = extract_media_blocks(cls.css_content, "max-width: 600px")
@@ -267,6 +282,110 @@ class TestMobileResponsiveCSS(unittest.TestCase):
             self.all_600_content,
             r"(?:\.table-controls-bar|\.view-controls)[^{]*\{[^}]*flex-direction\s*:\s*column",
             "Table controls must stack vertically (flex-direction: column) on screens <= 600px",
+        )
+
+    def test_single_hamburger_on_mobile_and_tablet(self):
+        """Verify only one 3-line hamburger renders on mobile (<= 768px) and tablet (769px-1024px)."""
+        # Base state: both mobile and tablet hamburgers hidden on desktop
+        self.assertRegex(
+            self.css_content,
+            r"\.btn-sidebar-toggle\s*\{[^}]*display\s*:\s*none",
+            ".btn-sidebar-toggle must default to display: none on desktop",
+        )
+        self.assertRegex(
+            self.css_content,
+            r"#btn-mobile-nav-toggle\s*,\s*\.btn-mobile-nav-toggle\s*\{[^}]*display\s*:\s*none",
+            "#btn-mobile-nav-toggle must default to display: none on desktop",
+        )
+
+        # Tablet (769px-1024px): only .btn-sidebar-toggle is shown; #btn-mobile-nav-toggle is NOT shown
+        self.assertTrue(len(self.tablet_blocks_1024) > 0, "@media (max-width: 1024px) must exist")
+        self.assertRegex(
+            self.all_1024_content,
+            r"\.btn-sidebar-toggle\s*\{[^}]*display\s*:\s*inline-flex\s*!important",
+            ".btn-sidebar-toggle must be inline-flex !important on tablet (<= 1024px)",
+        )
+        self.assertNotRegex(
+            self.all_1024_content,
+            r"(?:#btn-mobile-nav-toggle|\.btn-mobile-nav-toggle)[^{]*\{[^}]*display\s*:\s*(?:flex|inline-flex|block)",
+            "#btn-mobile-nav-toggle must remain hidden on tablet (769px-1024px)",
+        )
+
+        # Mobile (<= 768px): rule must appear AFTER tablet rule so cascade hides tablet toggle/backdrop
+        idx_1024 = self.css_content.find(".btn-sidebar-toggle {\n    display: inline-flex !important;")
+        idx_768 = self.css_content.find("#btn-mobile-nav-toggle,\n  .btn-mobile-nav-toggle {\n    display: flex !important;")
+        self.assertNotEqual(idx_1024, -1)
+        self.assertNotEqual(idx_768, -1)
+        self.assertGreater(idx_768, idx_1024, "@media (max-width: 768px) toggle rules must override @media (max-width: 1024px)")
+
+        # Mobile hides .btn-sidebar-toggle, #sidebar-toggle-btn, #sidebar-backdrop, .sidebar-backdrop
+        hide_match = re.search(
+            r"([^{}]*#sidebar-toggle-btn[^{}]*)\{([^}]*)\}",
+            self.all_768_content,
+        )
+        self.assertIsNotNone(hide_match, "Mobile hide rule for #sidebar-toggle-btn not found in @media (max-width: 768px)")
+        hide_selectors, hide_body = hide_match.group(1), hide_match.group(2)
+        for sel in (
+            "#sidebar-toggle-btn",
+            ".btn-sidebar-toggle",
+            "#sidebar-backdrop",
+            ".sidebar-backdrop",
+        ):
+            self.assertIn(sel, hide_selectors, f"{sel} must be hidden in @media (max-width: 768px)")
+        self.assertRegex(hide_body, r"display\s*:\s*none\s*!important")
+
+        # Mobile shows #btn-mobile-nav-toggle as display: flex !important
+        self.assertRegex(
+            self.all_768_content,
+            r"#btn-mobile-nav-toggle[^{]*\{[^}]*display\s*:\s*flex\s*!important",
+            "#btn-mobile-nav-toggle must have display: flex !important in @media (max-width: 768px)",
+        )
+
+    def test_desktop_collapse_chevron_hidden_and_collapsed_drawer_overrides_on_mobile(self):
+        """Verify #btn-toggle-sidebar is hidden on mobile and .sidebar-collapsed keeps drawer 280px with visible labels."""
+        hide_match = re.search(
+            r"([^{}]*#btn-toggle-sidebar[^{}]*)\{([^}]*)\}",
+            self.all_768_content,
+        )
+        self.assertIsNotNone(hide_match, "Mobile hide rule for #btn-toggle-sidebar not found")
+        self.assertIn("#btn-toggle-sidebar", hide_match.group(1))
+        self.assertIn(".btn-toggle-sidebar", hide_match.group(1))
+        self.assertRegex(hide_match.group(2), r"display\s*:\s*none\s*!important")
+
+        # .app-layout.sidebar-collapsed drawer stays 280px wide
+        self.assertRegex(
+            self.all_768_content,
+            r"\.app-layout\.sidebar-collapsed\s+#app-sidebar[^{]*\{[^}]*width\s*:\s*280px\s*!important",
+            "Mobile drawer must remain 280px !important even when .sidebar-collapsed is set",
+        )
+        # Labels, brand info, headings, and footer spans remain visible inside mobile drawer
+        self.assertRegex(
+            self.all_768_content,
+            r"\.app-layout\.sidebar-collapsed\s+\.sidebar-brand-info\s*\{[^}]*display\s*:\s*flex\s*!important",
+        )
+        self.assertRegex(
+            self.all_768_content,
+            r"\.app-layout\.sidebar-collapsed\s+\.sidebar-nav-heading\s*\{[^}]*display\s*:\s*block\s*!important",
+        )
+        self.assertRegex(
+            self.all_768_content,
+            r"\.app-layout\.sidebar-collapsed\s+\.sidebar-nav-item\s+span:not\(\.nav-tab-badge\)\s*\{[^}]*display\s*:\s*inline\s*!important",
+        )
+        self.assertRegex(
+            self.all_768_content,
+            r"\.app-layout\.sidebar-collapsed\s+\.sidebar-footer-btn\s+span[^{]*\{[^}]*display\s*:\s*inline\s*!important",
+        )
+        self.assertRegex(
+            self.all_768_content,
+            r"\.app-layout\.sidebar-collapsed\s+\.user-info[^{]*\{[^}]*display\s*:\s*block\s*!important",
+        )
+
+    def test_taskmgr_speed_label_hidden_narrow_viewports(self):
+        """Verify .taskmgr-speed-label is hidden under @media (max-width: 600px)."""
+        self.assertRegex(
+            self.all_600_content,
+            r"\.taskmgr-speed-label\s*\{[^}]*display\s*:\s*none\b",
+            ".taskmgr-speed-label must be display: none in @media (max-width: 600px)",
         )
 
 

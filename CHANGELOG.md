@@ -2,6 +2,17 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.8.0] - 2026-12-08
+### Added
+- **Single-Stream SSE Live View Multiplexing (`api.py`, `static/app.js`)**: Added `POST /api/stream/subscribe` (`client_id`, `view`, `subtab`, `container_id`, `clear_logs`) and hash-diffed `live_sse_views_worker` over `/api/events` so all active dashboard views and container logs receive live `module_update` and `container_logs` payloads over a single SSE stream without duplicate WebSocket/SSE connections or login request storms.
+- **Keyed In-Place DOM Reconciliation & `VigilLiveStore` (`static/app.js`)**: Added `reconcileKeyedTbody` to replace destructive `tbody.innerHTML` rebuilds with non-destructive keyed table updates, `_vigilClickBound` listener guards against duplicate bindings, and `VigilLiveStore` `stale-while-revalidate` caching across all views for zero-flicker tab switching.
+- **Updated Capabilities & Roadmap (`README.md`)**: Updated `README.md` feature matrix (7-day Time-Machine, SMART/RAID, Compose/Registries/PTY Terminal, Services/Processes/Streaming Packages, Security/Audit, Probes/Backups/Cron/Notifications) and upcoming roadmap.
+
+### Fixed
+- **Mobile Single-Hamburger Navigation & Topbar Polish (`static/styles.css`)**: Hid tablet/desktop sidebar toggles on `<= 768px` to eliminate duplicate hamburger icons, enforced full `280px` mobile drawer width when the desktop sidebar is collapsed, and hid `.taskmgr-speed-label` on `<= 600px`.
+- **`api_websocket` Interval Handling (`api.py`)**: Fixed system interval configuration checks in `api_websocket`.
+- **QA Quality Gate (`tests/test_sse_stream.py`, `tests/test_mobile_responsive.py`, `test_main.py`)**: Verified with `599` passing tests, `8` passing subtests, `0` failures, `0` contract errors (`77` API routes / `818` DOM IDs aligned), `0` duplicate HTML IDs, and Public Repo Hygiene clean (`HYGIENE_CLEAN`).
+
 ## [1.7.4] - 2026-12-05
 ### Fixed
 - **GHCR (`ghcr.io`) & Container Registry Pull Auth Hardening & Diagnostics (`main.py`, `api.py`, `static/index.html`, `static/app.js`, `static/styles.css`)**:

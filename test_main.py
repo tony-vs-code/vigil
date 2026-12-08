@@ -8970,7 +8970,9 @@ unused devices: <none>
         self.assertIn("fetchSystemGroups", self.app_js)
         users_switch_idx = self.app_js.find("else if (isUsers)")
         self.assertGreater(users_switch_idx, -1)
-        users_snippet = self.app_js[users_switch_idx:users_switch_idx + 600]
+        next_branch_idx = self.app_js.find("else if (isAudit)", users_switch_idx)
+        self.assertGreater(next_branch_idx, users_switch_idx)
+        users_snippet = self.app_js[users_switch_idx:next_branch_idx]
         self.assertIn("fetchSystemGroups()", users_snippet)
 
 

@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 import api
 import main
-from test_main import asgi_get
+from fastapi import WebSocketDisconnect
+from test_main import asgi_get, asgi_post
 
 
 def parse_sse_block(block: str) -> dict[str, str]:
@@ -1896,4 +1897,1063 @@ vm.runInContext(appJs, ctx);
         js_path = root / "static" / "app.js"
         res = subprocess.run(["node", "--check", str(js_path)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"node --check failed: {res.stderr}")
+
+
+class TestSSEViewSubscriptionsAndReconciliation(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_sse_views.sqlite3"
+        self._orig_db = main.RAID_STATE_DB
+        main.RAID_STATE_DB = self.db_path
+        main.init_state_db()
+        main.create_user("sseadmin", "password123", email="sseadmin@test.local")
+        self.token = main.create_session("sseadmin")
+        self.auth_cookies = {"session_token": self.token}
+        self.auth_headers = {"Authorization": f"Bearer {self.token}"}
+        api._sse_subscriptions.clear()
+        api._last_sse_module_hashes.clear()
+        api._last_sse_container_logs.clear()
+        api.ws_manager.active_connections.clear()
+        for q in list(api.sse_manager.subscribers):
+            api.sse_manager.unsubscribe(q)
+
+    def tearDown(self):
+        api._sse_subscriptions.clear()
+        api._last_sse_module_hashes.clear()
+        api._last_sse_container_logs.clear()
+        api.ws_manager.active_connections.clear()
+        for q in list(api.sse_manager.subscribers):
+            api.sse_manager.unsubscribe(q)
+        main.RAID_STATE_DB = self._orig_db
+        self.temp_dir.cleanup()
+
+    # -------------------------------------------------------------------------
+    # Backend: POST /api/stream/subscribe, Hash Deduplication, WS Interval
+    # -------------------------------------------------------------------------
+    def test_stream_subscribe_auth_and_broadcast_and_clear_logs(self):
+        # 1. Unauthenticated returns 401
+        unauth = asgi_post(
+            api.app,
+            "/api/stream/subscribe",
+            json_body={"client_id": "cli-unauth", "view": "processes"},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        fake_processes = {
+            "processes": [{"pid": 101, "name": "python3", "cpu_percent": 4.2, "memory_percent": 1.1}],
+            "summary": {"total_processes": 1, "running_count": 1, "sleeping_count": 0},
+        }
+        fake_docker_status = {"installed": True, "running": True, "containers_running": 1}
+        fake_containers = [{"id": "c999", "name": "web-999", "image": "nginx:alpine", "state": "running"}]
+        fake_stacks = [{"name": "stack999", "status": "running", "running_count": 1, "containers_count": 1}]
+
+        q = api.sse_manager.subscribe()
+        try:
+            # 2. Authenticated subscribe to 'processes' updates _sse_subscriptions and broadcasts module_update
+            with patch.object(main, "get_process_list", return_value=fake_processes):
+                resp = asgi_post(
+                    api.app,
+                    "/api/stream/subscribe",
+                    json_body={"client_id": "cli-1", "view": "processes"},
+                    cookies=self.auth_cookies,
+                )
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body["status"], "ok")
+            self.assertEqual(body["client_id"], "cli-1")
+            self.assertEqual(body["view"], "processes")
+            self.assertEqual(body["module"], "processes")
+            self.assertIsNone(body["container_id"])
+            self.assertEqual(api._sse_subscriptions["cli-1"]["view"], "processes")
+            self.assertIsNone(api._sse_subscriptions["cli-1"]["container_id"])
+
+            self.assertFalse(q.empty())
+            evt_name, evt_data = q.get_nowait()
+            self.assertEqual(evt_name, "module_update")
+            self.assertEqual(evt_data["module"], "processes")
+            self.assertEqual(evt_data["processes"], fake_processes)
+
+            # 3. Subscribe to containers + container_id immediately broadcasts module_update AND container_logs
+            with (
+                patch.object(main.docker_mgr, "get_status", return_value=fake_docker_status),
+                patch.object(main.docker_mgr, "list_containers", return_value=fake_containers),
+                patch.object(main.docker_mgr, "list_stacks", return_value=fake_stacks),
+                patch.object(main.docker_mgr, "get_container_logs", return_value="ready on port 80\n"),
+            ):
+                resp2 = asgi_post(
+                    api.app,
+                    "/api/stream/subscribe",
+                    json_body={
+                        "client_id": "cli-1",
+                        "view": "containers",
+                        "subtab": "containers",
+                        "container_id": "c999",
+                    },
+                    cookies=self.auth_cookies,
+                )
+            self.assertEqual(resp2.status_code, 200)
+            self.assertEqual(resp2.json()["container_id"], "c999")
+            self.assertEqual(api._sse_subscriptions["cli-1"]["container_id"], "c999")
+
+            emitted = []
+            while not q.empty():
+                emitted.append(q.get_nowait())
+            emitted_by_evt = {name: data for name, data in emitted}
+            self.assertIn("module_update", emitted_by_evt)
+            self.assertEqual(emitted_by_evt["module_update"]["module"], "docker")
+            self.assertIn("container_logs", emitted_by_evt)
+            self.assertEqual(emitted_by_evt["container_logs"]["container_id"], "c999")
+            self.assertIn("ready on port 80", emitted_by_evt["container_logs"]["logs"])
+
+            # 4. Empty container_id clears container_id cleanly
+            with (
+                patch.object(main.docker_mgr, "get_status", return_value=fake_docker_status),
+                patch.object(main.docker_mgr, "list_containers", return_value=fake_containers),
+                patch.object(main.docker_mgr, "list_stacks", return_value=fake_stacks),
+            ):
+                resp3 = asgi_post(
+                    api.app,
+                    "/api/stream/subscribe",
+                    json_body={"client_id": "cli-1", "view": "containers", "container_id": ""},
+                    cookies=self.auth_cookies,
+                )
+            self.assertEqual(resp3.status_code, 200)
+            self.assertIsNone(resp3.json()["container_id"])
+            self.assertIsNone(api._sse_subscriptions["cli-1"]["container_id"])
+
+            # Drain queue
+            while not q.empty():
+                q.get_nowait()
+
+            # 5. Re-attach container_id, then clear with clear_logs=True
+            with (
+                patch.object(main.docker_mgr, "get_status", return_value=fake_docker_status),
+                patch.object(main.docker_mgr, "list_containers", return_value=fake_containers),
+                patch.object(main.docker_mgr, "list_stacks", return_value=fake_stacks),
+                patch.object(main.docker_mgr, "get_container_logs", return_value="logs\n"),
+            ):
+                asgi_post(
+                    api.app,
+                    "/api/stream/subscribe",
+                    json_body={"client_id": "cli-1", "view": "containers", "container_id": "c999"},
+                    cookies=self.auth_cookies,
+                )
+            while not q.empty():
+                q.get_nowait()
+
+            with patch.object(main, "get_process_list", return_value=fake_processes):
+                resp4 = asgi_post(
+                    api.app,
+                    "/api/stream/subscribe",
+                    json_body={"client_id": "cli-1", "view": "processes", "clear_logs": True},
+                    cookies=self.auth_cookies,
+                )
+            self.assertEqual(resp4.status_code, 200)
+            self.assertIsNone(resp4.json()["container_id"])
+            self.assertIsNone(api._sse_subscriptions["cli-1"]["container_id"])
+            emitted_after_clear = []
+            while not q.empty():
+                emitted_after_clear.append(q.get_nowait()[0])
+            self.assertEqual(emitted_after_clear, ["module_update"])
+        finally:
+            api.sse_manager.unsubscribe(q)
+
+    def test_compute_module_payload_hash_and_emit_if_changed_dedup(self):
+        payload_1 = {
+            "type": "module_update",
+            "module": "system",
+            "timestamp": 1000.0,
+            "system": {
+                "timestamp": 1000.5,
+                "cpu_percent": 22.5,
+                "nested": [{"timestamp": 999.0, "val": "ok"}],
+            },
+        }
+        payload_2 = {
+            "type": "module_update",
+            "module": "system",
+            "timestamp": 2000.0,
+            "system": {
+                "timestamp": 2000.5,
+                "cpu_percent": 22.5,
+                "nested": [{"timestamp": 1999.0, "val": "ok"}],
+            },
+        }
+        payload_3 = {
+            "type": "module_update",
+            "module": "system",
+            "timestamp": 2000.0,
+            "system": {
+                "timestamp": 2000.5,
+                "cpu_percent": 48.0,
+                "nested": [{"timestamp": 1999.0, "val": "ok"}],
+            },
+        }
+
+        h1 = api._compute_module_payload_hash(payload_1)
+        h2 = api._compute_module_payload_hash(payload_2)
+        h3 = api._compute_module_payload_hash(payload_3)
+        self.assertEqual(h1, h2)
+        self.assertNotEqual(h1, h3)
+
+        async def _test():
+            q = api.sse_manager.subscribe()
+            try:
+                with patch.object(
+                    api,
+                    "_build_module_update",
+                    new=AsyncMock(side_effect=[payload_1, payload_2, payload_3]),
+                ):
+                    await api._emit_sse_module_if_changed("system")
+                    self.assertEqual(q.qsize(), 1)
+                    evt, first_sent = q.get_nowait()
+                    self.assertEqual(evt, "module_update")
+                    self.assertEqual(first_sent["system"]["cpu_percent"], 22.5)
+
+                    # Only volatile timestamps changed -> suppressed!
+                    await api._emit_sse_module_if_changed("system")
+                    self.assertTrue(q.empty())
+
+                    # Non-timestamp metric changed -> emitted immediately!
+                    await api._emit_sse_module_if_changed("system")
+                    self.assertEqual(q.qsize(), 1)
+                    evt2, second_sent = q.get_nowait()
+                    self.assertEqual(evt2, "module_update")
+                    self.assertEqual(second_sent["system"]["cpu_percent"], 48.0)
+            finally:
+                api.sse_manager.unsubscribe(q)
+
+        asyncio.run(_test())
+
+    def test_api_websocket_respects_system_interval(self):
+        async def _test():
+            fake_snapshot = {
+                "type": "snapshot",
+                "raid": {"status": "clean"},
+                "system": {"timestamp": 1.0, "cpu_percent": 10.0},
+            }
+            fake_sys_update = {
+                "type": "module_update",
+                "module": "system",
+                "system": {"timestamp": 2.0, "cpu_percent": 15.0},
+            }
+
+            mock_ws = MagicMock()
+            mock_ws.query_params = {"token": self.token}
+            mock_ws.headers = {}
+            mock_ws.cookies = {}
+            mock_ws.accept = AsyncMock()
+            mock_ws.close = AsyncMock()
+            mock_ws.send_json = AsyncMock()
+            mock_ws.receive_text = MagicMock(return_value=None)
+
+            # 5 timeouts of 0.5s (= 2.5s elapsed total) with system interval = 2s:
+            # tick 1 (0.5s), tick 2 (1.0s), tick 3 (1.5s) -> NO system update
+            # tick 4 (2.0s >= 2s) -> 1 system update, elapsed resets to 0.0
+            # tick 5 (0.5s) -> NO system update
+            # call 6 -> WebSocketDisconnect
+            wait_side_effects = [
+                asyncio.TimeoutError(),
+                asyncio.TimeoutError(),
+                asyncio.TimeoutError(),
+                asyncio.TimeoutError(),
+                asyncio.TimeoutError(),
+                WebSocketDisconnect(code=1000),
+            ]
+
+            with (
+                patch.object(
+                    main,
+                    "get_refresh_intervals",
+                    return_value={"system": 2, "raid": 0, "notifications": 0, "docker": 0},
+                ),
+                patch.object(api, "_build_full_snapshot", return_value=fake_snapshot),
+                patch.object(api, "_build_module_update", new=AsyncMock(return_value=fake_sys_update)),
+                patch("asyncio.wait_for", side_effect=wait_side_effects),
+            ):
+                await api.api_websocket(mock_ws)
+
+            sent_payloads = [call.args[0] for call in mock_ws.send_json.call_args_list]
+            snapshot_msgs = [p for p in sent_payloads if p.get("type") == "snapshot"]
+            system_msgs = [
+                p for p in sent_payloads
+                if p.get("type") == "module_update" and p.get("module") == "system"
+            ]
+            self.assertEqual(len(snapshot_msgs), 1)
+            self.assertEqual(
+                len(system_msgs),
+                1,
+                f"Expected exactly 1 system update across 5x0.5s ticks when interval=2s, got {len(system_msgs)}",
+            )
+
+        asyncio.run(_test())
+
+    # -------------------------------------------------------------------------
+    # Frontend Node VM: Auth Transport Selection, All-Module SSE Rendering,
+    #                   and Keyed DOM Reconciliation Identity & Listener Safety
+    # -------------------------------------------------------------------------
+    def test_frontend_node_vm_on_authenticated_success_prefers_sse_no_duplicate_ws(self):
+        root = Path(__file__).resolve().parent.parent
+        js_path = root / "static" / "app.js"
+
+        node_script = f"""
+const fs = require('fs');
+const vm = require('vm');
+
+function createMockEl(id) {{
+  const classes = new Set();
+  return {{
+    id,
+    style: {{}},
+    dataset: {{}},
+    children: [],
+    textContent: '',
+    innerHTML: '',
+    value: '',
+    addEventListener: () => {{}},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    setAttribute: () => {{}},
+    getAttribute: () => null,
+    classList: {{
+      add: (...c) => c.forEach(x => classes.add(x)),
+      remove: (...c) => c.forEach(x => classes.delete(x)),
+      contains: (c) => classes.has(c),
+      toggle: (c, f) => (f === undefined ? (classes.has(c) ? (classes.delete(c), false) : (classes.add(c), true)) : (f ? classes.add(c) : classes.delete(c), Boolean(f))),
+    }},
+  }};
+}}
+
+function runAuthCase(withEventSource) {{
+  const elements = {{}};
+  const getEl = (id) => (elements[id] || (elements[id] = createMockEl(id)));
+
+  class MockEventSource {{
+    constructor(url) {{
+      this.url = url;
+      this.listeners = {{}};
+      MockEventSource.instances.push(this);
+    }}
+    addEventListener(e, fn) {{ (this.listeners[e] = this.listeners[e] || []).push(fn); }}
+    removeEventListener() {{}}
+    close() {{ this.closed = true; }}
+  }}
+  MockEventSource.instances = [];
+
+  class MockWebSocket {{
+    constructor(url) {{
+      this.url = url;
+      this.readyState = 1;
+      MockWebSocket.instances.push(this);
+    }}
+    send() {{}}
+    close() {{ this.readyState = 3; }}
+  }}
+  MockWebSocket.OPEN = 1;
+  MockWebSocket.CLOSED = 3;
+  MockWebSocket.instances = [];
+
+  const winObj = {{
+    WebSocket: MockWebSocket,
+    location: {{ protocol: 'http:', host: 'localhost:8000', hash: '', pathname: '/' }},
+    addEventListener: () => {{}},
+    setTimeout: () => 1,
+    clearTimeout: () => {{}},
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    requestAnimationFrame: (cb) => cb(),
+  }};
+  if (withEventSource) {{
+    winObj.EventSource = MockEventSource;
+  }}
+
+  const ctx = vm.createContext({{
+    document: {{
+      getElementById: getEl,
+      createElement: (tag) => createMockEl(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {{}},
+    }},
+    window: winObj,
+    WebSocket: MockWebSocket,
+    localStorage: {{ getItem: () => 'jwt_tok', setItem: () => {{}}, removeItem: () => {{}} }},
+    history: {{ replaceState: () => {{}} }},
+    console: console,
+    setTimeout: () => 1,
+    clearTimeout: () => {{}},
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    requestAnimationFrame: (cb) => cb(),
+    TextDecoder,
+    TextEncoder,
+    URLSearchParams,
+    Headers,
+    fetch: async () => ({{ ok: true, status: 200, json: async () => ({{}}) }}),
+  }});
+
+  const appJs = fs.readFileSync({json.dumps(str(js_path))}, 'utf-8');
+  vm.runInContext(appJs, ctx);
+  vm.runInContext('onAuthenticatedSuccess("admin");', ctx);
+
+  return {{
+    sseCount: MockEventSource.instances.length,
+    wsCount: MockWebSocket.instances.length,
+    wsConnection: vm.runInContext('wsConnection', ctx),
+    sseSourceNonNull: vm.runInContext('sseSource !== null', ctx),
+    wsUrl: MockWebSocket.instances[0] ? MockWebSocket.instances[0].url : null,
+  }};
+}}
+
+const sseCase = runAuthCase(true);
+if (sseCase.sseCount !== 1) throw new Error("Expected 1 EventSource when EventSource supported, got " + sseCase.sseCount);
+if (sseCase.wsCount !== 0 || sseCase.wsConnection !== null) {{
+  throw new Error("Expected zero WebSockets when SSE supported, got wsCount=" + sseCase.wsCount);
+}}
+
+const wsFallbackCase = runAuthCase(false);
+if (wsFallbackCase.sseCount !== 0 || wsFallbackCase.sseSourceNonNull) {{
+  throw new Error("Expected no EventSource when undefined");
+}}
+if (wsFallbackCase.wsCount !== 1 || !wsFallbackCase.wsUrl.includes('/api/ws')) {{
+  throw new Error("Expected fallback WebSocket to /api/ws, got: " + JSON.stringify(wsFallbackCase));
+}}
+
+console.log("SUCCESS_AUTH_TRANSPORT_SELECTION");
+"""
+        res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node script failed: {res.stderr}\nOutput: {res.stdout}")
+        self.assertIn("SUCCESS_AUTH_TRANSPORT_SELECTION", res.stdout)
+
+    def test_frontend_node_vm_sse_module_update_all_views_update_store_and_dom(self):
+        root = Path(__file__).resolve().parent.parent
+        js_path = root / "static" / "app.js"
+
+        node_script = f"""
+const fs = require('fs');
+const vm = require('vm');
+
+function createMockElement(id, tagName = 'DIV') {{
+  const classes = new Set();
+  const attributes = {{}};
+  const children = [];
+  let _text = '';
+  const el = {{
+    id,
+    tagName: tagName.toUpperCase(),
+    style: {{}},
+    dataset: {{}},
+    children,
+    addEventListener: () => {{}},
+    appendChild: (c) => {{ children.push(c); c.parentElement = el; return c; }},
+    removeChild: (c) => {{ const i = children.indexOf(c); if (i !== -1) children.splice(i, 1); return c; }},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: {{
+      add: (...cls) => cls.forEach(c => classes.add(c)),
+      remove: (...cls) => cls.forEach(c => classes.delete(c)),
+      contains: (cls) => classes.has(cls),
+      toggle: (cls, force) => (force === undefined ? (classes.has(cls) ? (classes.delete(cls), false) : (classes.add(cls), true)) : (force ? classes.add(cls) : classes.delete(cls), Boolean(force))),
+    }},
+    get className() {{ return Array.from(classes).join(' '); }},
+    set className(val) {{ classes.clear(); (val || '').split(/\\s+/).filter(Boolean).forEach(c => classes.add(c)); }},
+    setAttribute: (n, v) => {{ attributes[n] = String(v); }},
+    getAttribute: (n) => (attributes[n] !== undefined ? attributes[n] : null),
+    removeAttribute: (n) => {{ delete attributes[n]; }},
+    value: '',
+    disabled: false,
+    get textContent() {{ return _text; }},
+    set textContent(v) {{ _text = String(v); }},
+    get innerHTML() {{ return _text; }},
+    set innerHTML(v) {{ _text = String(v); }},
+  }};
+  return el;
+}}
+
+const elements = {{}};
+const getEl = (id) => (elements[id] || (elements[id] = createMockElement(id)));
+
+class MockEventSource {{
+  constructor(url) {{
+    this.url = url;
+    this.listeners = {{}};
+    MockEventSource.instances.push(this);
+  }}
+  addEventListener(e, fn) {{ (this.listeners[e] = this.listeners[e] || []).push(fn); }}
+  removeEventListener() {{}}
+  close() {{ this.closed = true; }}
+  trigger(evt, data) {{
+    if (evt === 'open' && this.onopen) this.onopen({{ type: 'open' }});
+    for (const fn of (this.listeners[evt] || [])) {{
+      fn({{ type: evt, data: JSON.stringify(data) }});
+    }}
+  }}
+}}
+MockEventSource.instances = [];
+
+let fetchUrls = [];
+const ctx = vm.createContext({{
+  document: {{
+    getElementById: getEl,
+    createElement: (tag) => createMockElement('', tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {{}},
+  }},
+  window: {{
+    location: {{ protocol: 'http:', host: 'localhost:8000', hash: '', pathname: '/' }},
+    addEventListener: () => {{}},
+    setTimeout: () => 1,
+    clearTimeout: () => {{}},
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    requestAnimationFrame: (cb) => cb(),
+    EventSource: MockEventSource,
+  }},
+  localStorage: {{ getItem: () => 'tok', setItem: () => {{}}, removeItem: () => {{}} }},
+  history: {{ replaceState: () => {{}} }},
+  console: console,
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  requestAnimationFrame: (cb) => cb(),
+  TextDecoder,
+  TextEncoder,
+  Headers,
+  URLSearchParams,
+  fetch: async (url) => {{ fetchUrls.push(String(url)); return {{ ok: true, status: 200, json: async () => ({{}}) }}; }},
+}});
+
+const appJs = fs.readFileSync({json.dumps(str(js_path))}, 'utf-8');
+vm.runInContext(appJs, ctx);
+vm.runInContext('isAuthenticated = true; initSSEStream();', ctx);
+const sse = MockEventSource.instances[0];
+sse.trigger('open', {{}});
+const store = vm.runInContext('VigilLiveStore', ctx);
+const afterOpenFetchCount = fetchUrls.length;
+
+// 1. processes
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'processes',
+  processes: {{
+    processes: [{{ pid: 555, name: 'vigil-worker', username: 'vigil', cpu_percent: 18.4, memory_percent: 2.5, status: 'running', num_threads: 3 }}],
+    summary: {{ total_processes: 42, running_count: 2, sleeping_count: 40 }},
+  }},
+}});
+if (!store.getState('processes') || !getEl('processes-table-body').innerHTML.includes('vigil-worker')) {{
+  throw new Error('processes SSE module_update failed to update store/DOM');
+}}
+
+// 2. services
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'services',
+  services: {{
+    services: [{{ unit: 'caddy.service', name: 'caddy', active_state: 'active', sub_state: 'running', description: 'Caddy Web Server' }}],
+    summary: {{ total: 10, running: 9, failed: 0, inactive: 1 }},
+  }},
+}});
+if (!store.getState('services') || !getEl('services-table-body').innerHTML.includes('caddy.service')) {{
+  throw new Error('services SSE module_update failed to update store/DOM');
+}}
+
+// 3. docker
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'docker',
+  docker: {{ installed: true, running: true, containers_running: 1, containers_total: 1, stacks_total: 1, images_total: 2, volumes_total: 1 }},
+  containers: [{{ id: 'd111', name: 'grafana-live', image: 'grafana/grafana:latest', state: 'running', status: 'Up 10m', ports: '3000/tcp', stack: 'monitoring' }}],
+  stacks: [{{ name: 'monitoring', status: 'running', running_count: 1, containers_count: 1, managed: true }}],
+}});
+if (!store.getState('docker') || !getEl('docker-containers-tbody').innerHTML.includes('grafana-live') || !getEl('docker-stacks-tbody').innerHTML.includes('monitoring')) {{
+  throw new Error('docker SSE module_update failed to update store/DOM');
+}}
+
+// 4. security
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'security',
+  security: {{
+    ports: [{{ proto: 'tcp', ip: '0.0.0.0', port: 8443, is_public: true, process_name: 'caddy' }}],
+    summary: {{ total: 1, public: 1, local: 0 }},
+    firewall: {{ available: true, enabled: true, rules: [] }},
+    ssh_security: {{ active_sessions: [], banned_ips: [], top_offenders: [], failed_attempts_total: 0 }},
+  }},
+}});
+if (!store.getState('security') || !getEl('sec-ports-tbody').innerHTML.includes('8443')) {{
+  throw new Error('security SSE module_update failed to update store/DOM');
+}}
+
+// 5. backups (includes backups + cron_jobs)
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'backups',
+  backups: {{
+    backup_dir: '/var/lib/vigil/backups',
+    saved_targets: [{{ id: 1, name: 'appdata-cfg', source_path: '/srv/appdata', retain_count: 7 }}],
+    archives: [{{ filename: 'appdata-cfg-2026.tar.gz', size_bytes: 2048, created_at: 1700000000 }}],
+  }},
+  cron_jobs: {{ jobs: [{{ id: 2, name: 'Nightly Appdata', task_type: 'directory_backup', cron_expression: '0 3 * * *', enabled: true }}] }},
+  cron_runs: [{{ id: 12, job_id: 2, job_name: 'Nightly Appdata', status: 'success' }}],
+}});
+if (!store.getState('backups') || !store.getState('cron') || !getEl('backup-targets-tbody').innerHTML.includes('appdata-cfg') || !getEl('backup-archives-tbody').innerHTML.includes('appdata-cfg-2026.tar.gz') || !getEl('cron-jobs-tbody').innerHTML.includes('Nightly Appdata')) {{
+  throw new Error('backups SSE module_update failed to update store/DOM');
+}}
+
+// 6. probes
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'probes',
+  probes: [{{ id: 3, name: 'Edge Gateway', type: 'https', target: 'https://status.example.com', last_status: 'up', last_latency_ms: 14.2 }}],
+}});
+if (!store.getState('probes') || !getEl('probes-cards-grid').innerHTML.includes('Edge Gateway')) {{
+  throw new Error('probes SSE module_update failed to update store/DOM');
+}}
+
+// 7. users
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'users',
+  users: {{
+    users: [{{ username: 'sysadmin', uid: 1000, gid: 1000, name: 'System Admin', home: '/home/sysadmin', shell: '/bin/bash', is_system: false, groups: ['sudo'] }}],
+    summary: {{ total_users: 2, regular_users_count: 1, system_users_count: 1 }},
+  }},
+  groups: {{
+    groups: [{{ name: 'sysadmin', gid: 1000, members: ['sysadmin'], is_system: false }}],
+    summary: {{ total_groups: 2, regular_groups_count: 1 }},
+  }},
+}});
+if (!store.getState('users') || !store.getState('groups') || !getEl('users-table-body').innerHTML.includes('sysadmin')) {{
+  throw new Error('users SSE module_update failed to update store/DOM');
+}}
+
+// 8. audit
+sse.trigger('module_update', {{
+  type: 'module_update',
+  module: 'audit',
+  logs: [{{ id: 88, timestamp: 1700000100, event_type: 'firewall.ban', actor: 'sysadmin', severity: 'warning', ip_address: '198.51.100.9', description: 'Banned brute-force IP' }}],
+  total: 1,
+}});
+if (!store.getState('audit') || !getEl('audit-table-body').innerHTML.includes('Banned brute-force IP')) {{
+  throw new Error('audit SSE module_update failed to update store/DOM');
+}}
+
+if (fetchUrls.length !== afterOpenFetchCount) {{
+  throw new Error('Expected 0 fetch reloads during SSE module updates, got: ' + JSON.stringify(fetchUrls.slice(afterOpenFetchCount)));
+}}
+
+console.log("SUCCESS_ALL_SSE_MODULES_STORE_AND_DOM");
+"""
+        res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node script failed: {res.stderr}\nOutput: {res.stdout}")
+        self.assertIn("SUCCESS_ALL_SSE_MODULES_STORE_AND_DOM", res.stdout)
+
+    def test_frontend_node_vm_reconcile_keyed_tbody_preserves_identity_and_listeners(self):
+        root = Path(__file__).resolve().parent.parent
+        js_path = root / "static" / "app.js"
+
+        node_script = f"""
+const fs = require('fs');
+const vm = require('vm');
+
+// DOM-tree-capable mock with real HTML child parsing, NamedNodeMap-like attributes,
+// Text nodes (nodeType=3), Element nodes (nodeType=1), querySelectorAll, and click events.
+function decodeAttr(s) {{
+  return s.replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+}}
+
+function parseAttrs(attrStr) {{
+  const map = new Map();
+  const re = /([a-zA-Z0-9_:-]+)(?:\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+)))?/g;
+  let m;
+  while ((m = re.exec(attrStr)) !== null) {{
+    const name = m[1].toLowerCase();
+    const val = m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : ''));
+    map.set(name, decodeAttr(val));
+  }}
+  return map;
+}}
+
+function makeTextNode(val) {{
+  return {{
+    nodeType: 3,
+    nodeValue: String(val),
+    parentElement: null,
+    get textContent() {{ return this.nodeValue; }},
+    set textContent(v) {{ this.nodeValue = String(v); }},
+    cloneNode() {{ return makeTextNode(this.nodeValue); }},
+  }};
+}}
+
+function makeElement(tagName, id = '') {{
+  const attrMap = new Map();
+  if (id) attrMap.set('id', id);
+  const childNodes = [];
+  const listeners = {{}};
+
+  function syncClassFromAttr() {{
+    const raw = attrMap.get('class') || '';
+    classes.clear();
+    raw.split(/\\s+/).filter(Boolean).forEach(c => classes.add(c));
+  }}
+  function syncAttrFromClass() {{
+    const joined = Array.from(classes).join(' ');
+    if (joined) attrMap.set('class', joined);
+    else attrMap.delete('class');
+  }}
+  const classes = new Set();
+
+  const attributesProxy = new Proxy({{}}, {{
+    get(_, prop) {{
+      if (prop === 'length') return attrMap.size;
+      const idx = Number(prop);
+      if (!Number.isNaN(idx) && Number.isInteger(idx)) {{
+        const entries = Array.from(attrMap.entries());
+        if (idx >= 0 && idx < entries.length) {{
+          return {{ name: entries[idx][0], value: entries[idx][1] }};
+        }}
+        return undefined;
+      }}
+      return undefined;
+    }},
+  }});
+
+  function serializeChildren() {{
+    return childNodes.map(n => {{
+      if (n.nodeType === 3) return n.nodeValue;
+      const attrs = Array.from(n._attrMap.entries()).map(([k, v]) => ` ${{k}}="${{v}}"`).join('');
+      return `<${{n.tagName.toLowerCase()}}${{attrs}}>${{n.innerHTML}}</${{n.tagName.toLowerCase()}}>`;
+    }}).join('');
+  }}
+
+  const el = {{
+    nodeType: 1,
+    tagName: tagName.toUpperCase(),
+    _attrMap: attrMap,
+    attributes: attributesProxy,
+    style: {{}},
+    dataset: {{}},
+    parentElement: null,
+    disabled: false,
+    value: '',
+    get id() {{ return attrMap.get('id') || ''; }},
+    set id(v) {{ attrMap.set('id', String(v)); }},
+    get childNodes() {{ return childNodes; }},
+    get children() {{ return childNodes.filter(n => n.nodeType === 1); }},
+    get firstChild() {{ return childNodes[0] || null; }},
+    appendChild(node) {{
+      if (node.parentElement) node.parentElement.removeChild(node);
+      childNodes.push(node);
+      node.parentElement = el;
+      return node;
+    }},
+    removeChild(node) {{
+      const idx = childNodes.indexOf(node);
+      if (idx !== -1) childNodes.splice(idx, 1);
+      node.parentElement = null;
+      return node;
+    }},
+    insertBefore(node, ref) {{
+      if (node.parentElement) node.parentElement.removeChild(node);
+      const idx = ref ? childNodes.indexOf(ref) : -1;
+      if (idx !== -1) childNodes.splice(idx, 0, node);
+      else childNodes.push(node);
+      node.parentElement = el;
+      return node;
+    }},
+    contains(target) {{
+      let cur = target;
+      while (cur) {{
+        if (cur === el) return true;
+        cur = cur.parentElement;
+      }}
+      return false;
+    }},
+    hasAttribute(name) {{ return attrMap.has(String(name).toLowerCase()); }},
+    getAttribute(name) {{
+      const k = String(name).toLowerCase();
+      return attrMap.has(k) ? attrMap.get(k) : null;
+    }},
+    setAttribute(name, val) {{
+      const k = String(name).toLowerCase();
+      attrMap.set(k, String(val));
+      if (k === 'class') syncClassFromAttr();
+    }},
+    removeAttribute(name) {{
+      const k = String(name).toLowerCase();
+      attrMap.delete(k);
+      if (k === 'class') classes.clear();
+    }},
+    classList: {{
+      add: (...cls) => {{ cls.forEach(c => classes.add(c)); syncAttrFromClass(); }},
+      remove: (...cls) => {{ cls.forEach(c => classes.delete(c)); syncAttrFromClass(); }},
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => {{
+        const res = force === undefined ? (classes.has(c) ? (classes.delete(c), false) : (classes.add(c), true)) : (force ? (classes.add(c), true) : (classes.delete(c), false));
+        syncAttrFromClass();
+        return res;
+      }},
+    }},
+    get className() {{ return Array.from(classes).join(' '); }},
+    set className(val) {{
+      classes.clear();
+      (val || '').split(/\\s+/).filter(Boolean).forEach(c => classes.add(c));
+      syncAttrFromClass();
+    }},
+    get textContent() {{
+      return childNodes.map(n => n.textContent).join('');
+    }},
+    set textContent(val) {{
+      childNodes.length = 0;
+      if (val !== '') {{
+        const tn = makeTextNode(val);
+        tn.parentElement = el;
+        childNodes.push(tn);
+      }}
+    }},
+    get innerHTML() {{ return serializeChildren(); }},
+    set innerHTML(html) {{
+      childNodes.length = 0;
+      const str = String(html || '');
+      const stack = [el];
+      const tokenRe = /<\\/?([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+      const voidTags = new Set(['br', 'hr', 'img', 'input', 'meta', 'link']);
+      let m;
+      while ((m = tokenRe.exec(str)) !== null) {{
+        const parent = stack[stack.length - 1];
+        if (m[3] !== undefined) {{
+          if (m[3].trim() === '' && parent === el) continue;
+          const tn = makeTextNode(m[3]);
+          parent.appendChild(tn);
+        }} else {{
+          const full = m[0];
+          const tag = m[1].toLowerCase();
+          if (full.startsWith('</')) {{
+            for (let s = stack.length - 1; s >= 1; s--) {{
+              if (stack[s].tagName.toLowerCase() === tag) {{
+                stack.length = s;
+                break;
+              }}
+            }}
+          }} else {{
+            const child = makeElement(tag);
+            const attrs = parseAttrs(m[2] || '');
+            for (const [k, v] of attrs.entries()) child.setAttribute(k, v);
+            parent.appendChild(child);
+            const selfClose = full.endsWith('/>') || voidTags.has(tag);
+            if (!selfClose) stack.push(child);
+          }}
+        }}
+      }}
+    }},
+    cloneNode(deep) {{
+      const copy = makeElement(el.tagName);
+      for (const [k, v] of attrMap.entries()) copy.setAttribute(k, v);
+      if (deep) {{
+        for (const ch of childNodes) copy.appendChild(ch.cloneNode(true));
+      }}
+      return copy;
+    }},
+    addEventListener(evt, fn) {{
+      (listeners[evt] = listeners[evt] || []).push(fn);
+    }},
+    click() {{
+      for (const fn of (listeners.click || [])) fn({{ type: 'click', target: el, currentTarget: el }});
+    }},
+    querySelector(sel) {{ return this.querySelectorAll(sel)[0] || null; }},
+    querySelectorAll(sel) {{
+      const parts = String(sel).split(',').map(s => s.trim()).filter(Boolean);
+      const out = [];
+      function matchesOne(node, part) {{
+        if (node.nodeType !== 1) return false;
+        if (part.startsWith('.')) return node.classList.contains(part.slice(1));
+        if (part.startsWith('#')) return node.id === part.slice(1);
+        return node.tagName.toLowerCase() === part.toLowerCase();
+      }}
+      function walk(node) {{
+        for (const ch of node.children) {{
+          if (parts.some(p => matchesOne(ch, p))) out.push(ch);
+          walk(ch);
+        }}
+      }}
+      walk(el);
+      return out;
+    }},
+  }};
+  return el;
+}}
+
+const elements = {{}};
+const getEl = (id) => {{
+  if (!elements[id]) {{
+    const tag = id.endsWith('tbody') || id.endsWith('-body') ? 'tbody' : 'div';
+    elements[id] = makeElement(tag, id);
+  }}
+  return elements[id];
+}};
+
+const mockDoc = {{
+  getElementById: getEl,
+  createElement: (tag) => makeElement(tag),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {{}},
+  activeElement: null,
+}};
+
+let killModalOpens = 0;
+let serviceActions = 0;
+
+const ctx = vm.createContext({{
+  document: mockDoc,
+  window: {{
+    location: {{ protocol: 'http:', host: 'localhost:8000', hash: '', pathname: '/' }},
+    addEventListener: () => {{}},
+    setTimeout: () => 1,
+    clearTimeout: () => {{}},
+    setInterval: () => 1,
+    clearInterval: () => {{}},
+    requestAnimationFrame: (cb) => cb(),
+  }},
+  localStorage: {{ getItem: () => 'tok', setItem: () => {{}}, removeItem: () => {{}} }},
+  history: {{ replaceState: () => {{}} }},
+  console: console,
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  requestAnimationFrame: (cb) => cb(),
+  TextDecoder,
+  TextEncoder,
+  Headers,
+  URLSearchParams,
+  fetch: async () => ({{ ok: true, status: 200, json: async () => ({{}}) }}),
+}});
+
+const appJs = fs.readFileSync({json.dumps(str(js_path))}, 'utf-8');
+vm.runInContext(appJs, ctx);
+
+if (!ctx.canUseNativeTableDomPatching()) {{
+  throw new Error('Expected canUseNativeTableDomPatching() to return true for DOM-tree mock');
+}}
+
+// Wrap action handlers to count click fires
+vm.runInContext(`
+  openProcessKillModal = (proc) => {{ globalThis.__killCalls = (globalThis.__killCalls || 0) + 1; }};
+  handleServiceAction = (svc, act) => {{ globalThis.__svcCalls = (globalThis.__svcCalls || 0) + 1; }};
+`, ctx);
+
+// --- Part A: Live Process Updates via renderProcesses -> reconcileKeyedTbody ---
+const procTbody = getEl('processes-table-body');
+ctx.renderProcesses({{
+  processes: [
+    {{ pid: 101, name: 'python3', username: 'vigil', cpu_percent: 12.0, memory_percent: 2.0, status: 'running', num_threads: 4 }},
+    {{ pid: 102, name: 'old-job', username: 'root', cpu_percent: 3.0, memory_percent: 1.0, status: 'sleeping', num_threads: 1 }},
+  ],
+  summary: {{ total_processes: 2, running_count: 1, sleeping_count: 1 }},
+}});
+
+const rowBefore = procTbody.children[0];
+const btnBefore = rowBefore.querySelector('.btn-kill-proc');
+if (!rowBefore || rowBefore.getAttribute('data-row-key') !== 'pid:101') {{
+  throw new Error('Expected first row data-row-key=pid:101');
+}}
+if (!btnBefore) throw new Error('Expected kill button on pid:101');
+
+// Perform 3 live updates: pid:101 changes CPU/RAM, pid:102 exits, pid:103 & pid:104 enter
+ctx.renderProcesses({{
+  processes: [
+    {{ pid: 101, name: 'python3', username: 'vigil', cpu_percent: 65.5, memory_percent: 4.5, status: 'running', num_threads: 4 }},
+    {{ pid: 103, name: 'caddy', username: 'caddy', cpu_percent: 8.1, memory_percent: 1.5, status: 'running', num_threads: 8 }},
+  ],
+  summary: {{ total_processes: 2, running_count: 2, sleeping_count: 0 }},
+}});
+ctx.renderProcesses({{
+  processes: [
+    {{ pid: 101, name: 'python3', username: 'vigil', cpu_percent: 82.1, memory_percent: 6.0, status: 'running', num_threads: 5 }},
+    {{ pid: 103, name: 'caddy', username: 'caddy', cpu_percent: 7.0, memory_percent: 1.5, status: 'running', num_threads: 8 }},
+  ],
+  summary: {{ total_processes: 2, running_count: 2, sleeping_count: 0 }},
+}});
+ctx.renderProcesses({{
+  processes: [
+    {{ pid: 101, name: 'python3', username: 'vigil', cpu_percent: 5.0, memory_percent: 2.2, status: 'running', num_threads: 4 }},
+    {{ pid: 103, name: 'caddy', username: 'caddy', cpu_percent: 7.0, memory_percent: 1.5, status: 'running', num_threads: 8 }},
+    {{ pid: 104, name: 'sqlite', username: 'vigil', cpu_percent: 1.2, memory_percent: 0.8, status: 'sleeping', num_threads: 2 }},
+  ],
+  summary: {{ total_processes: 3, running_count: 2, sleeping_count: 1 }},
+}});
+
+const keysAfter = procTbody.children.map(r => r.getAttribute('data-row-key'));
+if (keysAfter.join(',') !== 'pid:101,pid:103,pid:104') {{
+  throw new Error('Unexpected row keys after reconciliation: ' + keysAfter.join(','));
+}}
+
+const rowAfter = procTbody.children[0];
+const btnAfter = rowAfter.querySelector('.btn-kill-proc');
+if (rowBefore !== rowAfter) {{
+  throw new Error('Surviving <tr> object identity was NOT preserved across live process updates');
+}}
+if (btnBefore !== btnAfter) {{
+  throw new Error('Surviving <button> object identity was NOT preserved across live process updates');
+}}
+if (!rowAfter.children[3].textContent.includes('5.0%')) {{
+  throw new Error('Metric cell was not updated in place: ' + rowAfter.children[3].textContent);
+}}
+
+// Click preserved button once after 3 live re-renders -> must fire exactly once!
+btnAfter.click();
+const procClickCount = vm.runInContext('globalThis.__killCalls || 0', ctx);
+if (procClickCount !== 1) {{
+  throw new Error('Expected clickCount === 1 after 3 live re-renders, got ' + procClickCount);
+}}
+
+// --- Part B: Live Service Updates via renderSystemServices -> reconcileKeyedTbody ---
+const svcTbody = getEl('services-table-body');
+ctx.renderSystemServices({{
+  services: [
+    {{ unit: 'nginx.service', name: 'nginx', active_state: 'active', sub_state: 'running', description: 'Nginx Web' }},
+    {{ unit: 'ssh.service', name: 'ssh', active_state: 'active', sub_state: 'running', description: 'OpenSSH' }},
+  ],
+  summary: {{ total: 2, running: 2, failed: 0, inactive: 0 }},
+}});
+const svcRowBefore = svcTbody.children[0];
+const svcBtnBefore = svcRowBefore.querySelector('.btn-service-restart');
+
+for (let i = 0; i < 3; i++) {{
+  ctx.renderSystemServices({{
+    services: [
+      {{ unit: 'nginx.service', name: 'nginx', active_state: i === 1 ? 'reloading' : 'active', sub_state: 'running', description: 'Nginx Web v' + i }},
+      {{ unit: 'cron.service', name: 'cron', active_state: 'active', sub_state: 'running', description: 'Cron Daemon' }},
+    ],
+    summary: {{ total: 2, running: 2, failed: 0, inactive: 0 }},
+  }});
+}}
+
+const svcKeysAfter = svcTbody.children.map(r => r.getAttribute('data-row-key'));
+if (svcKeysAfter.join(',') !== 'svc:nginx.service,svc:cron.service') {{
+  throw new Error('Unexpected service keys after reconciliation: ' + svcKeysAfter.join(','));
+}}
+const svcRowAfter = svcTbody.children[0];
+const svcBtnAfter = svcRowAfter.querySelector('.btn-service-restart');
+if (svcRowBefore !== svcRowAfter || svcBtnBefore !== svcBtnAfter) {{
+  throw new Error('Service <tr> or <button> identity was not preserved');
+}}
+if (!svcRowAfter.children[3].textContent.includes('Nginx Web v2')) {{
+  throw new Error('Service description cell did not update in place');
+}}
+svcBtnAfter.click();
+const svcClickCount = vm.runInContext('globalThis.__svcCalls || 0', ctx);
+if (svcClickCount !== 1) {{
+  throw new Error('Expected service clickCount === 1 after 3 live re-renders, got ' + svcClickCount);
+}}
+
+console.log("SUCCESS_RECONCILE_KEYED_TBODY_IDENTITY_AND_LISTENERS");
+"""
+        res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node script failed: {res.stderr}\nOutput: {res.stdout}")
+        self.assertIn("SUCCESS_RECONCILE_KEYED_TBODY_IDENTITY_AND_LISTENERS", res.stdout)
+
 
