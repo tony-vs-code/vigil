@@ -207,6 +207,8 @@ def get_live_telemetry_tick() -> dict[str, Any]:
 
 
 reset_live_telemetry_ewma = main.reset_live_telemetry_ewma
+reset_live_telemetry_smoothing = main.reset_live_telemetry_smoothing
+reset_process_cpu_cache = main.reset_process_cpu_cache
 
 
 def is_live_telemetry_streaming() -> bool:
@@ -600,6 +602,9 @@ class StreamSubscribeRequest(BaseModel):
     subtab: Optional[str] = None
     container_id: Optional[str] = None
     clear_logs: bool = False
+    proc_sort: Optional[str] = None
+    proc_limit: Optional[int] = None
+    proc_q: Optional[str] = None
 
 
 class SetupRequest(BaseModel):
@@ -1026,12 +1031,21 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
         docker_status = await asyncio.to_thread(main.docker_mgr.get_status)
         containers = await asyncio.to_thread(main.docker_mgr.list_containers, True)
         stacks = await asyncio.to_thread(main.docker_mgr.list_stacks)
+        container_stats: dict[str, Any] = {}
+        if hasattr(main.docker_mgr, "get_live_stats_map"):
+            try:
+                container_stats = await asyncio.to_thread(
+                    main.docker_mgr.get_live_stats_map
+                )
+            except Exception:
+                container_stats = {}
         return {
             "type": "module_update",
             "module": "docker",
             "docker": docker_status,
             "containers": containers,
             "stacks": stacks,
+            "container_stats": container_stats,
         }
     if mod in ("docker", "containers"):
         docker_status = await asyncio.to_thread(main.docker_mgr.get_status)
@@ -1048,7 +1062,16 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
             "services": services_data,
         }
     if mod in ("processes", "process"):
-        processes_data = await asyncio.to_thread(main.get_process_list)
+        proc_sort, proc_limit, proc_q = _get_active_process_query_params()
+        if proc_sort != "cpu" or proc_limit != 50 or proc_q is not None:
+            processes_data = await asyncio.to_thread(
+                main.get_process_list,
+                sort=proc_sort,
+                limit=proc_limit,
+                q=proc_q,
+            )
+        else:
+            processes_data = await asyncio.to_thread(main.get_process_list)
         return {
             "type": "module_update",
             "module": "processes",
@@ -1172,13 +1195,13 @@ async def live_sse_views_worker() -> None:
         "notifications": 0.0,
         "docker": 0.0,
         "processes": 0.0,
+        "docker_full": 0.0,
         "view_modules": 0.0,
         "logs": 0.0,
     }
     last_raid_status = "unknown"
-    non_process_view_modules = (
+    other_view_modules = (
         "services",
-        "docker_full",
         "security",
         "backups",
         "probes",
@@ -1196,8 +1219,15 @@ async def live_sse_views_worker() -> None:
                 await asyncio.sleep(1.0)
                 continue
 
+            stream_interval = float(get_telemetry_stream_interval() or 1.0)
+            tick_step = min(0.5, max(0.1, stream_interval))
+            await asyncio.sleep(tick_step)
+
+            if sse_manager.subscriber_count == 0:
+                continue
+
             for key in elapsed:
-                elapsed[key] += 1.0
+                elapsed[key] += tick_step
 
             subs_snapshot = list(_sse_subscriptions.values())
             active_views = {
@@ -1218,21 +1248,28 @@ async def live_sse_views_worker() -> None:
             }
 
             if "processes" in active_view_modules:
-                proc_interval = max(1.0, float(get_telemetry_stream_interval()))
-                if elapsed["processes"] >= proc_interval:
+                if elapsed["processes"] >= stream_interval:
                     elapsed["processes"] = 0.0
                     await _emit_sse_module_if_changed("processes")
             else:
                 elapsed["processes"] = 0.0
 
             ran_docker_full_this_tick = False
-            if elapsed["view_modules"] >= 3.0:
+            if "docker_full" in active_view_modules:
+                docker_full_interval = max(1.5, stream_interval * 2.0)
+                if elapsed["docker_full"] >= docker_full_interval:
+                    elapsed["docker_full"] = 0.0
+                    await _emit_sse_module_if_changed("docker_full")
+                    ran_docker_full_this_tick = True
+            else:
+                elapsed["docker_full"] = 0.0
+
+            view_mod_interval = max(2.0, stream_interval * 2.5)
+            if elapsed["view_modules"] >= view_mod_interval:
                 elapsed["view_modules"] = 0.0
-                for mod in non_process_view_modules:
+                for mod in other_view_modules:
                     if mod in active_view_modules:
                         await _emit_sse_module_if_changed(mod)
-                        if mod == "docker_full":
-                            ran_docker_full_this_tick = True
 
             intervals = main.get_refresh_intervals()
             if intervals.get("system", 0) > 0 and elapsed["system"] >= intervals["system"]:
@@ -1301,11 +1338,10 @@ async def live_sse_views_worker() -> None:
             break
         except Exception as exc:
             logging.debug(f"Live SSE views worker error: {exc}")
-
-        try:
-            await asyncio.sleep(1.0)
-        except asyncio.CancelledError:
-            break
+            try:
+                await asyncio.sleep(0.5)
+            except asyncio.CancelledError:
+                break
 
 
 async def _broadcast_module(module_name: str) -> None:
@@ -2159,20 +2195,60 @@ def _upsert_sse_subscription(
     *,
     view: Optional[str] = None,
     subtab: Optional[str] = None,
+    proc_sort: Optional[str] = None,
+    proc_limit: Optional[int] = None,
+    proc_q: Optional[str] = None,
+    proc_q_set: bool = False,
 ) -> dict[str, Any]:
     existing = _sse_subscriptions.get(client_id, {})
     entry: dict[str, Any] = {
         "view": existing.get("view", "overview"),
         "subtab": existing.get("subtab", "stacks"),
         "container_id": existing.get("container_id"),
+        "proc_sort": existing.get("proc_sort", "cpu"),
+        "proc_limit": existing.get("proc_limit", 50),
+        "proc_q": existing.get("proc_q"),
         "updated_at": time.time(),
     }
     if view is not None:
         entry["view"] = view.strip().lower() or "overview"
     if subtab is not None:
         entry["subtab"] = subtab.strip().lower()
+    if proc_sort is not None:
+        entry["proc_sort"] = proc_sort.strip().lower() or "cpu"
+    if proc_limit is not None:
+        try:
+            entry["proc_limit"] = max(1, min(int(proc_limit), 200))
+        except (TypeError, ValueError):
+            pass
+    if proc_q_set:
+        entry["proc_q"] = (proc_q or "").strip() or None
+    elif proc_q is not None:
+        entry["proc_q"] = proc_q.strip() or None
     _sse_subscriptions[client_id] = entry
     return entry
+
+
+def _get_active_process_query_params() -> tuple[str, int, Optional[str]]:
+    """Return (sort, limit, q) from the most recently updated 'processes' SSE subscriber."""
+    latest_sub: Optional[dict[str, Any]] = None
+    latest_ts = -1.0
+    for sub in _sse_subscriptions.values():
+        if str(sub.get("view") or "").strip().lower() == "processes":
+            ts = float(sub.get("updated_at") or 0.0)
+            if ts >= latest_ts:
+                latest_ts = ts
+                latest_sub = sub
+    if not latest_sub:
+        return ("cpu", 50, None)
+    proc_sort = str(latest_sub.get("proc_sort") or "cpu").strip().lower() or "cpu"
+    try:
+        proc_limit = max(1, min(int(latest_sub.get("proc_limit") or 50), 200))
+    except (TypeError, ValueError):
+        proc_limit = 50
+    proc_q_raw = latest_sub.get("proc_q")
+    proc_q = str(proc_q_raw).strip() if proc_q_raw is not None else ""
+    return (proc_sort, proc_limit, proc_q or None)
 
 
 async def _sse_stream_response(
@@ -2262,7 +2338,15 @@ async def set_stream_subscribe_endpoint(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     cid = (payload.client_id or "default").strip() or "default"
-    entry = _upsert_sse_subscription(cid, view=payload.view, subtab=payload.subtab)
+    entry = _upsert_sse_subscription(
+        cid,
+        view=payload.view,
+        subtab=payload.subtab,
+        proc_sort=payload.proc_sort,
+        proc_limit=payload.proc_limit,
+        proc_q=payload.proc_q,
+        proc_q_set=("proc_q" in payload.model_fields_set),
+    )
 
     if payload.clear_logs or (
         "container_id" in payload.model_fields_set
@@ -2304,6 +2388,9 @@ async def set_stream_subscribe_endpoint(
         "subtab": entry["subtab"],
         "module": target_mod,
         "container_id": entry["container_id"],
+        "proc_sort": entry["proc_sort"],
+        "proc_limit": entry["proc_limit"],
+        "proc_q": entry["proc_q"],
     }
 
 
@@ -2870,6 +2957,19 @@ async def api_docker_containers(
 ) -> dict[str, Any]:
     containers = await asyncio.to_thread(main.docker_manager.list_containers, all=all)
     return {"containers": containers}
+
+
+@app.get("/api/docker/stats")
+async def api_docker_all_stats(
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    container_stats: dict[str, Any] = {}
+    if hasattr(main.docker_mgr, "get_live_stats_map"):
+        try:
+            container_stats = await asyncio.to_thread(main.docker_mgr.get_live_stats_map)
+        except Exception:
+            container_stats = {}
+    return {"stats": container_stats}
 
 
 @app.post("/api/docker/containers/{id}/action")

@@ -16315,5 +16315,215 @@ console.log("ALL_FIXED_DROPDOWN_AND_LAYOUT_VM_CHECKS_PASSED");
         self.assertIn("ALL_FIXED_DROPDOWN_AND_LAYOUT_VM_CHECKS_PASSED", res.stdout)
 
 
+class TestFluidLiveTelemetryBackend(unittest.TestCase):
+    """Unit tests for per-PID CPU deltas, live net/disk I/O rates, cached Docker stats, and process query sync."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "fluid_telemetry.sqlite3"
+        self.db_patcher = patch.object(main, "RAID_STATE_DB", self.db_path)
+        self.db_patcher.start()
+        main.init_state_db()
+        main.create_user("fluiduser", "fluidpass123", email="fluid@test.local")
+        self.token = main.create_session("fluiduser")
+        self.cookies = {"session_token": self.token}
+        main.reset_process_cpu_cache()
+        main.reset_live_telemetry_smoothing()
+        main.docker_mgr.invalidate_cache()
+        api._sse_subscriptions.clear()
+
+    def tearDown(self):
+        main.reset_process_cpu_cache()
+        main.reset_live_telemetry_smoothing()
+        main.docker_mgr.invalidate_cache()
+        api._sse_subscriptions.clear()
+        self.db_patcher.stop()
+        self.temp_dir.cleanup()
+
+    def test_get_process_list_persistent_cpu_delta_and_pruning(self):
+        from types import SimpleNamespace
+
+        class FakeProc:
+            def __init__(self, info):
+                self.info = info
+
+        ct1 = SimpleNamespace(user=10.0, system=2.0)
+        ct2 = SimpleNamespace(user=10.5, system=2.5)  # +1.0s CPU in 1.0s = 100%
+
+        tick1_procs = [
+            FakeProc({
+                "pid": 1001,
+                "name": "worker",
+                "username": "app",
+                "cpu_percent": 20.0,
+                "cpu_times": ct1,
+                "memory_percent": 1.5,
+                "status": "running",
+                "num_threads": 2,
+                "create_time": 1700000000.0,
+            }),
+            FakeProc({
+                "pid": 1002,
+                "name": "exiting",
+                "username": "app",
+                "cpu_percent": 5.0,
+                "cpu_times": {"user": 1.0, "system": 1.0},
+                "memory_percent": 0.5,
+                "status": "sleeping",
+                "num_threads": 1,
+                "create_time": 1700000005.0,
+            }),
+        ]
+        tick2_procs = [
+            FakeProc({
+                "pid": 1001,
+                "name": "worker",
+                "username": "app",
+                "cpu_percent": 0.0,
+                "cpu_times": ct2,
+                "memory_percent": 1.6,
+                "status": "running",
+                "num_threads": 2,
+                "create_time": 1700000000.0,
+            }),
+            FakeProc({
+                "pid": 1003,
+                "name": "no_ct",
+                "username": "root",
+                "cpu_percent": 12.34,
+                "memory_percent": 0.2,
+                "status": "sleeping",
+                "num_threads": 1,
+                "create_time": 1700000010.0,
+            }),
+        ]
+
+        with (
+            patch("time.monotonic", side_effect=[100.0, 101.0]),
+            patch("psutil.process_iter", side_effect=[tick1_procs, tick2_procs]),
+        ):
+            res1 = main.get_process_list()
+            res2 = main.get_process_list()
+
+        p1001_t1 = next(p for p in res1["processes"] if p["pid"] == 1001)
+        self.assertEqual(p1001_t1["cpu_percent"], 20.0)
+
+        p1001_t2 = next(p for p in res2["processes"] if p["pid"] == 1001)
+        # 0.65 * 100.0 + 0.35 * 20.0 = 72.0
+        self.assertAlmostEqual(p1001_t2["cpu_percent"], 72.0, places=2)
+
+        p1003_t2 = next(p for p in res2["processes"] if p["pid"] == 1003)
+        self.assertEqual(p1003_t2["cpu_percent"], 12.34)
+
+        # Exited PID 1002 pruned from cache
+        self.assertNotIn(1002, main._PROCESS_CPU_DELTA_CACHE)
+        self.assertIn(1001, main._PROCESS_CPU_DELTA_CACHE)
+
+    def test_get_live_telemetry_tick_network_and_disk_io_deltas(self):
+        from types import SimpleNamespace
+
+        pernic_t1 = {
+            "lo": SimpleNamespace(bytes_recv=999999, bytes_sent=999999),
+            "veth123": SimpleNamespace(bytes_recv=888888, bytes_sent=888888),
+            "eth0": SimpleNamespace(bytes_recv=1000, bytes_sent=2000),
+        }
+        pernic_t2 = {
+            "lo": SimpleNamespace(bytes_recv=999999, bytes_sent=999999),
+            "veth123": SimpleNamespace(bytes_recv=999999, bytes_sent=999999),
+            "eth0": SimpleNamespace(bytes_recv=3000, bytes_sent=2500),  # +2000 rx, +500 tx in 1s
+        }
+        disk_t1 = SimpleNamespace(read_bytes=10000, write_bytes=20000)
+        disk_t2 = SimpleNamespace(read_bytes=15000, write_bytes=22000)  # +5000 r, +2000 w in 1s
+
+        with (
+            patch("time.monotonic", side_effect=[50.0, 51.0]),
+            patch("psutil.cpu_percent", side_effect=[10.0, [10.0], 12.0, [12.0]]),
+            patch("psutil.virtual_memory", return_value=SimpleNamespace(percent=40.0, used=100, total=250, available=150, free=100, cached=50)),
+            patch("psutil.net_io_counters", side_effect=[pernic_t1, pernic_t2]),
+            patch("psutil.disk_io_counters", side_effect=[disk_t1, disk_t2]),
+        ):
+            t1 = main.get_live_telemetry_tick()
+            t2 = main.get_live_telemetry_tick()
+
+        self.assertEqual(t1["network"]["rx_bytes"], 1000)
+        self.assertEqual(t1["network"]["rx_rate_bps"], 0.0)
+        self.assertEqual(t1["disk_io"]["read_bytes"], 10000)
+        self.assertEqual(t1["disk_io"]["read_rate_bps"], 0.0)
+
+        self.assertEqual(t2["network"]["rx_bytes"], 3000)
+        self.assertEqual(t2["network"]["tx_bytes"], 2500)
+        # alpha=0.6 * 2000 + 0.4 * 0 = 1200.0
+        self.assertEqual(t2["network"]["rx_rate_bps"], 1200.0)
+        self.assertEqual(t2["network"]["tx_rate_bps"], 300.0)
+        self.assertEqual(t2["disk_io"]["read_rate_bps"], 3000.0)
+        self.assertEqual(t2["disk_io"]["write_rate_bps"], 1200.0)
+
+    def test_docker_live_stats_map_cache_endpoint_and_module_update(self):
+        raw_stats = "\n".join([
+            json.dumps({
+                "ID": "abcdef1234567890",
+                "Name": "/web-1",
+                "CPUPerc": "2.45%",
+                "MemPerc": "4.10%",
+                "MemUsage": "64.2MiB / 15.6GiB",
+                "NetIO": "1.2MB / 340kB",
+            })
+        ])
+        with (
+            patch.object(main.docker_mgr, "is_running", return_value=True),
+            patch.object(main.docker_mgr, "_run_docker", return_value=raw_stats) as mock_run,
+        ):
+            s1 = main.docker_mgr.get_live_stats_map(ttl=5.0)
+            s2 = main.docker_mgr.get_live_stats_map(ttl=5.0)
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertIn("abcdef123456", s1)
+            self.assertIn("web-1", s1)
+            self.assertEqual(s1["web-1"]["cpu_percent"], 2.45)
+            self.assertEqual(s1["web-1"]["mem_percent"], 4.1)
+            self.assertEqual(s1["web-1"]["mem_usage"], "64.2MiB")
+            self.assertEqual(s1, s2)
+
+            resp = asgi_get(api.app, "/api/docker/stats", cookies=self.cookies)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["stats"]["web-1"]["cpu_percent"], 2.45)
+
+        unauth_resp = asgi_get(api.app, "/api/docker/stats")
+        self.assertEqual(unauth_resp.status_code, 401)
+
+        fake_containers = [{"id": "abcdef123456", "name": "web-1", "state": "running"}]
+        with (
+            patch.object(main.docker_mgr, "get_status", return_value={"installed": True, "running": True}),
+            patch.object(main.docker_mgr, "list_containers", return_value=fake_containers),
+            patch.object(main.docker_mgr, "list_stacks", return_value=[]),
+            patch.object(main.docker_mgr, "get_live_stats_map", return_value={"web-1": {"cpu_percent": 3.5}}),
+        ):
+            mod_payload = asyncio.run(api._build_module_update("docker_full"))
+            self.assertEqual(mod_payload["containers"], fake_containers)
+            self.assertEqual(mod_payload["container_stats"], {"web-1": {"cpu_percent": 3.5}})
+
+    def test_stream_subscribe_syncs_process_query_params(self):
+        resp = asgi_post(
+            api.app,
+            "/api/stream/subscribe",
+            json_body={
+                "client_id": "tab-proc",
+                "view": "processes",
+                "proc_sort": "memory",
+                "proc_limit": 25,
+                "proc_q": "python",
+            },
+            cookies=self.cookies,
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["proc_sort"], "memory")
+        self.assertEqual(body["proc_limit"], 25)
+        self.assertEqual(body["proc_q"], "python")
+
+        with patch.object(main, "get_process_list", return_value={"processes": [], "summary": {}}) as mock_proc:
+            asyncio.run(api._build_module_update("processes"))
+            mock_proc.assert_called_once_with(sort="memory", limit=25, q="python")
+
+
 if __name__ == "__main__":
     unittest.main()

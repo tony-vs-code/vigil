@@ -2848,6 +2848,12 @@ hr.overview-flow-divider {
   will-change: width;
 }
 
+html.live-stream-fluid .progress-fill,
+html.live-stream-fluid .cpu-core-track .progress-fill,
+html.live-stream-fluid .proc-mini-bar-fill {
+  transition: width var(--live-tick-ms, 480ms) cubic-bezier(0.22, 0.61, 0.36, 1), background-color 350ms ease;
+}
+
 /* Memory Historical Trend Chart & Chips */
 .memory-chart-container {
   width: 100%;
@@ -4468,6 +4474,22 @@ hr.overview-flow-divider {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.container-live-stats {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+  white-space: nowrap;
+}
+
+.container-live-stats .stats-sep {
+  color: var(--text-muted);
 }
 
 #docker-containers-table .actions-col,
@@ -6467,6 +6489,108 @@ hr.overview-flow-divider {
 
 .proc-mini-bar-fill.danger {
   background: #ef4444;
+}
+
+/* Live Process Explorer Pill & Fixed Column Geometry */
+.live-table-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  user-select: none;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+.live-table-pill.is-live {
+  border-color: rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+}
+
+.live-table-pill.is-paused {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+}
+
+.live-table-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.live-table-pill.is-live .live-table-dot {
+  box-shadow: 0 0 6px currentColor;
+  animation: livePulseDot 1.6s ease-in-out infinite;
+}
+
+@keyframes livePulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+#processes-table {
+  table-layout: fixed;
+  min-width: 780px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+}
+
+#processes-table th:nth-child(1),
+#processes-table td:nth-child(1) {
+  width: 76px;
+}
+
+#processes-table th:nth-child(2),
+#processes-table td:nth-child(2) {
+  width: 22%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#processes-table th:nth-child(3),
+#processes-table td:nth-child(3) {
+  width: 12%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#processes-table th:nth-child(4),
+#processes-table td:nth-child(4) {
+  width: 16%;
+}
+
+#processes-table th:nth-child(5),
+#processes-table td:nth-child(5) {
+  width: 16%;
+}
+
+#processes-table th:nth-child(6),
+#processes-table td:nth-child(6) {
+  width: 100px;
+}
+
+#processes-table th:nth-child(7),
+#processes-table td:nth-child(7) {
+  width: 76px;
+}
+
+#processes-table th:nth-child(8),
+#processes-table td:nth-child(8) {
+  width: 84px;
 }
 
 /* Member and Group Chips */
