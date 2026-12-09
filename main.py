@@ -96,6 +96,7 @@ except ImportError:
     ZoneInfo = None  # type: ignore
 from typing import Any, AsyncGenerator, Optional, Tuple, Union
 import re
+import stat
 try:
     import yaml
 except ImportError:
@@ -11883,6 +11884,880 @@ def get_vigil_logs(lines: int = 100) -> list[str]:
             pass
 
     return ["-- No journald or file log entries found for vigil.service --"]
+
+
+_VAR_LOG_ROOT = Path("/var/log")
+_LOG_UNIT_RE = re.compile(r"^[a-zA-Z0-9_.@-]{1,128}$")
+_VAR_LOG_MAX_DEPTH = 4
+_VAR_LOG_MAX_FILES = 200
+_VAR_LOG_MAX_SCAN_ENTRIES = 2000
+_VAR_LOG_TAIL_BYTES = 262144  # 256 KiB
+
+_LOG_EXCLUDED_EXTENSIONS = {
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".zst",
+    ".lz4",
+    ".zip",
+    ".tar",
+    ".tgz",
+    ".tbz2",
+    ".txz",
+    ".bin",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".journal",
+    ".journal~",
+    ".so",
+    ".o",
+    ".pyc",
+}
+_LOG_EXCLUDED_BASENAMES = {
+    "wtmp",
+    "btmp",
+    "lastlog",
+    "faillog",
+    "utmp",
+    "tallylog",
+    "pacct",
+}
+_LOG_ALLOWED_SOURCES = {"all", "journald", "kernel", "unit", "file"}
+_LOG_SEVERITY_LEVELS: dict[str, int] = {
+    "emerg": 0,
+    "emergency": 0,
+    "alert": 1,
+    "crit": 2,
+    "critical": 2,
+    "err": 3,
+    "error": 3,
+    "warn": 4,
+    "warning": 4,
+    "notice": 5,
+    "info": 6,
+    "debug": 7,
+}
+_LOG_PRIORITY_TO_SEVERITY: dict[int, str] = {
+    0: "emerg",
+    1: "alert",
+    2: "crit",
+    3: "err",
+    4: "warn",
+    5: "notice",
+    6: "info",
+    7: "debug",
+}
+_LOG_PRIORITY_TO_JOURNALCTL: dict[int, str] = {
+    0: "emerg",
+    1: "alert",
+    2: "crit",
+    3: "err",
+    4: "warning",
+    5: "notice",
+    6: "info",
+    7: "debug",
+}
+_LOG_SINCE_DURATION_RE = re.compile(r"^(\d+)([mhdw])$", re.IGNORECASE)
+_LOG_ISO_LINE_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+(.*)$"
+)
+_LOG_RFC3164_LINE_RE = re.compile(
+    r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(.*)$"
+)
+_LOG_SYSLOG_BODY_RE = re.compile(
+    r"^(?P<host>[a-zA-Z0-9._-]+)\s+(?P<ident>[a-zA-Z0-9_./@-]+?)(?:\[(?P<pid>\d+)\])?:\s+(?P<msg>.*)$"
+)
+_LOG_EXPLICIT_SEV_RE = re.compile(
+    r"\b(EMERG|EMERGENCY|ALERT|CRIT|CRITICAL|FATAL|ERR|ERROR|WARN|WARNING|NOTICE|INFO|DEBUG)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_excluded_var_log_name(path: Path) -> bool:
+    name_lower = path.name.lower()
+    if name_lower in _LOG_EXCLUDED_BASENAMES or any(
+        name_lower.startswith(f"{base}.") for base in _LOG_EXCLUDED_BASENAMES
+    ):
+        return True
+    suffixes_lower = [s.lower() for s in path.suffixes]
+    if any(suf in _LOG_EXCLUDED_EXTENSIONS for suf in suffixes_lower):
+        return True
+    if path.suffix.lower() in _LOG_EXCLUDED_EXTENSIONS:
+        return True
+    return False
+
+
+def _validate_var_log_file(file_name: str) -> Path:
+    """Validate and resolve a relative text log file path strictly inside _VAR_LOG_ROOT."""
+    if not isinstance(file_name, str):
+        raise ValueError("Log file path must be a string.")
+    raw = file_name.strip()
+    if not raw:
+        raise ValueError("Log file path must not be empty.")
+    if "\x00" in raw or "\\" in raw:
+        raise ValueError("Invalid characters in log file path.")
+    if raw.startswith("/") or Path(raw).is_absolute():
+        raise ValueError("Absolute log file paths are not allowed.")
+
+    rel_path = Path(raw)
+    if ".." in rel_path.parts:
+        raise ValueError("Path traversal ('..') is not allowed in log file path.")
+    if _is_excluded_var_log_name(rel_path):
+        raise ValueError(f"Compressed or binary log file '{file_name}' is not supported.")
+
+    root_resolved = _VAR_LOG_ROOT.resolve()
+    candidate = _VAR_LOG_ROOT / rel_path
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise ValueError(f"Invalid log file path '{file_name}': {exc}") from exc
+
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"Log file '{file_name}' must stay inside {_VAR_LOG_ROOT}.") from exc
+
+    if resolved == root_resolved:
+        raise ValueError("Log file path cannot resolve to the log root directory.")
+    if _is_excluded_var_log_name(resolved):
+        raise ValueError(f"Compressed or binary log file '{file_name}' is not supported.")
+    if not resolved.exists():
+        raise ValueError(f"Log file '{file_name}' does not exist.")
+    if resolved.is_dir():
+        raise ValueError(f"Log file '{file_name}' is a directory, not a regular file.")
+
+    try:
+        st = resolved.stat()
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect log file '{file_name}': {exc}") from exc
+
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Log file '{file_name}' is not a regular file.")
+
+    try:
+        with resolved.open("rb") as fh:
+            sample = fh.read(1024)
+        if b"\x00" in sample:
+            raise ValueError(f"Binary log file '{file_name}' is not supported.")
+    except PermissionError:
+        # Regular readable-check is handled by caller so permission_hint can surface cleanly.
+        pass
+    except OSError as exc:
+        raise ValueError(f"Cannot read log file '{file_name}': {exc}") from exc
+
+    return resolved
+
+
+def _is_journald_permission_error(stderr_text: str) -> bool:
+    low = (stderr_text or "").lower()
+    return (
+        "insufficient permissions" in low
+        or "permission denied" in low
+        or "not seeing messages from other users" in low
+    )
+
+
+def _scan_var_log_files() -> tuple[list[dict[str, Any]], list[dict[str, str]], bool]:
+    """Recursively discover readable text log files and unreadable entries under _VAR_LOG_ROOT."""
+    files: list[dict[str, Any]] = []
+    unreadable: list[dict[str, str]] = []
+    truncated = False
+
+    if not _VAR_LOG_ROOT.exists() or not _VAR_LOG_ROOT.is_dir():
+        return files, unreadable, truncated
+
+    root_resolved = _VAR_LOG_ROOT.resolve()
+    scanned_entries = 0
+
+    def _on_walk_error(exc: OSError) -> None:
+        bad_path = Path(exc.filename) if exc.filename else _VAR_LOG_ROOT
+        try:
+            rel = str(bad_path.relative_to(_VAR_LOG_ROOT))
+        except ValueError:
+            rel = str(bad_path)
+        if rel == ".":
+            rel = str(_VAR_LOG_ROOT)
+        unreadable.append(
+            {
+                "type": "directory",
+                "source": rel,
+                "reason": "permission_denied"
+                if isinstance(exc, PermissionError)
+                else str(exc),
+            }
+        )
+
+    for dirpath, dirnames, filenames in os.walk(
+        _VAR_LOG_ROOT, followlinks=False, onerror=_on_walk_error
+    ):
+        dirnames.sort()
+        filenames.sort()
+        cur_dir = Path(dirpath)
+        try:
+            rel_dir = cur_dir.relative_to(_VAR_LOG_ROOT)
+            depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
+        except ValueError:
+            depth = 0
+
+        if depth >= _VAR_LOG_MAX_DEPTH:
+            if dirnames:
+                truncated = True
+            dirnames[:] = []
+
+        for fname in filenames:
+            if scanned_entries >= _VAR_LOG_MAX_SCAN_ENTRIES or len(files) >= _VAR_LOG_MAX_FILES:
+                truncated = True
+                dirnames[:] = []
+                break
+            scanned_entries += 1
+
+            fpath = cur_dir / fname
+            try:
+                rel_str = str(fpath.relative_to(_VAR_LOG_ROOT))
+            except ValueError:
+                continue
+
+            if _is_excluded_var_log_name(fpath):
+                continue
+
+            try:
+                resolved = fpath.resolve()
+                resolved.relative_to(root_resolved)
+            except (OSError, ValueError):
+                continue
+
+            if _is_excluded_var_log_name(resolved):
+                continue
+
+            try:
+                st = resolved.stat()
+            except PermissionError:
+                unreadable.append(
+                    {"type": "file", "source": rel_str, "reason": "permission_denied"}
+                )
+                continue
+            except OSError:
+                continue
+
+            if not stat.S_ISREG(st.st_mode):
+                continue
+
+            try:
+                with resolved.open("rb") as fh:
+                    sample = fh.read(512)
+                if b"\x00" in sample:
+                    continue
+            except PermissionError:
+                unreadable.append(
+                    {"type": "file", "source": rel_str, "reason": "permission_denied"}
+                )
+                continue
+            except OSError:
+                continue
+
+            mod_iso = (
+                datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            files.append(
+                {
+                    "name": rel_str,
+                    "size_bytes": int(st.st_size),
+                    "modified_at": mod_iso,
+                }
+            )
+
+        if len(files) >= _VAR_LOG_MAX_FILES or scanned_entries >= _VAR_LOG_MAX_SCAN_ENTRIES:
+            truncated = True
+            break
+
+    files.sort(key=lambda item: item["name"])
+    return files, unreadable, truncated
+
+
+def list_host_log_sources() -> dict[str, Any]:
+    """Discover available host log sources (journald, systemd units, and /var/log text files)."""
+    journalctl_path = shutil.which("journalctl")
+    journald_available = bool(journalctl_path)
+    journald_readable = False
+    journald_error: Optional[str] = None
+    units_set: set[str] = set()
+    unreadable_sources: list[dict[str, str]] = []
+
+    if journald_available:
+        try:
+            res = subprocess.run(
+                ["journalctl", "--no-pager", "-F", "_SYSTEMD_UNIT"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env={**os.environ, "SYSTEMD_COLORS": "0", "LC_ALL": "C"},
+            )
+            stderr_txt = (res.stderr or "").strip()
+            if _is_journald_permission_error(stderr_txt):
+                journald_readable = False
+                journald_error = stderr_txt or "Insufficient permissions to read system journal."
+                unreadable_sources.append(
+                    {
+                        "type": "journald",
+                        "source": "journald",
+                        "reason": "insufficient_permissions",
+                    }
+                )
+            elif res.returncode != 0:
+                journald_readable = False
+                journald_error = stderr_txt or f"journalctl exited with {res.returncode}"
+                unreadable_sources.append(
+                    {
+                        "type": "journald",
+                        "source": "journald",
+                        "reason": journald_error,
+                    }
+                )
+            else:
+                journald_readable = True
+                for raw_u in (res.stdout or "").splitlines():
+                    u = raw_u.strip()
+                    if u and _LOG_UNIT_RE.match(u):
+                        units_set.add(u)
+        except (OSError, subprocess.SubprocessError) as exc:
+            journald_readable = False
+            journald_error = str(exc)
+
+    try:
+        svc_data = get_system_services()
+        if svc_data.get("systemctl_available"):
+            for svc in svc_data.get("services") or []:
+                u = str(svc.get("unit") or "").strip()
+                if u and _LOG_UNIT_RE.match(u):
+                    units_set.add(u)
+    except Exception:
+        pass
+
+    files, var_log_unreadable, truncated = _scan_var_log_files()
+    unreadable_sources.extend(var_log_unreadable)
+
+    return {
+        "sources": ["all", "journald", "kernel", "unit", "file"],
+        "journald": {
+            "available": journald_available,
+            "readable": journald_readable,
+            "error": journald_error,
+        },
+        "journald_available": journald_available,
+        "units": sorted(units_set),
+        "files": files,
+        "var_log_root": str(_VAR_LOG_ROOT),
+        "unreadable_sources": unreadable_sources,
+        "unreadable_count": len(unreadable_sources),
+        "truncated": truncated,
+    }
+
+
+def _parse_log_since(since: str) -> tuple[str, Optional[datetime], Optional[str]]:
+    """Validate 'since' and return (clean_since, utc_cutoff_dt, journalctl_since_arg)."""
+    clean = (since or "1h").strip()
+    if not clean:
+        clean = "1h"
+    if len(clean) > 64 or "\x00" in clean or "\n" in clean or "\r" in clean:
+        raise ValueError(f"Invalid 'since' parameter '{since}'.")
+
+    low = clean.lower()
+    now_utc = datetime.now(timezone.utc)
+    if low == "all":
+        return "all", None, None
+    if low == "today":
+        now_local = datetime.now().astimezone()
+        start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return "today", start_local.astimezone(timezone.utc), "today"
+    if low == "yesterday":
+        now_local = datetime.now().astimezone()
+        start_local = (now_local - timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return "yesterday", start_local.astimezone(timezone.utc), "yesterday"
+
+    m_dur = _LOG_SINCE_DURATION_RE.match(low)
+    if m_dur:
+        amount = int(m_dur.group(1))
+        unit_char = m_dur.group(2)
+        if amount < 1 or amount > 36500:
+            raise ValueError(f"Invalid 'since' duration '{since}'.")
+        delta_map = {
+            "m": timedelta(minutes=amount),
+            "h": timedelta(hours=amount),
+            "d": timedelta(days=amount),
+            "w": timedelta(weeks=amount),
+        }
+        cutoff = now_utc - delta_map[unit_char]
+        return f"{amount}{unit_char}", cutoff, f"-{amount}{unit_char}"
+
+    try:
+        iso_candidate = clean.replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(iso_candidate)
+        if parsed.tzinfo is None:
+            local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+            parsed = parsed.replace(tzinfo=local_tz)
+        utc_dt = parsed.astimezone(timezone.utc)
+        return clean, utc_dt, utc_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid 'since' value '{since}'. Expected e.g. 15m, 1h, 6h, 24h, 7d, today, yesterday, all, or ISO-8601 timestamp."
+        ) from exc
+
+
+def _infer_log_severity(text: str) -> tuple[str, int]:
+    """Infer normalized severity label and syslog priority from a log line."""
+    m = _LOG_EXPLICIT_SEV_RE.search(text or "")
+    if m:
+        token = m.group(1).lower()
+        if token == "fatal":
+            token = "crit"
+        prio = _LOG_SEVERITY_LEVELS.get(token, 6)
+        return _LOG_PRIORITY_TO_SEVERITY.get(prio, "info"), prio
+
+    low = (text or "").lower()
+    if "kernel panic" in low or "panic:" in low:
+        return "emerg", 0
+    if "segfault" in low or "oom-killer" in low or "out of memory" in low:
+        return "crit", 2
+    if any(
+        kw in low
+        for kw in (
+            "traceback",
+            "exception",
+            "failed",
+            "failure",
+            "permission denied",
+            "connection refused",
+            "authentication failure",
+            "invalid user",
+        )
+    ):
+        return "err", 3
+    if any(kw in low for kw in ("timed out", "timeout", "deprecated", "retrying")):
+        return "warn", 4
+    return "info", 6
+
+
+def _parse_var_log_timestamp(
+    line: str, reference_mtime: float
+) -> tuple[Optional[datetime], str]:
+    """Extract timestamp and remainder from an ISO-8601 or RFC 3164 log line."""
+    m_iso = _LOG_ISO_LINE_RE.match(line)
+    if m_iso:
+        ts_raw, rest = m_iso.group(1), m_iso.group(2)
+        try:
+            normalized = ts_raw.replace(",", ".").replace("Z", "+00:00")
+            # Normalize +HHMM to +HH:MM for Python <3.11 compatibility if needed
+            if re.search(r"[+-]\d{4}$", normalized):
+                normalized = f"{normalized[:-2]}:{normalized[-2:]}"
+            dt = datetime.fromisoformat(normalized)
+            if dt.tzinfo is None:
+                local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+                dt = dt.replace(tzinfo=local_tz)
+            return dt.astimezone(timezone.utc), rest
+        except ValueError:
+            pass
+
+    m_rfc = _LOG_RFC3164_LINE_RE.match(line)
+    if m_rfc:
+        ts_raw, rest = m_rfc.group(1), m_rfc.group(2)
+        ref_dt = datetime.fromtimestamp(reference_mtime, tz=timezone.utc).astimezone()
+        collapsed = re.sub(r"\s+", " ", ts_raw.strip())
+        try:
+            naive = datetime.strptime(f"{ref_dt.year} {collapsed}", "%Y %b %d %H:%M:%S")
+            local_tz = ref_dt.tzinfo or timezone.utc
+            aware = naive.replace(tzinfo=local_tz)
+            if (aware - ref_dt) > timedelta(days=1):
+                aware = aware.replace(year=ref_dt.year - 1)
+            return aware.astimezone(timezone.utc), rest
+        except ValueError:
+            pass
+
+    return None, line
+
+
+def _read_var_log_tail_entries(
+    file_path: Path,
+    rel_name: str,
+    since_dt: Optional[datetime],
+) -> tuple[list[dict[str, Any]], Optional[dict[str, str]]]:
+    """Read at most _VAR_LOG_TAIL_BYTES from the tail of a log file and parse entries."""
+    try:
+        st = file_path.stat()
+        with file_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > _VAR_LOG_TAIL_BYTES:
+                fh.seek(size - _VAR_LOG_TAIL_BYTES, os.SEEK_SET)
+                raw_bytes = fh.read(_VAR_LOG_TAIL_BYTES)
+                nl_idx = raw_bytes.find(b"\n")
+                if nl_idx != -1:
+                    raw_bytes = raw_bytes[nl_idx + 1 :]
+            else:
+                fh.seek(0, os.SEEK_SET)
+                raw_bytes = fh.read(_VAR_LOG_TAIL_BYTES)
+    except PermissionError:
+        return [], {"type": "file", "source": rel_name, "reason": "permission_denied"}
+    except OSError as exc:
+        return [], {"type": "file", "source": rel_name, "reason": str(exc)}
+
+    if b"\x00" in raw_bytes:
+        return [], None
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    entries: list[dict[str, Any]] = []
+    prev_dt: Optional[datetime] = None
+    fallback_dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+
+        parsed_dt, remainder = _parse_var_log_timestamp(line, st.st_mtime)
+        if parsed_dt is not None:
+            prev_dt = parsed_dt
+            entry_dt = parsed_dt
+        else:
+            entry_dt = prev_dt if prev_dt is not None else fallback_dt
+
+        if since_dt is not None and entry_dt < since_dt:
+            continue
+
+        unit_name = rel_name
+        pid_val: Optional[int] = None
+        msg_text = remainder
+        if parsed_dt is not None:
+            m_sys = _LOG_SYSLOG_BODY_RE.match(remainder)
+            if m_sys:
+                unit_name = m_sys.group("ident") or rel_name
+                raw_pid = m_sys.group("pid")
+                if raw_pid and raw_pid.isdigit():
+                    pid_val = int(raw_pid)
+                msg_text = m_sys.group("msg")
+
+        sev_label, prio = _infer_log_severity(msg_text or line)
+        entries.append(
+            {
+                "timestamp": entry_dt.isoformat().replace("+00:00", "Z"),
+                "ts": entry_dt.timestamp(),
+                "source": "file",
+                "unit": unit_name,
+                "file": rel_name,
+                "severity": sev_label,
+                "priority": prio,
+                "pid": pid_val,
+                "cursor": "",
+                "message": msg_text,
+            }
+        )
+
+    return entries, None
+
+
+def _decode_journal_message(raw_msg: Any) -> str:
+    """Decode journalctl JSON MESSAGE field (string or UTF-8 byte list)."""
+    if isinstance(raw_msg, list):
+        try:
+            return bytes(int(b) & 0xFF for b in raw_msg).decode("utf-8", errors="replace")
+        except (TypeError, ValueError):
+            return str(raw_msg)
+    if raw_msg is None:
+        return ""
+    return str(raw_msg)
+
+
+def query_host_logs(
+    source: str = "all",
+    unit: str = "",
+    file_name: str = "",
+    severity: str = "all",
+    since: str = "1h",
+    q: str = "",
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Query merged host logs from journald and /var/log files with strict validation."""
+    clean_source = (source or "all").strip().lower()
+    if clean_source not in _LOG_ALLOWED_SOURCES:
+        raise ValueError(
+            f"Invalid log source '{source}'. Must be one of: {', '.join(sorted(_LOG_ALLOWED_SOURCES))}."
+        )
+
+    clean_unit = (unit or "").strip()
+    if clean_unit and not _LOG_UNIT_RE.match(clean_unit):
+        raise ValueError(
+            f"Invalid unit name '{unit}'. Must match pattern {_LOG_UNIT_RE.pattern}."
+        )
+    if clean_source == "unit" and not clean_unit:
+        raise ValueError("Parameter 'unit' is required when source='unit'.")
+
+    clean_file = (file_name or "").strip()
+    resolved_file: Optional[Path] = None
+    if clean_file:
+        resolved_file = _validate_var_log_file(clean_file)
+    elif clean_source == "file":
+        raise ValueError("Parameter 'file_name' is required when source='file'.")
+
+    clean_severity = (severity or "all").strip().lower()
+    target_priority: Optional[int] = None
+    if clean_severity != "all":
+        if clean_severity not in _LOG_SEVERITY_LEVELS:
+            raise ValueError(
+                f"Invalid severity '{severity}'. Must be 'all' or one of: emerg, alert, crit, err, warn, notice, info, debug."
+            )
+        target_priority = _LOG_SEVERITY_LEVELS[clean_severity]
+
+    clean_since, since_dt, journalctl_since = _parse_log_since(since)
+    clean_q = (q or "").strip()
+
+    if isinstance(limit, bool):
+        raise ValueError("Parameter 'limit' must be an integer.")
+    try:
+        limit_val = int(limit)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid limit '{limit}'. Must be an integer.") from exc
+    if limit_val < 1:
+        raise ValueError("Parameter 'limit' must be >= 1.")
+    limit_val = min(limit_val, 1000)
+
+    entries: list[dict[str, Any]] = []
+    unreadable_sources: list[dict[str, str]] = []
+    files_queried: list[str] = []
+
+    journalctl_path = shutil.which("journalctl")
+    journald_available = bool(journalctl_path)
+    journald_queried = False
+
+    should_query_journald = clean_source in ("all", "journald", "kernel", "unit") and not (
+        clean_source == "all" and clean_file and not clean_unit
+    )
+    if should_query_journald and journald_available:
+        journald_queried = True
+        fetch_n = min(max(limit_val * (5 if clean_q else 2), 500), 5000)
+        cmd = ["journalctl", "--no-pager", "-o", "json", "-n", str(fetch_n)]
+        if clean_source == "kernel":
+            cmd.append("-k")
+        if clean_unit:
+            cmd.extend(["-u", clean_unit])
+        if target_priority is not None:
+            cmd.extend(["-p", _LOG_PRIORITY_TO_JOURNALCTL[target_priority]])
+        if journalctl_since:
+            cmd.extend(["--since", journalctl_since])
+
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={**os.environ, "SYSTEMD_COLORS": "0", "LC_ALL": "C"},
+            )
+            stderr_txt = (res.stderr or "").strip()
+            if _is_journald_permission_error(stderr_txt):
+                unreadable_sources.append(
+                    {
+                        "type": "journald",
+                        "source": "journald",
+                        "reason": "insufficient_permissions",
+                    }
+                )
+            elif res.returncode != 0:
+                unreadable_sources.append(
+                    {
+                        "type": "journald",
+                        "source": "journald",
+                        "reason": stderr_txt or f"journalctl exited with {res.returncode}",
+                    }
+                )
+
+            for raw_line in (res.stdout or "").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                raw_usec = obj.get("__REALTIME_TIMESTAMP") or obj.get(
+                    "_SOURCE_REALTIME_TIMESTAMP"
+                )
+                ts_sec = 0.0
+                if raw_usec is not None:
+                    try:
+                        ts_sec = int(raw_usec) / 1_000_000.0
+                    except (TypeError, ValueError):
+                        ts_sec = 0.0
+                dt = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
+                if since_dt is not None and ts_sec > 0.0 and dt < since_dt:
+                    continue
+
+                raw_prio = obj.get("PRIORITY")
+                prio_int = 6
+                if raw_prio is not None:
+                    try:
+                        prio_int = max(0, min(7, int(raw_prio)))
+                    except (TypeError, ValueError):
+                        prio_int = 6
+                sev_label = _LOG_PRIORITY_TO_SEVERITY.get(prio_int, "info")
+
+                raw_pid = obj.get("_PID") or obj.get("SYSLOG_PID")
+                pid_val: Optional[int] = None
+                if raw_pid is not None and str(raw_pid).strip().isdigit():
+                    pid_val = int(str(raw_pid).strip())
+
+                unit_ident = str(
+                    obj.get("_SYSTEMD_UNIT")
+                    or obj.get("UNIT")
+                    or obj.get("SYSLOG_IDENTIFIER")
+                    or obj.get("_COMM")
+                    or ("kernel" if clean_source == "kernel" else "")
+                ).strip()
+
+                entry_source = (
+                    "kernel"
+                    if clean_source == "kernel" or obj.get("_TRANSPORT") == "kernel"
+                    else "journald"
+                )
+
+                entries.append(
+                    {
+                        "timestamp": dt.isoformat().replace("+00:00", "Z"),
+                        "ts": ts_sec,
+                        "source": entry_source,
+                        "unit": unit_ident,
+                        "file": "",
+                        "severity": sev_label,
+                        "priority": prio_int,
+                        "pid": pid_val,
+                        "cursor": str(obj.get("__CURSOR") or ""),
+                        "message": _decode_journal_message(obj.get("MESSAGE")),
+                    }
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            unreadable_sources.append(
+                {"type": "journald", "source": "journald", "reason": str(exc)}
+            )
+
+    if resolved_file is not None:
+        files_queried.append(clean_file)
+        file_entries, file_err = _read_var_log_tail_entries(
+            resolved_file, clean_file, since_dt
+        )
+        entries.extend(file_entries)
+        if file_err:
+            unreadable_sources.append(file_err)
+    elif clean_source == "all" and not clean_unit:
+        discovered_files, scan_unreadable, _ = _scan_var_log_files()
+        unreadable_sources.extend(scan_unreadable)
+        # Prioritize recently modified files up to 20 files for responsive merged queries
+        recent_files = sorted(
+            discovered_files, key=lambda item: item.get("modified_at", ""), reverse=True
+        )[:20]
+        for fmeta in recent_files:
+            rel_name = fmeta["name"]
+            try:
+                fpath = _validate_var_log_file(rel_name)
+            except ValueError:
+                continue
+            files_queried.append(rel_name)
+            file_entries, file_err = _read_var_log_tail_entries(
+                fpath, rel_name, since_dt
+            )
+            entries.extend(file_entries)
+            if file_err:
+                unreadable_sources.append(file_err)
+
+    filtered_entries: list[dict[str, Any]] = []
+    needle = clean_q.lower()
+    for entry in entries:
+        if target_priority is not None and int(entry.get("priority", 6)) > target_priority:
+            continue
+        if needle:
+            haystack = " ".join(
+                [
+                    str(entry.get("message") or ""),
+                    str(entry.get("unit") or ""),
+                    str(entry.get("source") or ""),
+                    str(entry.get("file") or ""),
+                ]
+            ).lower()
+            if needle not in haystack:
+                continue
+        filtered_entries.append(entry)
+
+    # Chronological order: oldest -> newest
+    indexed = list(enumerate(filtered_entries))
+    indexed.sort(key=lambda pair: (float(pair[1].get("ts") or 0.0), pair[0]))
+    sorted_entries = [pair[1] for pair in indexed]
+
+    limited_entries = sorted_entries[-limit_val:] if len(sorted_entries) > limit_val else sorted_entries
+
+    counts = {
+        "emerg": 0,
+        "alert": 0,
+        "crit": 0,
+        "err": 0,
+        "warn": 0,
+        "notice": 0,
+        "info": 0,
+        "debug": 0,
+    }
+    for entry in limited_entries:
+        sev_key = str(entry.get("severity") or "info")
+        if sev_key in counts:
+            counts[sev_key] += 1
+
+    no_filters_applied = (
+        not clean_unit
+        and not clean_file
+        and not clean_q
+        and clean_severity == "all"
+    )
+    show_permission_hint = (
+        len(limited_entries) == 0
+        and len(unreadable_sources) > 0
+        and no_filters_applied
+    )
+
+    result: dict[str, Any] = {
+        "entries": limited_entries,
+        "summary": {
+            "total": len(limited_entries),
+            "matched_total": len(filtered_entries),
+            "truncated": len(filtered_entries) > limit_val,
+            **counts,
+        },
+        "filters": {
+            "source": clean_source,
+            "unit": clean_unit,
+            "file_name": clean_file,
+            "severity": clean_severity,
+            "since": clean_since,
+            "q": clean_q,
+            "limit": limit_val,
+        },
+        "source_meta": {
+            "active_source": clean_source,
+            "journald_queried": journald_queried,
+            "journald_available": journald_available,
+            "files_queried": files_queried,
+            "unreadable_sources": unreadable_sources,
+            "unreadable_count": len(unreadable_sources),
+        },
+    }
+    if show_permission_hint:
+        result["permission_hint"] = (
+            "Host logs could not be read due to insufficient permissions. "
+            "Ensure the Vigil service user belongs to the 'systemd-journal' and 'adm' groups."
+        )
+    return result
 
 
 class PackageManager:

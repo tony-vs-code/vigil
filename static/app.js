@@ -407,6 +407,7 @@ const VigilLiveStore = (function () {
     raid: null,
     notifications: null,
     probes: null,
+    logs: null,
     services: null,
     processes: null,
     users: null,
@@ -6025,6 +6026,19 @@ function handleSSEModuleUpdate(data) {
       fetchProbes();
     }
   }
+
+  if (mod === "logs" || data.logs_data) {
+    const logsPayload = data.logs_data || data;
+    cachedHostLogsData = logsPayload;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("logs", logsPayload);
+    }
+    if (!isLogsLivePaused && typeof renderHostLogs === "function") {
+      renderHostLogs(logsPayload);
+    }
+    setModuleLastUpdated("logs");
+    document.getElementById("refresh-host-logs-btn")?.classList.remove("loading");
+  }
 }
 
 /**
@@ -6069,7 +6083,42 @@ async function postSseSubscription({
       ? processesSearchTerm
       : document.getElementById("processes-search-input")?.value || ""
   ).trim();
-  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}|${procSortVal}|${procLimitVal}|${procQVal}`;
+  const logSourceRaw =
+    (typeof hostLogFilters === "object" && hostLogFilters?.source) ||
+    document.getElementById("logs-source-select")?.value ||
+    "all";
+  const logUnitVal = (
+    (typeof hostLogFilters === "object" ? hostLogFilters?.unit : "") ||
+    document.getElementById("logs-unit-select")?.value ||
+    ""
+  ).trim();
+  const logFileVal = (
+    (typeof hostLogFilters === "object" ? hostLogFilters?.file_name : "") ||
+    document.getElementById("logs-file-select")?.value ||
+    ""
+  ).trim();
+  const logSourceVal =
+    (logSourceRaw === "unit" && !logUnitVal) || (logSourceRaw === "file" && !logFileVal)
+      ? "all"
+      : logSourceRaw;
+  const logSeverityVal =
+    (typeof hostLogFilters === "object" && hostLogFilters?.severity) ||
+    document.getElementById("logs-severity-select")?.value ||
+    "all";
+  const logSinceVal =
+    (typeof hostLogFilters === "object" && hostLogFilters?.since) ||
+    document.getElementById("logs-since-select")?.value ||
+    "1h";
+  const logQVal = (
+    typeof hostLogFilters === "object" && typeof hostLogFilters?.q === "string"
+      ? hostLogFilters.q
+      : document.getElementById("logs-search-input")?.value || ""
+  ).trim();
+  const logLimitVal =
+    (typeof hostLogFilters === "object" && Number(hostLogFilters?.limit) > 0 && Number(hostLogFilters.limit)) ||
+    parseInt(document.getElementById("logs-limit-select")?.value || "200", 10) ||
+    200;
+  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}|${procSortVal}|${procLimitVal}|${procQVal}|${logSourceVal}|${logUnitVal}|${logFileVal}|${logSeverityVal}|${logSinceVal}|${logQVal}|${logLimitVal}`;
   if (lastSentSseSubscriptionKey === subKey) return;
   lastSentSseSubscriptionKey = subKey;
   try {
@@ -6085,6 +6134,13 @@ async function postSseSubscription({
         proc_sort: procSortVal,
         proc_limit: procLimitVal,
         proc_q: procQVal || null,
+        log_source: logSourceVal,
+        log_unit: logUnitVal || null,
+        log_file: logFileVal || null,
+        log_severity: logSeverityVal,
+        log_since: logSinceVal,
+        log_q: logQVal || null,
+        log_limit: logLimitVal,
       }),
     });
   } catch (err) {
@@ -7006,6 +7062,13 @@ function handleManualRefresh() {
     fetchAuditLogs();
   } else if (currentViewTab === "probes") {
     fetchProbes(true);
+  } else if (currentViewTab === "logs") {
+    if (typeof fetchHostLogSources === "function" && !hostLogSourcesLoaded) {
+      fetchHostLogSources();
+    }
+    if (typeof fetchHostLogs === "function") {
+      fetchHostLogs();
+    }
   } else if (currentViewTab === "security") {
     fetchNetworkSecurity(true);
   } else if (currentViewTab === "backups" || currentViewTab === "cron") {
@@ -7203,6 +7266,9 @@ function onAuthenticatedSuccess(username, authData = null) {
     fetchAuditLogs();
   } else if (currentViewTab === "probes" && !cachedProbesData) {
     fetchProbes();
+  } else if (currentViewTab === "logs") {
+    if (typeof fetchHostLogSources === "function") fetchHostLogSources();
+    if (!cachedHostLogsData && typeof fetchHostLogs === "function") fetchHostLogs();
   } else if (currentViewTab === "security" && !cachedSecurityPortsData) {
     fetchNetworkSecurity();
   } else if (currentViewTab === "packages") {
@@ -10214,6 +10280,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const isAudit = normTab === "audit";
   const isPackages = normTab === "packages" || normTab === "updates" || normTab === "dpkg" || normTab === "apt";
   const isProbes = normTab === "probes" || normTab === "sentinel" || normTab === "uptime";
+  const isLogs = normTab === "logs" || normTab === "log-explorer" || normTab === "host-logs";
   const isSecurity = normTab === "security" || normTab === "network" || normTab === "firewall";
   const isBackups = normTab === "backups";
   const isCron = normTab === "cron" || normTab === "scheduler";
@@ -10229,7 +10296,9 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
             ? "packages"
             : isProbes
               ? "probes"
-              : normTab || "overview";
+              : isLogs
+                ? "logs"
+                : normTab || "overview";
 
   syncSidebarSubmenus(currentViewTab, true);
 
@@ -10238,6 +10307,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const notificationsTab = document.getElementById("nav-tab-notifications");
   const containersTab = document.getElementById("nav-tab-containers");
   const probesTab = document.getElementById("nav-tab-probes");
+  const logsTab = document.getElementById("nav-tab-logs");
   const servicesTab = document.getElementById("nav-tab-services");
   const securityTab = document.getElementById("nav-tab-security");
   const processesTab = document.getElementById("nav-tab-processes");
@@ -10252,6 +10322,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const notificationsView = document.getElementById("view-notifications");
   const containersView = document.getElementById("view-containers");
   const probesView = document.getElementById("view-probes");
+  const logsView = document.getElementById("view-logs");
   const servicesView = document.getElementById("view-services");
   const securityView = document.getElementById("view-security");
   const processesView = document.getElementById("view-processes");
@@ -10273,6 +10344,8 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   containersTab?.setAttribute("aria-selected", "false");
   probesTab?.classList.remove("active");
   probesTab?.setAttribute("aria-selected", "false");
+  logsTab?.classList.remove("active");
+  logsTab?.setAttribute("aria-selected", "false");
   servicesTab?.classList.remove("active");
   servicesTab?.setAttribute("aria-selected", "false");
   securityTab?.classList.remove("active");
@@ -10295,6 +10368,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   notificationsView?.classList.add("hidden");
   containersView?.classList.add("hidden");
   probesView?.classList.add("hidden");
+  logsView?.classList.add("hidden");
   servicesView?.classList.add("hidden");
   securityView?.classList.add("hidden");
   processesView?.classList.add("hidden");
@@ -10523,6 +10597,35 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("probes")) && typeof fetchProbes === "function") {
       fetchProbes();
     }
+  } else if (isLogs) {
+    logsTab?.classList.add("active");
+    logsTab?.setAttribute("aria-selected", "true");
+    logsView?.classList.remove("hidden");
+    if (pageTitle) pageTitle.textContent = "Host Log Explorer";
+
+    if (
+      updateHash &&
+      window.location.hash !== "#logs" &&
+      window.location.hash !== "#log-explorer"
+    ) {
+      history.replaceState(null, "", "#logs");
+    }
+
+    const cachedLogs =
+      (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("logs") : null) ||
+      (typeof cachedHostLogsData !== "undefined" ? cachedHostLogsData : null);
+    if (cachedLogs && typeof renderHostLogs === "function") {
+      renderHostLogs(cachedLogs);
+    }
+
+    if (isAuthenticated) {
+      if (typeof fetchHostLogSources === "function" && !hostLogSourcesLoaded) {
+        fetchHostLogSources();
+      }
+      if (!opts.skipFetch && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("logs")) && typeof fetchHostLogs === "function") {
+        fetchHostLogs();
+      }
+    }
   } else if (isSecurity) {
     securityTab?.classList.add("active");
     securityTab?.setAttribute("aria-selected", "true");
@@ -10685,7 +10788,9 @@ function syncTabFromHash() {
     switchViewTab("audit", false);
   } else if (route.startsWith("packages") || route.startsWith("updates") || route === "dpkg" || route === "apt") {
     switchViewTab("packages", false);
-  } else if (route === "logs" || route === "vigil-logs" || route === "system-logs") {
+  } else if (route === "logs" || route === "log-explorer" || route === "host-logs") {
+    switchViewTab("logs", false);
+  } else if (route === "vigil-logs" || route === "system-logs") {
     openVigilLogsModal();
   } else if (route === "notifications" || route === "notifications-logs") {
     switchViewTab("notifications", false);
@@ -10980,6 +11085,535 @@ async function fetchServiceLogs(serviceName) {
       feedback.classList.remove("hidden");
     }
   }
+}
+
+/* =========================================================================
+ * Centralized Host Log Explorer View (#view-logs)
+ * ========================================================================= */
+let cachedHostLogsData = null;
+let cachedHostLogSources = null;
+let hostLogSourcesLoaded = false;
+let isLogsLivePaused = false;
+let isLogsAutoScrollEnabled = true;
+const hostLogFilters = {
+  source: "all",
+  unit: "",
+  file_name: "",
+  severity: "all",
+  since: "1h",
+  q: "",
+  limit: 200,
+};
+
+function escapeRegExpForLogs(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * HTML-escape raw log text and highlight search matches with <mark class="log-highlight">.
+ */
+function highlightLogText(rawText, query) {
+  const safeRaw = rawText === null || rawText === undefined ? "" : String(rawText);
+  const needle = query === null || query === undefined ? "" : String(query).trim();
+  if (!needle) {
+    return escapeHtml(safeRaw);
+  }
+  const regex = new RegExp(escapeRegExpForLogs(needle), "gi");
+  let out = "";
+  let lastIndex = 0;
+  let match;
+  while ((match = regex.exec(safeRaw)) !== null) {
+    if (match.index > lastIndex) {
+      out += escapeHtml(safeRaw.slice(lastIndex, match.index));
+    }
+    out += `<mark class="log-highlight">${escapeHtml(match[0])}</mark>`;
+    lastIndex = regex.lastIndex;
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+    }
+  }
+  if (lastIndex < safeRaw.length) {
+    out += escapeHtml(safeRaw.slice(lastIndex));
+  }
+  return out;
+}
+
+function updateLogsLivePill() {
+  const pill = document.getElementById("logs-live-pill");
+  const textEl = document.getElementById("logs-live-pill-text");
+  const pauseBtn = document.getElementById("btn-logs-pause");
+  if (isLogsLivePaused) {
+    if (pill) {
+      pill.classList.remove("is-live");
+      pill.classList.add("is-paused");
+    }
+    if (textEl) setTextIfChanged(textEl, "PAUSED");
+    if (pauseBtn) {
+      setTextIfChanged(pauseBtn, "Resume");
+      pauseBtn.setAttribute("aria-pressed", "true");
+    }
+  } else {
+    if (pill) {
+      pill.classList.remove("is-paused");
+      pill.classList.add("is-live");
+    }
+    if (textEl) setTextIfChanged(textEl, "LIVE");
+    if (pauseBtn) {
+      setTextIfChanged(pauseBtn, "Pause");
+      pauseBtn.setAttribute("aria-pressed", "false");
+    }
+  }
+}
+
+function toggleLogsLivePause(forceState) {
+  isLogsLivePaused = typeof forceState === "boolean" ? forceState : !isLogsLivePaused;
+  updateLogsLivePill();
+  if (!isLogsLivePaused) {
+    const latest =
+      (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("logs") : null) ||
+      cachedHostLogsData;
+    if (latest && typeof renderHostLogs === "function") {
+      renderHostLogs(latest);
+    }
+    if (isAuthenticated && currentViewTab === "logs" && typeof fetchHostLogs === "function") {
+      fetchHostLogs();
+    }
+  }
+}
+
+function syncHostLogFilterControlsFromState() {
+  const sourceEl = document.getElementById("logs-source-select");
+  const unitEl = document.getElementById("logs-unit-select");
+  const fileEl = document.getElementById("logs-file-select");
+  const sevEl = document.getElementById("logs-severity-select");
+  const sinceEl = document.getElementById("logs-since-select");
+  const qEl = document.getElementById("logs-search-input");
+  const limitEl = document.getElementById("logs-limit-select");
+
+  if (sourceEl) sourceEl.value = hostLogFilters.source || "all";
+  if (unitEl) {
+    if (hostLogFilters.unit && !Array.from(unitEl.options || []).some((opt) => opt.value === hostLogFilters.unit)) {
+      const opt = document.createElement("option");
+      opt.value = hostLogFilters.unit;
+      opt.textContent = hostLogFilters.unit;
+      unitEl.appendChild(opt);
+    }
+    unitEl.value = hostLogFilters.unit || "";
+  }
+  if (fileEl) {
+    if (hostLogFilters.file_name && !Array.from(fileEl.options || []).some((opt) => opt.value === hostLogFilters.file_name)) {
+      const opt = document.createElement("option");
+      opt.value = hostLogFilters.file_name;
+      opt.textContent = hostLogFilters.file_name;
+      fileEl.appendChild(opt);
+    }
+    fileEl.value = hostLogFilters.file_name || "";
+  }
+  if (sevEl) sevEl.value = hostLogFilters.severity || "all";
+  if (sinceEl) sinceEl.value = hostLogFilters.since || "1h";
+  if (qEl) qEl.value = hostLogFilters.q || "";
+  if (limitEl) limitEl.value = String(hostLogFilters.limit || 200);
+}
+
+function formatHostLogActiveSourceLabel(sourceMeta) {
+  const src = String(sourceMeta?.active_source || hostLogFilters.source || "all").toLowerCase();
+  if (src === "unit" && hostLogFilters.unit) return `Unit: ${hostLogFilters.unit}`;
+  if (src === "file" && hostLogFilters.file_name) return `File: ${hostLogFilters.file_name}`;
+  if (src === "journald") return hostLogFilters.unit ? `Journald (${hostLogFilters.unit})` : "Journald";
+  if (src === "kernel") return "Kernel (dmesg)";
+  if (hostLogFilters.unit) return `Unit: ${hostLogFilters.unit}`;
+  if (hostLogFilters.file_name) return `File: ${hostLogFilters.file_name}`;
+  return "All Sources";
+}
+
+function formatHostLogTimestamp(entry) {
+  const raw = entry?.timestamp;
+  if (raw) {
+    const dt = new Date(raw);
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toLocaleString(undefined, {
+        month: "short",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      });
+    }
+    return String(raw);
+  }
+  if (entry?.ts) {
+    const dt = new Date(Number(entry.ts) * 1000);
+    if (!Number.isNaN(dt.getTime())) {
+      return dt.toLocaleString();
+    }
+  }
+  return "--";
+}
+
+function populateHostLogSourcesControls(data) {
+  if (!data || typeof data !== "object") return;
+  const unitEl = document.getElementById("logs-unit-select");
+  if (unitEl) {
+    const units = Array.isArray(data.units) ? data.units : [];
+    const currentUnit = hostLogFilters.unit || unitEl.value || "";
+    const options = [`<option value="">All Units</option>`];
+    const seen = new Set([""]);
+    for (const u of units) {
+      const name = String(u || "").trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      options.push(`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`);
+    }
+    if (currentUnit && !seen.has(currentUnit)) {
+      options.push(`<option value="${escapeHtml(currentUnit)}">${escapeHtml(currentUnit)}</option>`);
+    }
+    unitEl.innerHTML = options.join("");
+    unitEl.value = currentUnit;
+  }
+
+  const fileEl = document.getElementById("logs-file-select");
+  if (fileEl) {
+    const files = Array.isArray(data.files) ? data.files : [];
+    const currentFile = hostLogFilters.file_name || fileEl.value || "";
+    const options = [`<option value="">All /var/log Files</option>`];
+    const seen = new Set([""]);
+    for (const f of files) {
+      const name = typeof f === "string" ? f : String(f?.name || "").trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      options.push(`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`);
+    }
+    if (currentFile && !seen.has(currentFile)) {
+      options.push(`<option value="${escapeHtml(currentFile)}">${escapeHtml(currentFile)}</option>`);
+    }
+    fileEl.innerHTML = options.join("");
+    fileEl.value = currentFile;
+  }
+
+  const banner = document.getElementById("logs-permission-banner");
+  const hintEl = document.getElementById("logs-permission-hint");
+  if (banner && hintEl) {
+    const hints = [];
+    if (data.journald && data.journald.readable === false && data.journald.error) {
+      hints.push(`Journald: ${data.journald.error}`);
+    }
+    if (Number(data.unreadable_count) > 0 && Array.isArray(data.unreadable_sources)) {
+      const sample = data.unreadable_sources
+        .slice(0, 3)
+        .map((item) => item?.source || item?.type)
+        .filter(Boolean)
+        .join(", ");
+      hints.push(
+        `${data.unreadable_count} log source(s) unreadable due to host permissions${sample ? ` (${sample})` : ""}.`
+      );
+    }
+    if (hints.length > 0) {
+      setTextIfChanged(hintEl, hints.join(" "));
+      banner.classList.remove("hidden");
+    }
+  }
+}
+
+async function fetchHostLogSources() {
+  if (typeof apiFetch !== "function") return null;
+  try {
+    const resp = await apiFetch("/api/logs/sources");
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch log sources (HTTP ${resp.status})`);
+    }
+    const data = await resp.json();
+    cachedHostLogSources = data;
+    hostLogSourcesLoaded = true;
+    populateHostLogSourcesControls(data);
+    return data;
+  } catch (err) {
+    console.debug("fetchHostLogSources error:", err);
+    return null;
+  }
+}
+
+async function fetchHostLogs() {
+  if (typeof apiFetch !== "function") return null;
+  const refreshBtn = document.getElementById("refresh-host-logs-btn");
+  if (refreshBtn) refreshBtn.classList.add("loading");
+  try {
+    let effSource = hostLogFilters.source || "all";
+    const effUnit = (hostLogFilters.unit || "").trim();
+    const effFile = (hostLogFilters.file_name || "").trim();
+    if (effSource === "unit" && !effUnit) {
+      effSource = "all";
+    } else if (effSource === "file" && !effFile) {
+      effSource = "all";
+    }
+
+    const params = new URLSearchParams({
+      source: effSource,
+      severity: hostLogFilters.severity || "all",
+      since: hostLogFilters.since || "1h",
+      limit: String(hostLogFilters.limit || 200),
+    });
+    if (effUnit) params.set("unit", effUnit);
+    if (effFile) params.set("file_name", effFile);
+    if ((hostLogFilters.q || "").trim()) params.set("q", hostLogFilters.q.trim());
+
+    const resp = await apiFetch("/api/logs?" + params.toString());
+    if (!resp.ok) {
+      let detail = `Failed to query host logs (HTTP ${resp.status})`;
+      try {
+        const errPayload = await resp.json();
+        if (errPayload?.detail) detail = String(errPayload.detail);
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(detail);
+    }
+    const data = await resp.json();
+    cachedHostLogsData = data;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("logs", data);
+    }
+    renderHostLogs(data);
+    setModuleLastUpdated("logs");
+    return data;
+  } catch (err) {
+    console.error("fetchHostLogs error:", err);
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Host Logs Error",
+        message: err instanceof Error ? err.message : String(err),
+        type: "danger",
+      });
+    }
+    return null;
+  } finally {
+    if (refreshBtn) refreshBtn.classList.remove("loading");
+  }
+}
+
+function renderHostLogs(data) {
+  if (!data || typeof data !== "object") return;
+
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  const summary = data.summary || {};
+  const sourceMeta = data.source_meta || {};
+
+  const totalEl = document.getElementById("logs-total-count");
+  if (totalEl) {
+    const totalVal = summary.matched_total ?? summary.total ?? entries.length;
+    setTextIfChanged(totalEl, String(totalVal));
+  }
+
+  const critCount =
+    (Number(summary.emerg) || 0) +
+    (Number(summary.alert) || 0) +
+    (Number(summary.crit) || 0);
+  const errCount = Number(summary.err) || 0;
+  const warnCount = Number(summary.warn) || 0;
+
+  const critEl = document.getElementById("logs-crit-count");
+  if (critEl) setTextIfChanged(critEl, String(critCount));
+
+  const errEl = document.getElementById("logs-err-count");
+  if (errEl) setTextIfChanged(errEl, String(errCount));
+
+  const warnEl = document.getElementById("logs-warn-count");
+  if (warnEl) setTextIfChanged(warnEl, String(warnCount));
+
+  const sourceLabelEl = document.getElementById("logs-active-source-label");
+  if (sourceLabelEl) {
+    setTextIfChanged(sourceLabelEl, formatHostLogActiveSourceLabel(sourceMeta));
+  }
+
+  const navBadge = document.getElementById("nav-tab-logs-badge");
+  if (navBadge) {
+    const highSevTotal = critCount + errCount;
+    if (highSevTotal > 0) {
+      setTextIfChanged(navBadge, String(highSevTotal));
+      navBadge.classList.remove("hidden");
+    } else {
+      setTextIfChanged(navBadge, "0");
+      navBadge.classList.add("hidden");
+    }
+  }
+
+  const banner = document.getElementById("logs-permission-banner");
+  const hintEl = document.getElementById("logs-permission-hint");
+  if (banner && hintEl) {
+    let hintText = "";
+    if (data.permission_hint) {
+      hintText = String(data.permission_hint);
+    } else if (Number(sourceMeta.unreadable_count) > 0 && Array.isArray(sourceMeta.unreadable_sources)) {
+      const names = sourceMeta.unreadable_sources
+        .slice(0, 3)
+        .map((s) => s?.source || s?.type)
+        .filter(Boolean)
+        .join(", ");
+      hintText = `${sourceMeta.unreadable_count} log source(s) could not be read (${names || "permission denied"}).`;
+    }
+    if (hintText) {
+      setTextIfChanged(hintEl, hintText);
+      banner.classList.remove("hidden");
+    } else {
+      setTextIfChanged(hintEl, "");
+      banner.classList.add("hidden");
+    }
+  }
+
+  const tbody = document.getElementById("logs-table-body");
+  if (!tbody) return;
+
+  if (!tbody._vigilClickBound) {
+    tbody._vigilClickBound = true;
+    tbody.addEventListener("click", (e) => {
+      const chip = e.target?.closest?.(".log-unit-chip");
+      if (!chip) return;
+      const unitName = chip.getAttribute("data-unit");
+      const fileName = chip.getAttribute("data-file");
+      if (unitName) {
+        openHostLogExplorerForUnit(unitName);
+      } else if (fileName) {
+        openHostLogExplorerForFile(fileName);
+      }
+    });
+  }
+
+  if (data.error && entries.length === 0) {
+    const errHtml = `<tr data-row-key="log:error"><td colspan="5" class="empty-state">${escapeHtml(String(data.error))}</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, errHtml, { animateFlip: false });
+    } else {
+      tbody.innerHTML = errHtml;
+    }
+    return;
+  }
+
+  if (entries.length === 0) {
+    const emptyHtml = `<tr data-row-key="log:empty"><td colspan="5" class="empty-state">No host log entries match the current filters.</td></tr>`;
+    if (typeof reconcileKeyedTbody === "function") {
+      reconcileKeyedTbody(tbody, emptyHtml, { animateFlip: false });
+    } else {
+      tbody.innerHTML = emptyHtml;
+    }
+    return;
+  }
+
+  const queryText = (hostLogFilters.q || document.getElementById("logs-search-input")?.value || "").trim();
+  const seenKeys = new Set();
+  const allowedSevs = new Set(["emerg", "alert", "crit", "err", "warn", "notice", "info", "debug"]);
+
+  const rowsHtml = entries
+    .map((entry, idx) => {
+      const rawSev = String(entry?.severity || "info").toLowerCase();
+      const sev = allowedSevs.has(rawSev) ? rawSev : "info";
+      const baseKey = entry?.cursor
+        ? String(entry.cursor)
+        : `${entry?.ts ?? entry?.timestamp ?? ""}|${entry?.source ?? ""}|${entry?.unit ?? entry?.file ?? ""}|${entry?.pid ?? ""}|${idx}`;
+      let uniqueKey = baseKey;
+      let suffix = 1;
+      while (seenKeys.has(uniqueKey)) {
+        uniqueKey = `${baseKey}#${suffix++}`;
+      }
+      seenKeys.add(uniqueKey);
+
+      const unitName = String(entry?.unit || "").trim();
+      const fileName = String(entry?.file || "").trim();
+      const srcName = String(entry?.source || "").trim();
+
+      let sourceCellHtml = "";
+      if (unitName) {
+        sourceCellHtml = `<button type="button" class="log-unit-chip" data-unit="${escapeHtml(unitName)}" title="Filter logs to unit ${escapeHtml(unitName)}">${escapeHtml(unitName)}</button>`;
+        if (srcName && srcName !== unitName) {
+          sourceCellHtml += `<span class="log-source-meta">${escapeHtml(srcName)}</span>`;
+        }
+      } else if (fileName) {
+        sourceCellHtml = `<button type="button" class="log-unit-chip" data-file="${escapeHtml(fileName)}" title="Filter logs to file ${escapeHtml(fileName)}">${escapeHtml(fileName)}</button>`;
+      } else {
+        sourceCellHtml = `<span class="log-source-meta">${escapeHtml(srcName || "host")}</span>`;
+      }
+
+      const pidText =
+        entry?.pid !== null && entry?.pid !== undefined && entry?.pid !== ""
+          ? escapeHtml(String(entry.pid))
+          : "--";
+      const msgHtml = highlightLogText(entry?.message || "", queryText);
+      const tsText = escapeHtml(formatHostLogTimestamp(entry));
+
+      return `
+        <tr data-row-key="log:${escapeHtml(uniqueKey)}">
+          <td class="log-ts-cell">${tsText}</td>
+          <td><span class="log-sev-pill log-sev-${escapeHtml(sev)}">${escapeHtml(sev.toUpperCase())}</span></td>
+          <td>${sourceCellHtml}</td>
+          <td class="log-pid-cell">${pidText}</td>
+          <td class="log-msg-cell">${msgHtml}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  if (typeof reconcileKeyedTbody === "function") {
+    reconcileKeyedTbody(tbody, rowsHtml, { animateFlip: false });
+  } else {
+    tbody.innerHTML = rowsHtml;
+  }
+
+  const viewport = document.getElementById("logs-console-viewport");
+  if (viewport && isLogsAutoScrollEnabled && !isLogsLivePaused) {
+    viewport.scrollTop = viewport.scrollHeight;
+  }
+}
+
+function openHostLogExplorerForUnit(unitName) {
+  const cleanUnit = String(unitName || "").trim();
+  if (!cleanUnit) return;
+  hostLogFilters.source = "unit";
+  hostLogFilters.unit = cleanUnit;
+  hostLogFilters.file_name = "";
+  syncHostLogFilterControlsFromState();
+  if (typeof switchViewTab === "function") {
+    switchViewTab("logs", { updateHash: true, skipFetch: true });
+  }
+  if (typeof syncLiveStreamSubscription === "function") {
+    syncLiveStreamSubscription();
+  }
+  if (isAuthenticated && typeof fetchHostLogs === "function") {
+    fetchHostLogs();
+  }
+}
+
+function openHostLogExplorerForFile(fileName) {
+  const cleanFile = String(fileName || "").trim();
+  if (!cleanFile) return;
+  hostLogFilters.source = "file";
+  hostLogFilters.file_name = cleanFile;
+  hostLogFilters.unit = "";
+  syncHostLogFilterControlsFromState();
+  if (typeof switchViewTab === "function") {
+    switchViewTab("logs", { updateHash: true, skipFetch: true });
+  }
+  if (typeof syncLiveStreamSubscription === "function") {
+    syncLiveStreamSubscription();
+  }
+  if (isAuthenticated && typeof fetchHostLogs === "function") {
+    fetchHostLogs();
+  }
+}
+
+function formatHostLogsAsPlainText() {
+  const data =
+    (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("logs") : null) ||
+    cachedHostLogsData;
+  const entries = Array.isArray(data?.entries) ? data.entries : [];
+  if (entries.length === 0) return "";
+  return entries
+    .map((e) => {
+      const ts = e.timestamp || formatHostLogTimestamp(e);
+      const sev = String(e.severity || "info").toUpperCase();
+      const target = e.unit || e.file || e.source || "host";
+      const pidPart = e.pid !== null && e.pid !== undefined && e.pid !== "" ? `[${e.pid}]` : "";
+      return `${ts} [${sev}] ${target}${pidPart}: ${e.message || ""}`;
+    })
+    .join("\n");
 }
 
 /* =========================================================================
@@ -22011,6 +22645,10 @@ function initDashboard() {
     ?.addEventListener("click", () => switchViewTab("probes", true));
 
   document
+    .getElementById("nav-tab-logs")
+    ?.addEventListener("click", () => switchViewTab("logs", true));
+
+  document
     .getElementById("nav-tab-services")
     ?.addEventListener("click", () => switchViewTab("services", true));
 
@@ -23106,10 +23744,232 @@ function initDashboard() {
       if (currentViewingService) fetchServiceLogs(currentViewingService);
     });
 
+  document
+    .getElementById("btn-service-logs-open-explorer")
+    ?.addEventListener("click", () => {
+      const targetUnit = currentViewingService || "vigil.service";
+      closeServiceLogsModal();
+      openHostLogExplorerForUnit(targetUnit);
+    });
+
   const serviceLogsModal = document.getElementById("service-logs-modal");
   serviceLogsModal?.addEventListener("click", (e) => {
     if (e.target === serviceLogsModal) closeServiceLogsModal();
   });
+
+  // Centralized Host Log Explorer Listeners
+  document
+    .getElementById("refresh-host-logs-btn")
+    ?.addEventListener("click", () => {
+      fetchHostLogSources();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("logs-live-pill")
+    ?.addEventListener("click", () => toggleLogsLivePause());
+
+  document
+    .getElementById("logs-live-pill")
+    ?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleLogsLivePause();
+      }
+    });
+
+  document
+    .getElementById("btn-logs-pause")
+    ?.addEventListener("click", () => toggleLogsLivePause());
+
+  let logsSearchDebounce = null;
+  document
+    .getElementById("logs-search-input")
+    ?.addEventListener("input", (e) => {
+      hostLogFilters.q = e.target.value;
+      clearTimeout(logsSearchDebounce);
+      logsSearchDebounce = setTimeout(() => {
+        if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+        fetchHostLogs();
+      }, 250);
+    });
+
+  document
+    .getElementById("logs-source-select")
+    ?.addEventListener("change", (e) => {
+      const nextSource = e.target.value || "all";
+      hostLogFilters.source = nextSource;
+      if (nextSource === "unit") {
+        hostLogFilters.file_name = "";
+        if (!hostLogFilters.unit) {
+          const unitEl = document.getElementById("logs-unit-select");
+          const firstUnit = Array.from(unitEl?.options || []).find((o) => o.value)?.value || "";
+          if (firstUnit) {
+            hostLogFilters.unit = firstUnit;
+          } else {
+            hostLogFilters.source = "all";
+            if (typeof showToast === "function") {
+              showToast("No systemd units discovered yet; showing all sources.", "info");
+            }
+          }
+        }
+      } else if (nextSource === "file") {
+        hostLogFilters.unit = "";
+        if (!hostLogFilters.file_name) {
+          const fileEl = document.getElementById("logs-file-select");
+          const firstFile = Array.from(fileEl?.options || []).find((o) => o.value)?.value || "";
+          if (firstFile) {
+            hostLogFilters.file_name = firstFile;
+          } else {
+            hostLogFilters.source = "all";
+            if (typeof showToast === "function") {
+              showToast("No readable /var/log files discovered; showing all sources.", "info");
+            }
+          }
+        }
+      } else if (nextSource === "kernel") {
+        hostLogFilters.unit = "";
+        hostLogFilters.file_name = "";
+      }
+      syncHostLogFilterControlsFromState();
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("logs-unit-select")
+    ?.addEventListener("change", (e) => {
+      const nextUnit = (e.target.value || "").trim();
+      hostLogFilters.unit = nextUnit;
+      if (nextUnit) {
+        hostLogFilters.source = "unit";
+        hostLogFilters.file_name = "";
+      } else if (hostLogFilters.source === "unit") {
+        hostLogFilters.source = "all";
+      }
+      syncHostLogFilterControlsFromState();
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("logs-file-select")
+    ?.addEventListener("change", (e) => {
+      const nextFile = (e.target.value || "").trim();
+      hostLogFilters.file_name = nextFile;
+      if (nextFile) {
+        hostLogFilters.source = "file";
+        hostLogFilters.unit = "";
+      } else if (hostLogFilters.source === "file") {
+        hostLogFilters.source = "all";
+      }
+      syncHostLogFilterControlsFromState();
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("logs-severity-select")
+    ?.addEventListener("change", (e) => {
+      hostLogFilters.severity = e.target.value || "all";
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("logs-since-select")
+    ?.addEventListener("change", (e) => {
+      hostLogFilters.since = e.target.value || "1h";
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("logs-limit-select")
+    ?.addEventListener("change", (e) => {
+      hostLogFilters.limit = parseInt(e.target.value, 10) || 200;
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("btn-logs-autoscroll")
+    ?.addEventListener("click", (e) => {
+      isLogsAutoScrollEnabled = !isLogsAutoScrollEnabled;
+      const btn = e.currentTarget;
+      if (btn) {
+        btn.classList.toggle("active", isLogsAutoScrollEnabled);
+        btn.setAttribute("aria-pressed", String(isLogsAutoScrollEnabled));
+        setTextIfChanged(btn, isLogsAutoScrollEnabled ? "Auto-scroll" : "Auto-scroll: OFF");
+      }
+      if (isLogsAutoScrollEnabled && !isLogsLivePaused) {
+        const viewport = document.getElementById("logs-console-viewport");
+        if (viewport) viewport.scrollTop = viewport.scrollHeight;
+      }
+    });
+
+  document
+    .getElementById("btn-logs-clear-filters")
+    ?.addEventListener("click", () => {
+      hostLogFilters.source = "all";
+      hostLogFilters.unit = "";
+      hostLogFilters.file_name = "";
+      hostLogFilters.severity = "all";
+      hostLogFilters.since = "1h";
+      hostLogFilters.q = "";
+      hostLogFilters.limit = 200;
+      syncHostLogFilterControlsFromState();
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    });
+
+  document
+    .getElementById("btn-logs-copy")
+    ?.addEventListener("click", async () => {
+      const text = formatHostLogsAsPlainText();
+      if (!text) {
+        showToast("No log entries available to copy.", "info");
+        return;
+      }
+      try {
+        if (navigator?.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        showToast("Host log entries copied to clipboard", "success");
+      } catch {
+        showToast("Failed to copy logs to clipboard", "error");
+      }
+    });
+
+  document
+    .getElementById("btn-logs-download")
+    ?.addEventListener("click", () => {
+      const text = formatHostLogsAsPlainText();
+      if (!text) {
+        showToast("No log entries available to download.", "info");
+        return;
+      }
+      const blob = new Blob([text + "\n"], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      a.href = url;
+      a.download = `vigil-host-logs-${stamp}.log`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("Host log file downloaded", "success");
+    });
 
   // Process Explorer Listeners
   document
@@ -23948,4 +24808,14 @@ if (typeof window !== "undefined") {
   window.setLastKnownServerBootId = (val) => { lastKnownServerBootId = val; };
   window.getIsAuthenticated = () => isAuthenticated;
   window.setIsAuthenticated = (val) => { isAuthenticated = Boolean(val); };
+  window.fetchHostLogSources = fetchHostLogSources;
+  window.fetchHostLogs = fetchHostLogs;
+  window.renderHostLogs = renderHostLogs;
+  window.openHostLogExplorerForUnit = openHostLogExplorerForUnit;
+  window.openHostLogExplorerForFile = openHostLogExplorerForFile;
+  window.highlightLogText = highlightLogText;
+  window.toggleLogsLivePause = toggleLogsLivePause;
+  window.switchViewTab = switchViewTab;
+  window.syncTabFromHash = syncTabFromHash;
+  window.postSseSubscription = postSseSubscription;
 }

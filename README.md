@@ -23,7 +23,8 @@
 * **AES-256 Encrypted Private Registries**: Store and test private container registry credentials (GHCR, Docker Hub, self-hosted registries) encrypted with AES-256, plus remote image tag/digest update detection and 1-click redeploy.
 * **In-Browser Container Web Terminal**: Interactive PTY WebSocket shell (`docker exec`) directly inside the dashboard.
 
-### 4. Services, Processes & Streaming Package Managers
+### 4. Services, Centralized Log Explorer, Processes & Package Managers
+* **Centralized Host Log Explorer**: Unified real-time log console combining `systemd` `journald`, kernel `dmesg`, and `/var/log` files with severity filtering (`emerg`–`debug`), time-window selection, keyword highlighting, unit drill-downs, live pause/auto-scroll controls, and clipboard/file export.
 * **Systemd Services & `journald`**: Monitor unit health, track failed services (`systemctl --failed`), start/stop/restart daemons, and inspect live `journald` logs in the browser.
 * **Interactive Process Explorer**: Real-time `htop`-style process table with CPU/memory heat-shading, search/sorting, thread counts, and safe signal controls (`SIGTERM`/`SIGKILL`).
 * **Streaming `apt` & `uv` Package Managers**: Check upgradable OS and Python packages, stream live upgrade output, track reboot requirements (`/var/run/reboot-required`), and roll back supported package states.
@@ -149,7 +150,6 @@ Vigil uses an automated trunk-based GitHub Actions release pipeline on merges in
 
 We are actively expanding Vigil with the following upcoming capabilities:
 
-* **Centralized Host Log Explorer**: Unified search, severity filtering, and live streaming across `/var/log` and `journald` units from a single log console.
 * **ZFS & Btrfs Storage Pool Support**: Native pool health, scrub status, snapshot management, and vdev/subvolume telemetry alongside existing `mdadm` RAID support.
 * **Maintenance Windows & Alert Silencing**: Scheduled mute rules and one-click snooze controls to suppress expected alerts during planned host reboots or upgrades.
 * **Two-Factor Authentication (TOTP / Passkeys) & OIDC Federation**: Hardware passkey/WebAuthn support, TOTP authenticator apps, and OpenID Connect SSO integration.

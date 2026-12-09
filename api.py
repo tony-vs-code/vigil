@@ -605,6 +605,13 @@ class StreamSubscribeRequest(BaseModel):
     proc_sort: Optional[str] = None
     proc_limit: Optional[int] = None
     proc_q: Optional[str] = None
+    log_source: Optional[str] = None
+    log_unit: Optional[str] = None
+    log_file: Optional[str] = None
+    log_severity: Optional[str] = None
+    log_since: Optional[str] = None
+    log_q: Optional[str] = None
+    log_limit: Optional[int] = None
 
 
 class SetupRequest(BaseModel):
@@ -1124,6 +1131,51 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
             "logs": logs_list,
             "total": total_count,
         }
+    if mod == "logs":
+        log_params = _get_active_log_query_params()
+        try:
+            logs_data = await asyncio.to_thread(
+                main.query_host_logs,
+                source=log_params["source"],
+                unit=log_params["unit"],
+                file_name=log_params["file_name"],
+                severity=log_params["severity"],
+                since=log_params["since"],
+                q=log_params["q"],
+                limit=log_params["limit"],
+            )
+        except ValueError as exc:
+            logs_data = {
+                "entries": [],
+                "summary": {
+                    "total": 0,
+                    "matched_total": 0,
+                    "truncated": False,
+                    "emerg": 0,
+                    "alert": 0,
+                    "crit": 0,
+                    "err": 0,
+                    "warn": 0,
+                    "notice": 0,
+                    "info": 0,
+                    "debug": 0,
+                },
+                "filters": log_params,
+                "source_meta": {
+                    "active_source": log_params["source"],
+                    "journald_queried": False,
+                    "journald_available": False,
+                    "files_queried": [],
+                    "unreadable_sources": [],
+                    "unreadable_count": 0,
+                },
+                "error": str(exc),
+            }
+        return {
+            "type": "module_update",
+            "module": "logs",
+            "logs_data": logs_data,
+        }
     return await asyncio.to_thread(_build_full_snapshot)
 
 
@@ -1137,6 +1189,7 @@ _VIEW_TO_MODULE_MAP: dict[str, str] = {
     "cron": "backups",
     "users": "users",
     "audit": "audit",
+    "logs": "logs",
     "probes": "probes",
     "sentinel": "probes",
     "containers": "docker_full",
@@ -1196,6 +1249,7 @@ async def live_sse_views_worker() -> None:
         "docker": 0.0,
         "processes": 0.0,
         "docker_full": 0.0,
+        "host_logs": 0.0,
         "view_modules": 0.0,
         "logs": 0.0,
     }
@@ -1263,6 +1317,14 @@ async def live_sse_views_worker() -> None:
                     ran_docker_full_this_tick = True
             else:
                 elapsed["docker_full"] = 0.0
+
+            if "logs" in active_view_modules:
+                host_logs_interval = max(1.5, stream_interval * 1.5)
+                if elapsed["host_logs"] >= host_logs_interval:
+                    elapsed["host_logs"] = 0.0
+                    await _emit_sse_module_if_changed("logs")
+            else:
+                elapsed["host_logs"] = 0.0
 
             view_mod_interval = max(2.0, stream_interval * 2.5)
             if elapsed["view_modules"] >= view_mod_interval:
@@ -2212,6 +2274,16 @@ def _upsert_sse_subscription(
     proc_limit: Optional[int] = None,
     proc_q: Optional[str] = None,
     proc_q_set: bool = False,
+    log_source: Optional[str] = None,
+    log_unit: Optional[str] = None,
+    log_unit_set: bool = False,
+    log_file: Optional[str] = None,
+    log_file_set: bool = False,
+    log_severity: Optional[str] = None,
+    log_since: Optional[str] = None,
+    log_q: Optional[str] = None,
+    log_q_set: bool = False,
+    log_limit: Optional[int] = None,
 ) -> dict[str, Any]:
     existing = _sse_subscriptions.get(client_id, {})
     entry: dict[str, Any] = {
@@ -2221,6 +2293,13 @@ def _upsert_sse_subscription(
         "proc_sort": existing.get("proc_sort", "cpu"),
         "proc_limit": existing.get("proc_limit", 50),
         "proc_q": existing.get("proc_q"),
+        "log_source": existing.get("log_source", "all"),
+        "log_unit": existing.get("log_unit", ""),
+        "log_file": existing.get("log_file", ""),
+        "log_severity": existing.get("log_severity", "all"),
+        "log_since": existing.get("log_since", "1h"),
+        "log_q": existing.get("log_q", ""),
+        "log_limit": existing.get("log_limit", 200),
         "updated_at": time.time(),
     }
     if view is not None:
@@ -2238,8 +2317,66 @@ def _upsert_sse_subscription(
         entry["proc_q"] = (proc_q or "").strip() or None
     elif proc_q is not None:
         entry["proc_q"] = proc_q.strip() or None
+    if log_source is not None:
+        entry["log_source"] = log_source.strip().lower() or "all"
+    if log_unit_set:
+        entry["log_unit"] = (log_unit or "").strip()
+    elif log_unit is not None:
+        entry["log_unit"] = log_unit.strip()
+    if log_file_set:
+        entry["log_file"] = (log_file or "").strip()
+    elif log_file is not None:
+        entry["log_file"] = log_file.strip()
+    if log_severity is not None:
+        entry["log_severity"] = log_severity.strip().lower() or "all"
+    if log_since is not None:
+        entry["log_since"] = log_since.strip() or "1h"
+    if log_q_set:
+        entry["log_q"] = (log_q or "").strip()
+    elif log_q is not None:
+        entry["log_q"] = log_q.strip()
+    if log_limit is not None:
+        try:
+            entry["log_limit"] = max(1, min(int(log_limit), 1000))
+        except (TypeError, ValueError):
+            pass
     _sse_subscriptions[client_id] = entry
     return entry
+
+
+def _get_active_log_query_params() -> dict[str, Any]:
+    """Return host log query params from the most recently updated 'logs' SSE subscriber."""
+    latest_sub: Optional[dict[str, Any]] = None
+    latest_ts = -1.0
+    for sub in _sse_subscriptions.values():
+        if str(sub.get("view") or "").strip().lower() == "logs":
+            ts = float(sub.get("updated_at") or 0.0)
+            if ts >= latest_ts:
+                latest_ts = ts
+                latest_sub = sub
+    if not latest_sub:
+        return {
+            "source": "all",
+            "unit": "",
+            "file_name": "",
+            "severity": "all",
+            "since": "1h",
+            "q": "",
+            "limit": 200,
+        }
+    try:
+        log_limit = max(1, min(int(latest_sub.get("log_limit") or 200), 1000))
+    except (TypeError, ValueError):
+        log_limit = 200
+    return {
+        "source": str(latest_sub.get("log_source") or "all").strip().lower() or "all",
+        "unit": str(latest_sub.get("log_unit") or "").strip(),
+        "file_name": str(latest_sub.get("log_file") or "").strip(),
+        "severity": str(latest_sub.get("log_severity") or "all").strip().lower() or "all",
+        "since": str(latest_sub.get("log_since") or "1h").strip() or "1h",
+        "q": str(latest_sub.get("log_q") or "").strip(),
+        "limit": log_limit,
+    }
 
 
 def _get_active_process_query_params() -> tuple[str, int, Optional[str]]:
@@ -2359,6 +2496,16 @@ async def set_stream_subscribe_endpoint(
         proc_limit=payload.proc_limit,
         proc_q=payload.proc_q,
         proc_q_set=("proc_q" in payload.model_fields_set),
+        log_source=payload.log_source,
+        log_unit=payload.log_unit,
+        log_unit_set=("log_unit" in payload.model_fields_set),
+        log_file=payload.log_file,
+        log_file_set=("log_file" in payload.model_fields_set),
+        log_severity=payload.log_severity,
+        log_since=payload.log_since,
+        log_q=payload.log_q,
+        log_q_set=("log_q" in payload.model_fields_set),
+        log_limit=payload.log_limit,
     )
 
     if payload.clear_logs or (
@@ -3713,6 +3860,43 @@ def api_vigil_logs(
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error fetching Vigil logs: {exc}")
+
+
+@app.get("/api/logs/sources")
+def api_logs_sources(_user: str = Depends(require_auth)) -> dict[str, Any]:
+    try:
+        return main.list_host_log_sources()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Error listing host log sources: {exc}"
+        )
+
+
+@app.get("/api/logs")
+def api_logs_query(
+    source: str = Query(default="all"),
+    unit: str = Query(default=""),
+    file_name: str = Query(default=""),
+    severity: str = Query(default="all"),
+    since: str = Query(default="1h"),
+    q: str = Query(default=""),
+    limit: int = Query(default=200),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    try:
+        return main.query_host_logs(
+            source=source,
+            unit=unit,
+            file_name=file_name,
+            severity=severity,
+            since=since,
+            q=q,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error querying host logs: {exc}")
 
 
 # ============================================================================

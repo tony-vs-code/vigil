@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import subprocess
 from subprocess import CalledProcessError
 import tempfile
 import threading
@@ -2410,11 +2411,12 @@ class FastAPIEndpointTests(unittest.TestCase):
         ]
         self.assertEqual(headings, expected_headings)
 
-        # 2. Verify exact relative DOM order of all 13 navigation buttons
+        # 2. Verify exact relative DOM order of all 14 navigation buttons
         expected_nav_buttons = [
             ("nav-tab-overview", "view-overview"),
             ("nav-tab-raid", "view-raid"),
             ("nav-tab-probes", "view-probes"),
+            ("nav-tab-logs", "view-logs"),
             ("nav-tab-containers", "view-containers"),
             ("nav-tab-services", "view-services"),
             ("nav-tab-processes", "view-processes"),
@@ -2434,7 +2436,7 @@ class FastAPIEndpointTests(unittest.TestCase):
         self.assertEqual(len(sections), 4)
         self.assertEqual(
             re.findall(r'<button\s+[^>]*id="(nav-tab-[a-z-]+)"', sections[0]),
-            ["nav-tab-overview", "nav-tab-raid", "nav-tab-probes"],
+            ["nav-tab-overview", "nav-tab-raid", "nav-tab-probes", "nav-tab-logs"],
         )
         self.assertEqual(
             re.findall(r'<button\s+[^>]*id="(nav-tab-[a-z-]+)"', sections[1]),
@@ -2456,6 +2458,7 @@ class FastAPIEndpointTests(unittest.TestCase):
 
         for badge_id in [
             "nav-tab-probes-badge",
+            "nav-tab-logs-badge",
             "nav-tab-containers-badge",
             "nav-tab-services-badge",
             "nav-badge-packages",
@@ -16849,6 +16852,305 @@ class TestGpuTelemetryBackend(unittest.TestCase):
         self.assertEqual(nogpu_hist["summary"]["gpu"], {"min": None, "max": None, "avg": None})
         self.assertEqual(nogpu_hist["summary"]["gpu_temp"], {"min": None, "max": None, "avg": None})
         self.assertIsNone(nogpu_hist["points"][0]["gpu_percent"])
+
+
+class HostLogsEngineTests(unittest.TestCase):
+    """Unit & API integration tests for centralized host log discovery and querying."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.var_log = self.root / "var_log"
+        self.var_log.mkdir()
+        self.outside_file = self.root / "outside.txt"
+        self.outside_file.write_text("secret outside content\n", encoding="utf-8")
+
+        self.db_path = self.root / "state.db"
+        self.db_patcher = patch.object(main, "STATE_DB_PATH", self.db_path)
+        self.var_log_patcher = patch.object(main, "_VAR_LOG_ROOT", self.var_log)
+        self.db_patcher.start()
+        self.var_log_patcher.start()
+        main.init_state_db()
+        main.create_user("admin", "Password123!")
+        self.token = main.create_session("admin")
+        self.auth_cookies = {"session_token": self.token}
+
+    def tearDown(self):
+        self.var_log_patcher.stop()
+        self.db_patcher.stop()
+        self.temp_dir.cleanup()
+
+    def test_validate_var_log_file_rejects_traversal_symlinks_special_and_binary_logs(self):
+        (self.var_log / "syslog").write_text("line1\n", encoding="utf-8")
+        (self.var_log / "nginx").mkdir()
+        (self.var_log / "nginx" / "error.log").write_text("err1\n", encoding="utf-8")
+        (self.var_log / "syslog.1.gz").write_bytes(b"\x1f\x8bcompressed")
+        (self.var_log / "wtmp").write_bytes(b"binary-wtmp")
+        (self.var_log / "binary.log").write_bytes(b"abc\x00def")
+        (self.var_log / "escape.log").symlink_to(self.outside_file)
+        (self.var_log / "valid_link.log").symlink_to(self.var_log / "nginx" / "error.log")
+
+        fifo_path = self.var_log / "pipe.log"
+        os.mkfifo(fifo_path)
+
+        self.assertEqual(main._validate_var_log_file("syslog"), (self.var_log / "syslog").resolve())
+        self.assertEqual(
+            main._validate_var_log_file("nginx/error.log"),
+            (self.var_log / "nginx" / "error.log").resolve(),
+        )
+        self.assertEqual(
+            main._validate_var_log_file("valid_link.log"),
+            (self.var_log / "nginx" / "error.log").resolve(),
+        )
+
+        invalid_inputs = [
+            "",
+            "   ",
+            "/etc/passwd",
+            "/var/log/syslog",
+            "../outside.txt",
+            "nginx/../../outside.txt",
+            "nginx",
+            "escape.log",
+            "syslog.1.gz",
+            "wtmp",
+            "binary.log",
+            "pipe.log",
+            "missing.log",
+        ]
+        for bad in invalid_inputs:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad!r}"):
+                main._validate_var_log_file(bad)
+
+    def test_list_host_log_sources_discovers_units_text_files_and_unreadable_logs(self):
+        (self.var_log / "syslog").write_text("2026-12-09T10:00:00Z host app: hello\n", encoding="utf-8")
+        (self.var_log / "sub").mkdir()
+        (self.var_log / "sub" / "app.log").write_text("2026-12-09T10:01:00Z host app: ok\n", encoding="utf-8")
+        (self.var_log / "syslog.1.gz").write_bytes(b"\x1f\x8bcompressed")
+        (self.var_log / "btmp").write_bytes(b"binary")
+        (self.var_log / "lastlog").write_bytes(b"binary")
+
+        journal_proc = subprocess.CompletedProcess(
+            args=["journalctl"],
+            returncode=0,
+            stdout="ssh.service\nnginx.service\ninvalid unit!\n",
+            stderr="",
+        )
+        fake_svcs = {
+            "systemctl_available": True,
+            "services": [{"unit": "vigil.service"}, {"unit": "ssh.service"}],
+        }
+        with (
+            patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd == "journalctl" else None),
+            patch("subprocess.run", return_value=journal_proc),
+            patch.object(main, "get_system_services", return_value=fake_svcs),
+        ):
+            res = main.list_host_log_sources()
+
+        self.assertTrue(res["journald_available"])
+        self.assertTrue(res["journald"]["readable"])
+        self.assertEqual(res["units"], ["nginx.service", "ssh.service", "vigil.service"])
+        file_names = [f["name"] for f in res["files"]]
+        self.assertEqual(file_names, ["sub/app.log", "syslog"])
+
+        # Unreadable journald metadata
+        perm_proc = subprocess.CompletedProcess(
+            args=["journalctl"],
+            returncode=1,
+            stdout="",
+            stderr="No journal files were opened due to insufficient permissions.",
+        )
+        with (
+            patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd == "journalctl" else None),
+            patch("subprocess.run", return_value=perm_proc),
+            patch.object(main, "get_system_services", return_value={"systemctl_available": False, "services": []}),
+        ):
+            res_perm = main.list_host_log_sources()
+
+        self.assertTrue(res_perm["journald_available"])
+        self.assertFalse(res_perm["journald"]["readable"])
+        self.assertGreaterEqual(res_perm["unreadable_count"], 1)
+        self.assertEqual(res_perm["unreadable_sources"][0]["type"], "journald")
+
+    def test_query_host_logs_merges_journald_bytes_and_var_log_tail_and_filters(self):
+        now_utc = datetime.now(timezone.utc)
+        t1 = now_utc - timedelta(minutes=10)
+        t2 = now_utc - timedelta(minutes=5)
+        t3 = now_utc - timedelta(minutes=2)
+
+        # Verify _read_var_log_tail_entries reads at most trailing 262144 bytes
+        big_log = self.var_log / "big.log"
+        early_marker = f"{(now_utc - timedelta(minutes=30)).isoformat()} host app[1]: EARLY_HEADER_MARKER\n"
+        filler_line = f"{(now_utc - timedelta(minutes=20)).isoformat()} host app[1]: {'X' * 1900}\n"
+        big_log.write_text(early_marker + (filler_line * 160), encoding="utf-8")
+        tail_entries, tail_err = main._read_var_log_tail_entries(big_log, "big.log", since_dt=None)
+        self.assertIsNone(tail_err)
+        self.assertGreater(len(tail_entries), 100)
+        self.assertLess(len(tail_entries), 160)
+        self.assertFalse(any("EARLY_HEADER_MARKER" in e["message"] for e in tail_entries))
+        big_log.unlink()
+
+        app_log = self.var_log / "app.log"
+        rfc_ts = t2.astimezone().strftime("%b %e %H:%M:%S")
+        recent_lines = (
+            f"{rfc_ts} testhost sshd[4321]: ERROR Failed password for invalid user bob\n"
+            f"{t3.isoformat()} testhost worker[99]: WARNING High memory usage detected\n"
+        )
+        app_log.write_text(recent_lines, encoding="utf-8")
+
+        j1_json = json.dumps(
+            {
+                "__REALTIME_TIMESTAMP": str(int(t1.timestamp() * 1_000_000)),
+                "__CURSOR": "s=cur1",
+                "_SYSTEMD_UNIT": "nginx.service",
+                "PRIORITY": "2",
+                "_PID": "555",
+                "MESSAGE": [67, 82, 73, 84, 58, 32, 117, 112, 115, 116, 114, 101, 97, 109, 32, 100, 111, 119, 110],
+            }
+        )
+        j_proc = subprocess.CompletedProcess(
+            args=["journalctl"],
+            returncode=0,
+            stdout=j1_json + "\n",
+            stderr="",
+        )
+
+        with (
+            patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd == "journalctl" else None),
+            patch("subprocess.run", return_value=j_proc) as mock_run,
+        ):
+            res = main.query_host_logs(source="all", severity="all", since="1h", limit=200)
+
+        self.assertEqual(mock_run.call_args.kwargs.get("shell", False), False)
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("--no-pager", cmd)
+        self.assertIn("-o", cmd)
+        self.assertIn("json", cmd)
+
+        messages = [e["message"] for e in res["entries"]]
+        self.assertEqual(messages[0], "CRIT: upstream down")
+        self.assertEqual(res["entries"][0]["severity"], "crit")
+        self.assertEqual(res["entries"][0]["pid"], 555)
+        self.assertEqual(res["entries"][0]["cursor"], "s=cur1")
+        self.assertEqual(res["entries"][1]["unit"], "sshd")
+        self.assertEqual(res["entries"][1]["severity"], "err")
+        self.assertEqual(res["entries"][2]["severity"], "warn")
+
+        # Chronological ordering oldest -> newest
+        ts_list = [e["ts"] for e in res["entries"]]
+        self.assertEqual(ts_list, sorted(ts_list))
+
+        self.assertEqual(res["summary"]["total"], 3)
+        self.assertEqual(res["summary"]["crit"], 1)
+        self.assertEqual(res["summary"]["err"], 1)
+        self.assertEqual(res["summary"]["warn"], 1)
+        self.assertNotIn("permission_hint", res)
+
+        # Kernel + unit + severity + q forwarding
+        with (
+            patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd == "journalctl" else None),
+            patch("subprocess.run", return_value=j_proc) as mock_run_k,
+        ):
+            k_res = main.query_host_logs(source="kernel", severity="err", since="24h", q="upstream", limit=50)
+        k_cmd = mock_run_k.call_args.args[0]
+        self.assertIn("-k", k_cmd)
+        self.assertIn("-p", k_cmd)
+        self.assertIn("err", k_cmd)
+        self.assertIn("--since", k_cmd)
+        self.assertIn("-24h", k_cmd)
+        self.assertEqual(len(k_res["entries"]), 1)
+
+        with (
+            patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd == "journalctl" else None),
+            patch("subprocess.run", return_value=j_proc) as mock_run_u,
+        ):
+            main.query_host_logs(source="unit", unit="nginx.service", since="15m")
+        u_cmd = mock_run_u.call_args.args[0]
+        self.assertIn("-u", u_cmd)
+        self.assertIn("nginx.service", u_cmd)
+
+    def test_query_host_logs_permission_hint_and_validation_errors(self):
+        perm_proc = subprocess.CompletedProcess(
+            args=["journalctl"],
+            returncode=1,
+            stdout="",
+            stderr="No journal files were opened due to insufficient permissions.",
+        )
+        with (
+            patch("shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}" if cmd == "journalctl" else None),
+            patch("subprocess.run", return_value=perm_proc),
+        ):
+            # Empty due to unreadable logs + NO filters -> permission_hint included
+            res_unfiltered = main.query_host_logs()
+            self.assertEqual(res_unfiltered["entries"], [])
+            self.assertIn("permission_hint", res_unfiltered)
+
+            # Empty due to unreadable logs + q filter -> NO permission_hint
+            res_q = main.query_host_logs(q="timeout")
+            self.assertNotIn("permission_hint", res_q)
+
+            # Empty due to unreadable logs + severity filter -> NO permission_hint
+            res_sev = main.query_host_logs(severity="err")
+            self.assertNotIn("permission_hint", res_sev)
+
+            # Empty due to unreadable logs + unit filter -> NO permission_hint
+            res_unit = main.query_host_logs(unit="nginx.service")
+            self.assertNotIn("permission_hint", res_unit)
+
+            # Empty due to unreadable logs + file_name filter -> NO permission_hint
+            (self.var_log / "empty.log").write_text("", encoding="utf-8")
+            res_file = main.query_host_logs(file_name="empty.log")
+            self.assertNotIn("permission_hint", res_file)
+
+        # Validation errors
+        for kwargs in [
+            {"source": "bogus"},
+            {"source": "unit", "unit": ""},
+            {"unit": "bad unit; rm -rf"},
+            {"source": "file", "file_name": ""},
+            {"file_name": "../etc/passwd"},
+            {"severity": "bogus"},
+            {"since": "invalid_since"},
+            {"limit": 0},
+        ]:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {kwargs}"):
+                main.query_host_logs(**kwargs)
+
+    def test_api_logs_endpoints_auth_and_validation(self):
+        # Unauthenticated -> 401
+        self.assertEqual(asgi_request(api.app, "GET", "/api/logs/sources").status_code, 401)
+        self.assertEqual(asgi_request(api.app, "GET", "/api/logs").status_code, 401)
+
+        (self.var_log / "syslog").write_text(
+            f"{datetime.now(timezone.utc).isoformat()} host app[10]: INFO started\n",
+            encoding="utf-8",
+        )
+        with (
+            patch("shutil.which", return_value=None),
+            patch.object(main, "get_system_services", return_value={"systemctl_available": False, "services": []}),
+        ):
+            src_resp = asgi_request(api.app, "GET", "/api/logs/sources", cookies=self.auth_cookies)
+            self.assertEqual(src_resp.status_code, 200)
+            self.assertEqual([f["name"] for f in src_resp.json()["files"]], ["syslog"])
+
+            logs_resp = asgi_request(
+                api.app,
+                "GET",
+                "/api/logs?source=file&file_name=syslog&since=1h",
+                cookies=self.auth_cookies,
+            )
+            self.assertEqual(logs_resp.status_code, 200)
+            body = logs_resp.json()
+            self.assertEqual(len(body["entries"]), 1)
+            self.assertEqual(body["entries"][0]["message"], "INFO started")
+
+            bad_resp = asgi_request(
+                api.app,
+                "GET",
+                "/api/logs?file_name=../etc/passwd",
+                cookies=self.auth_cookies,
+            )
+            self.assertEqual(bad_resp.status_code, 400)
 
 
 if __name__ == "__main__":

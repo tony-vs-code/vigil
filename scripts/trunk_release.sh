@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export GH_PAGER=cat PAGER=cat GIT_PAGER=cat
 
 usage() {
     cat <<'EOF'
