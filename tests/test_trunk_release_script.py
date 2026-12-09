@@ -567,5 +567,329 @@ class TrunkReleaseScriptTests(unittest.TestCase):
             self.assertIn("uv.lock", res_bad.stderr)
 
 
+class ZeroTouchReleaseEngineTests(unittest.TestCase):
+    """Tests for .github/scripts/release_helper.py Zero-Touch SemVer & docs automation and 2-arg trunk_release.sh."""
+
+    def _load_release_helper(self):
+        script_path = REPO_ROOT / ".github" / "scripts" / "release_helper.py"
+        spec = importlib.util.spec_from_file_location("release_helper_mod", str(script_path))
+        self.assertIsNotNone(spec)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_calculate_next_version_and_detect_bump_kind(self):
+        rh = self._load_release_helper()
+        self.assertEqual(rh.calculate_next_version("1.10.0", "major"), "2.0.0")
+        self.assertEqual(rh.calculate_next_version("1.10.0", "minor"), "1.11.0")
+        self.assertEqual(rh.calculate_next_version("1.10.0", "patch"), "1.10.1")
+        self.assertEqual(rh.calculate_next_version("v1.10.0", "none"), "1.10.0")
+
+        # Skip / loop prevention
+        self.assertEqual(rh.detect_bump_kind(head_subject="chore(release): bump version to 1.10.0 [skip ci]"), "none")
+        self.assertEqual(rh.detect_bump_kind(head_subject="chore(release): bump version to 1.11.0 [skip ci]"), "none")
+        self.assertEqual(rh.detect_bump_kind(pr_title="feat: wip [skip release]"), "none")
+        self.assertEqual(rh.detect_bump_kind(head_subject="fix: doc tweak [no release]"), "none")
+        self.assertEqual(rh.detect_bump_kind(branch="feat/x", labels=["Skip-Release"]), "none")
+        self.assertEqual(rh.detect_bump_kind(branch="feat/x", labels=["no-release"]), "none")
+
+        # Label overrides
+        self.assertEqual(rh.detect_bump_kind(branch="fix/bug", labels=["release:major"]), "major")
+        self.assertEqual(rh.detect_bump_kind(branch="fix/bug", labels=["release:minor"]), "minor")
+        self.assertEqual(rh.detect_bump_kind(branch="feat/big", labels=["release:patch"]), "patch")
+
+        # Breaking / major
+        self.assertEqual(rh.detect_bump_kind(branch="feat/api", pr_body="BREAKING CHANGE: drops v1"), "major")
+        self.assertEqual(rh.detect_bump_kind(pr_title="feat!: breaking api"), "major")
+        self.assertEqual(rh.detect_bump_kind(pr_title="fix!: drop legacy endpoint"), "major")
+        self.assertEqual(rh.detect_bump_kind(head_subject="refactor!: rewrite auth"), "major")
+
+        # Minor via branch, merge subject, pr_title, or commit
+        self.assertEqual(rh.detect_bump_kind(branch="feat/log-explorer"), "minor")
+        self.assertEqual(rh.detect_bump_kind(branch="feat/gpu-charts"), "minor")
+        self.assertEqual(
+            rh.detect_bump_kind(head_subject="Merge pull request #42 from tony-vs-code/feat/gpu-charts"),
+            "minor",
+        )
+        self.assertEqual(rh.detect_bump_kind(pr_title="feat: add logs"), "minor")
+        self.assertEqual(rh.detect_bump_kind(pr_title="feat(ui): add dark mode"), "minor")
+        self.assertEqual(rh.detect_bump_kind(commit_messages=["Merge pull request #1 from x/y", "feat: new probe"]), "minor")
+
+        # Default patch
+        self.assertEqual(rh.detect_bump_kind(branch="fix/mobile-nav"), "patch")
+        self.assertEqual(rh.detect_bump_kind(branch="fix/race-condition", pr_title="fix: avoid race"), "patch")
+        self.assertEqual(rh.detect_bump_kind(branch="chore/deps"), "patch")
+        self.assertEqual(rh.detect_bump_kind(branch="docs/readme"), "patch")
+
+    def test_update_version_files_and_generate_release_docs_and_cli(self):
+        rh = self._load_release_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "systemalerts"\nversion = "1.10.0"\n\n[tool.setuptools]\npy-modules = ["main"]\n',
+                encoding="utf-8",
+            )
+            (root / "uv.lock").write_text(
+                'version = 1\n\n[[package]]\nname = "aiohttp"\nversion = "3.11.0"\n\n'
+                '[[package]]\nname = "systemalerts"\nversion = "1.10.0"\nsource = { editable = "." }\n\n'
+                '[[package]]\nname = "uvicorn"\nversion = "0.30.0"\n',
+                encoding="utf-8",
+            )
+            (root / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## [1.10.0] - 2026-12-08\n### Added\n- GPU telemetry.\n",
+                encoding="utf-8",
+            )
+
+            rh.update_version_files("1.11.0", repo_root=root)
+            self.assertIn('version = "1.11.0"', (root / "pyproject.toml").read_text(encoding="utf-8"))
+            lock_txt = (root / "uv.lock").read_text(encoding="utf-8")
+            self.assertIn('name = "aiohttp"\nversion = "3.11.0"', lock_txt)
+            self.assertIn('name = "systemalerts"\nversion = "1.11.0"', lock_txt)
+            self.assertIn('name = "uvicorn"\nversion = "0.30.0"', lock_txt)
+
+            # Synthesized docs without raw SHAs
+            rn, cl = rh.generate_release_docs(
+                new_ver="1.11.0",
+                pr_title="feat: Zero-Touch release engine (v1.11.0)",
+                pr_body="",
+                pr_number=55,
+                branch="feat/zero-touch",
+                commit_subjects=[
+                    "Merge pull request #55 from tony-vs-code/feat/zero-touch",
+                    "feat: automate SemVer calculation deadbeef1234",
+                    "fix: prevent release loop regression",
+                ],
+                release_date="2026-12-09",
+                repo_root=root,
+            )
+            self.assertTrue(rn.startswith("# Release v1.11.0: Zero-Touch release engine\n"))
+            self.assertNotIn("deadbeef", rn)
+            self.assertNotIn("Merge pull request", rn)
+            self.assertIn("## [1.11.0] - 2026-12-09", cl)
+
+            # Idempotent changelog write
+            rh.generate_release_docs(
+                new_ver="1.11.0",
+                pr_title="feat: Zero-Touch release engine",
+                release_date="2026-12-09",
+                repo_root=root,
+            )
+            full_cl = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+            self.assertEqual(full_cl.count("## [1.11.0]"), 1)
+            self.assertLess(
+                full_cl.index("## [1.11.0] - 2026-12-09"),
+                full_cl.index("## [1.10.0] - 2026-12-08"),
+            )
+
+            # Structured PR body preserved without duplicate top H1
+            rn2, _ = rh.generate_release_docs(
+                new_ver="1.11.1",
+                pr_title="fix: polish release notes",
+                pr_body="# Ignored H1\n\n## Overview\nCustom structured overview.\n\n- Fixed header deduplication.\n",
+                release_date="2026-12-09",
+                repo_root=root,
+            )
+            self.assertEqual(rn2.count("\n# "), 0)
+            self.assertIn("## Overview\nCustom structured overview.", rn2)
+
+            # CLI prepare-auto-release with --pr-json and --github-output
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.name", "Tester")
+            _git(root, "config", "user.email", "tester@example.com")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "feat: add automated changelog builder")
+            gh_out = root / "gh_output.txt"
+            pr_json = root / "pr.json"
+            pr_json.write_text(
+                '[{"number": 77, "title": "feat: add automated changelog", "body": "", "headRefName": "feat/changelog", "labels": []}]',
+                encoding="utf-8",
+            )
+            rc = rh.main([
+                "prepare-auto-release",
+                "--pr-json",
+                str(pr_json),
+                "--repo-root",
+                str(root),
+                "--github-output",
+                str(gh_out),
+            ])
+            self.assertEqual(rc, 0)
+            out_txt = gh_out.read_text(encoding="utf-8")
+            self.assertIn("skip_release=false", out_txt)
+            self.assertIn("bump_kind=minor", out_txt)
+            self.assertIn("new_ver=1.12.0", out_txt)
+
+            # Skip release does not mutate files
+            _git(root, "commit", "--allow-empty", "-m", "chore(release): bump version to 1.12.0 [skip ci]")
+            gh_out2 = root / "gh_output2.txt"
+            rc_skip = rh.main([
+                "prepare-auto-release",
+                "--pr-json",
+                "[]",
+                "--force-patch",
+                "--repo-root",
+                str(root),
+                "--github-output",
+                str(gh_out2),
+            ])
+            self.assertEqual(rc_skip, 0)
+            self.assertIn("skip_release=true", gh_out2.read_text(encoding="utf-8"))
+            self.assertEqual(rh.get_current_version(repo_root=root), "1.12.0")
+
+    def test_zero_touch_2arg_trunk_release_dry_run_and_e2e(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Notice: with_release_notes=False and with_changelog_entry=False; Zero-Touch must NOT require local bump/docs
+            work, bare = _init_sample_repo(
+                base,
+                version="1.10.0",
+                with_release_notes=False,
+                with_changelog_entry=False,
+                with_check_ci=True,
+            )
+
+            py_before = (work / "pyproject.toml").read_text(encoding="utf-8")
+            lock_before = (work / "uv.lock").read_text(encoding="utf-8")
+            cl_before = (work / "CHANGELOG.md").read_text(encoding="utf-8")
+
+            dry_res = subprocess.run(
+                [
+                    str(work / "scripts" / "trunk_release.sh"),
+                    "feat/zero-touch-ci",
+                    "Automate Zero-Touch releases",
+                    "--notes",
+                    "## Overview\nZero-Touch PR body.",
+                    "--dry-run",
+                ],
+                cwd=str(work),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dry_res.returncode, 0, msg=dry_res.stderr)
+            self.assertIn("[DRY RUN]", dry_res.stdout)
+            self.assertIn("feat: Automate Zero-Touch releases", dry_res.stdout)
+            self.assertEqual((work / "pyproject.toml").read_text(encoding="utf-8"), py_before)
+            self.assertEqual((work / "uv.lock").read_text(encoding="utf-8"), lock_before)
+            self.assertEqual((work / "CHANGELOG.md").read_text(encoding="utf-8"), cl_before)
+            self.assertFalse((work / "RELEASE_NOTES.md").exists())
+
+            (work / "new_feature.py").write_text("print('zero-touch')\n", encoding="utf-8")
+            (work / ".env").write_text("DISCORD_TOKEN=secret\n", encoding="utf-8")
+            (work / "secret.key").write_text("PRIVATE\n", encoding="utf-8")
+            (work / "test.sqlite3").write_text("SQLITE\n", encoding="utf-8")
+            gh_log = base / "gh_calls.log"
+            pr_body_captured = base / "pr_body_captured.md"
+            ci_log = base / "ci_calls.log"
+            bin_dir = base / "shim_bin"
+            bin_dir.mkdir()
+            fake_gh = bin_dir / "gh"
+            fake_gh.write_text(
+                "\n".join([
+                    f"#!{sys.executable}",
+                    "import os, pathlib, subprocess, sys",
+                    "args = sys.argv[1:]",
+                    "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as fh:",
+                    "    fh.write(' '.join(args) + '\\n')",
+                    "bare = os.environ['FAKE_BARE_ORIGIN']",
+                    "state_file = pathlib.Path(os.environ['FAKE_PR_STATE_FILE'])",
+                    "if args[:2] == ['pr', 'create']:",
+                    "    if '--body-file' in args:",
+                    "        bf = pathlib.Path(args[args.index('--body-file') + 1])",
+                    "        pathlib.Path(os.environ['FAKE_PR_BODY_OUT']).write_text(bf.read_text(encoding='utf-8'), encoding='utf-8')",
+                    "    print('https://github.com/tony-vs-code/vigil/pull/120')",
+                    "    sys.exit(0)",
+                    "if args[:2] == ['pr', 'merge']:",
+                    "    if '--auto' in args:",
+                    "        state_file.write_text('OPEN', encoding='utf-8')",
+                    "        sys.exit(0)",
+                    "    state_file.write_text('MERGED', encoding='utf-8')",
+                    "    tmp_clone = pathlib.Path(os.environ['FAKE_MERGE_WORK'])",
+                    "    subprocess.run(['git', 'clone', bare, str(tmp_clone)], check=True, capture_output=True)",
+                    "    subprocess.run(['git', 'config', 'user.name', 'github-actions[bot]'], cwd=str(tmp_clone), check=True)",
+                    "    subprocess.run(['git', 'config', 'user.email', 'bot@example.com'], cwd=str(tmp_clone), check=True)",
+                    "    subprocess.run(['git', 'merge', '--no-ff', 'origin/feat/zero-touch-ci', '-m', 'Merge pull request #120 from tony-vs-code/feat/zero-touch-ci'], cwd=str(tmp_clone), check=True, capture_output=True)",
+                    "    # Simulate bot auto-bumping pyproject.toml to 1.11.0 + tagging v1.11.0 on main",
+                    "    (tmp_clone / 'pyproject.toml').write_text('[project]\\nname = \"systemalerts\"\\nversion = \"1.11.0\"\\n', encoding='utf-8')",
+                    "    subprocess.run(['git', 'add', 'pyproject.toml'], cwd=str(tmp_clone), check=True)",
+                    "    subprocess.run(['git', 'commit', '-m', 'chore(release): bump version to 1.11.0 [skip ci]'], cwd=str(tmp_clone), check=True, capture_output=True)",
+                    "    subprocess.run(['git', 'push', 'origin', 'main'], cwd=str(tmp_clone), check=True, capture_output=True)",
+                    "    subprocess.run(['git', 'tag', 'v1.11.0'], cwd=str(tmp_clone), check=True)",
+                    "    subprocess.run(['git', 'push', 'origin', 'v1.11.0'], cwd=str(tmp_clone), check=True, capture_output=True)",
+                    "    if '--delete-branch' in args:",
+                    "        subprocess.run(['git', 'push', 'origin', '--delete', 'feat/zero-touch-ci'], cwd=str(tmp_clone), check=True, capture_output=True)",
+                    "    sys.exit(0)",
+                    "if args[:2] == ['pr', 'view']:",
+                    "    print(state_file.read_text(encoding='utf-8').strip() if state_file.exists() else 'OPEN')",
+                    "    sys.exit(0)",
+                    "if args[:2] == ['release', 'view']:",
+                    "    print('{\"tagName\":\"v1.11.0\"}')",
+                    "    sys.exit(0)",
+                    "sys.exit(0)",
+                ]),
+                encoding="utf-8",
+            )
+            os.chmod(fake_gh, 0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "VIGIL_RELEASE_SLEEP": "0",
+                "FAKE_GH_LOG": str(gh_log),
+                "FAKE_PR_BODY_OUT": str(pr_body_captured),
+                "FAKE_CI_LOG": str(ci_log),
+                "FAKE_BARE_ORIGIN": str(bare),
+                "FAKE_PR_STATE_FILE": str(base / "pr_state.txt"),
+                "FAKE_MERGE_WORK": str(base / "merge_clone"),
+            }
+            e2e_res = subprocess.run(
+                [
+                    str(work / "scripts" / "trunk_release.sh"),
+                    "feat/zero-touch-ci",
+                    "Automate Zero-Touch releases",
+                    "--notes",
+                    "## Overview\nZero-Touch PR body notes.",
+                ],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(e2e_res.returncode, 0, msg=f"STDOUT:\n{e2e_res.stdout}\nSTDERR:\n{e2e_res.stderr}")
+            gh_calls = gh_log.read_text(encoding="utf-8")
+            self.assertIn("pr create --title feat: Automate Zero-Touch releases", gh_calls)
+            self.assertIn("release view v1.11.0 --json tagName,url,assets", gh_calls)
+            self.assertIn("Zero-Touch PR body notes.", pr_body_captured.read_text(encoding="utf-8"))
+            self.assertEqual(_git(work, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip(), "main")
+            self.assertNotIn("feat/zero-touch-ci", _git(work, "branch").stdout)
+            self.assertNotIn("feat/zero-touch-ci", _git(bare, "branch").stdout)
+            self.assertIn("v1.11.0", _git(work, "tag", "-l").stdout)
+            self.assertIn('version = "1.11.0"', (work / "pyproject.toml").read_text(encoding="utf-8"))
+            committed_files = _git(work, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
+            self.assertIn("new_feature.py", committed_files)
+            self.assertNotIn(".env", committed_files)
+            self.assertNotIn("secret.key", committed_files)
+            self.assertNotIn("test.sqlite3", committed_files)
+            self.assertFalse(any(f.startswith(".agents/") for f in committed_files))
+
+    def test_ci_release_workflow_yaml_and_loop_prevention(self):
+        import yaml
+
+        wf_path = REPO_ROOT / ".github" / "workflows" / "ci-release.yml"
+        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(data, dict)
+        self.assertEqual(data["permissions"]["contents"], "write")
+        self.assertEqual(data["permissions"]["pull-requests"], "read")
+        self.assertIn(
+            "!startsWith(github.event.head_commit.message, 'chore(release):')",
+            data["jobs"]["test"]["if"],
+        )
+        self.assertIn(
+            "!startsWith(github.event.head_commit.message, 'chore(release):')",
+            data["jobs"]["release"]["if"],
+        )
+        self.assertEqual(data["jobs"]["release"]["needs"], "test")
+
+
 if __name__ == "__main__":
     unittest.main()

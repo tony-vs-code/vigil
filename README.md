@@ -137,6 +137,12 @@ To run the automated cross-tier quality gate script:
 bash .agents/skills/qa-validate/scripts/validate_requirements.sh
 ```
 
+### Automated CI & Zero-Touch Releases
+
+Vigil uses an automated trunk-based GitHub Actions release pipeline on merges into `main`:
+* **Semantic Version Bumping**: Merging `feat/*` PRs triggers a **minor** bump, `fix/*` / `chore/*` / `docs/*` PRs trigger a **patch** bump, and `BREAKING CHANGE` / `feat!:` triggers a **major** bump (add the `skip-release` label or `[skip release]` in the PR/commit to skip release tagging).
+* **Zero-Touch Publishing**: GitHub Actions automatically bumps `pyproject.toml` and `uv.lock`, updates `RELEASE_NOTES.md` and `CHANGELOG.md`, pushes the release commit, tags `vX.Y.Z`, and publishes the Debian `.deb` package, Python wheel, and source distribution (`.tar.gz`) to GitHub Releases.
+
 ---
 
 ## Upcoming Major Release Roadmap
@@ -148,4 +154,3 @@ We are actively expanding Vigil with the following upcoming capabilities:
 * **Maintenance Windows & Alert Silencing**: Scheduled mute rules and one-click snooze controls to suppress expected alerts during planned host reboots or upgrades.
 * **Two-Factor Authentication (TOTP / Passkeys) & OIDC Federation**: Hardware passkey/WebAuthn support, TOTP authenticator apps, and OpenID Connect SSO integration.
 * **Multi-Host Fleet Switcher**: Connect and monitor multiple Vigil nodes from a unified fleet overview and instant host switcher.
-* **Zero-Touch GitHub Actions Release Automation**: Offload semantic version bumping (`pyproject.toml` / `uv.lock`), `CHANGELOG.md` and `RELEASE_NOTES.md` generation, Git tagging, and `.deb`/wheel/sdist release publishing entirely to GitHub Actions upon PR merge to `main`, so `release-manager` only manages branch lifecycle and PR merging.
