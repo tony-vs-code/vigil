@@ -2,6 +2,16 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [2.0.0] - 2026-12-09
+### Added
+- **Automated CI Release Workflow (`.github/workflows/ci-release.yml`)**: Automatically reads merged PR metadata, updates version and release docs on `main` with `[skip ci]` loop guards, builds wheel/sdist/`.deb` packages, pushes `vX.Y.Z` tags, and publishes GitHub Releases.
+- **2-Argument Trunk Release Script (`scripts/trunk_release.sh`)**: Added Zero-Touch 2-argument mode (`<branch> <summary> --notes/--body-file`) while retaining 3-argument explicit-version backward compatibility.
+- **Updated Docs & Release Workflow**: Updated `README.md` roadmap & CI docs and aligned release skills.
+
+### Fixed
+- **Zero-Touch SemVer & Release Doc Engine (`.github/scripts/release_helper.py`)**: Added automatic bump detection (`feat/*` -> minor, `fix/*`/`chore/*`/`docs/*` -> patch, `BREAKING CHANGE`/`feat!:` -> major, `skip-release`/`[skip release]`/`chore(release):` -> none), `pyproject.toml` + `uv.lock` updates, and curated `RELEASE_NOTES.md` / `CHANGELOG.md` synthesis.
+- **Cross-Tier Quality Gate**: Verified with 620 passing tests, 8 passing subtests, 0 failures, 0 JS syntax errors, 0 contract errors (78 API routes / 836 DOM IDs), 0 duplicate HTML IDs, and `PublicRepoHygieneTests` clean.
+
 ## [1.10.0] - 2026-12-08
 ### Added
 - **Multi-Vendor Non-Root GPU Telemetry Engine (`main.py`, `api.py`)**: Added `get_gpu_metrics()` and `reset_gpu_metrics_cache()` with `0.45s` positive / `30.0s` negative TTL caching, EWMA utilization smoothing (`alpha = 0.55`), NVIDIA `nvidia-smi` CSV parsing (multi-GPU & WSL2 `[N/A]` power/fan tolerance), AMD `amdgpu` sysfs (`/sys/class/drm` + `hwmon` + `rocm-smi` fallback), Intel DRM sysfs GT frequency telemetry, headless/BMC virtual adapter exclusion, `GET /api/gpu`, and wiring into `get_live_telemetry_tick()` and `get_system_metrics_data()`.
