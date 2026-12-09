@@ -168,6 +168,25 @@
             <span>Uptime &amp; Probes</span>
             <span id="nav-tab-probes-badge" class="nav-tab-badge hidden">0</span>
           </button>
+          <button
+            id="nav-tab-logs"
+            class="nav-tab sidebar-nav-item"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="view-logs"
+            title="Host Log Explorer"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <line x1="16" y1="13" x2="8" y2="13"></line>
+              <line x1="16" y1="17" x2="8" y2="17"></line>
+              <polyline points="10 9 9 9 8 9"></polyline>
+            </svg>
+            <span>Log Explorer</span>
+            <span id="nav-tab-logs-badge" class="nav-tab-badge hidden">0</span>
+          </button>
         </div>
 
         <!-- Section: Workloads & Runtime -->
@@ -2056,6 +2075,151 @@
             <!-- Monitored Endpoint Probe Cards Grid -->
             <div id="probes-cards-grid" class="probes-cards-grid" role="region" aria-label="Monitored Endpoint Probes">
               <!-- Dynamically populated probe cards -->
+            </div>
+          </section>
+        </div>
+
+        <!-- View Panel: Centralized Host Log Explorer (#view-logs) -->
+        <div id="view-logs" class="view-panel hidden" role="tabpanel" aria-labelledby="nav-tab-logs">
+          <section class="section-block" aria-labelledby="logs-heading">
+            <div class="section-header">
+              <div>
+                <h2 id="logs-heading" class="section-title">Centralized Host Log Explorer</h2>
+                <p class="section-subtitle">Unified search, severity filtering, and live streaming across systemd journald, kernel dmesg, and /var/log</p>
+              </div>
+              <div class="module-toolbar">
+                <span id="logs-live-pill" class="live-table-pill is-live" role="button" tabindex="0" title="Click to pause or resume live log streaming"><span class="live-table-dot" aria-hidden="true"></span><span id="logs-live-pill-text">LIVE</span></span>
+                <button id="btn-logs-pause" class="btn-secondary btn-sm" type="button" aria-pressed="false" title="Pause or resume live log stream">Pause</button>
+                <span id="logs-last-updated" class="module-last-updated">--</span>
+                <button id="refresh-host-logs-btn" class="btn-module-refresh" type="button" aria-label="Refresh Host Logs" title="Refresh Host Logs">
+                  <svg class="refresh-icon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="23 4 23 10 17 10"></polyline>
+                    <polyline points="1 20 1 14 7 14"></polyline>
+                    <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- Summary Ribbon -->
+            <div class="overview-status-ribbon logs-status-ribbon" role="region" aria-label="Host Logs Summary">
+              <div class="status-ribbon-item">
+                <div class="status-ribbon-badge-group">
+                  <span class="status-ribbon-label">Matched Entries</span>
+                  <span id="logs-total-count" class="pill-counter">0</span>
+                </div>
+              </div>
+              <div class="status-ribbon-item">
+                <div class="status-ribbon-badge-group">
+                  <span class="status-ribbon-label">Critical (0-2)</span>
+                  <span id="logs-crit-count" class="count-number count-crit">0</span>
+                </div>
+              </div>
+              <div class="status-ribbon-item">
+                <div class="status-ribbon-badge-group">
+                  <span class="status-ribbon-label">Errors (3)</span>
+                  <span id="logs-err-count" class="count-number count-crit">0</span>
+                </div>
+              </div>
+              <div class="status-ribbon-item">
+                <div class="status-ribbon-badge-group">
+                  <span class="status-ribbon-label">Warnings (4)</span>
+                  <span id="logs-warn-count" class="count-number count-warn">0</span>
+                </div>
+              </div>
+              <div class="status-ribbon-item">
+                <div class="status-ribbon-badge-group">
+                  <span class="status-ribbon-label">Active Source</span>
+                  <span id="logs-active-source-label" class="status-badge status-info">All Sources</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Permission / Readability Notice Banner -->
+            <div id="logs-permission-banner" class="logs-permission-banner hidden" role="status" aria-live="polite">
+              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+              <span id="logs-permission-hint"></span>
+            </div>
+
+            <!-- Filter & Console Action Controls -->
+            <div class="table-controls-bar logs-filter-toolbar">
+              <div class="search-box">
+                <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"></circle>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="logs-search-input" type="search" placeholder="Search log messages, systemd units, or /var/log files..." aria-label="Search Host Logs" />
+              </div>
+              <div class="filter-actions logs-filter-actions">
+                <select id="logs-source-select" class="module-interval-select" aria-label="Filter by Log Source">
+                  <option value="all" selected>All Sources</option>
+                  <option value="journald">Journald</option>
+                  <option value="kernel">Kernel (dmesg)</option>
+                  <option value="unit">Systemd Unit</option>
+                  <option value="file">/var/log File</option>
+                </select>
+                <select id="logs-unit-select" class="module-interval-select" aria-label="Filter by Systemd Unit">
+                  <option value="">All Units</option>
+                </select>
+                <select id="logs-file-select" class="module-interval-select" aria-label="Filter by /var/log File">
+                  <option value="">All /var/log Files</option>
+                </select>
+                <select id="logs-severity-select" class="module-interval-select" aria-label="Filter by Minimum Severity">
+                  <option value="all" selected>All Severities</option>
+                  <option value="emerg">Emergency (0)</option>
+                  <option value="alert">Alert (1+)</option>
+                  <option value="crit">Critical (2+)</option>
+                  <option value="err">Error (3+)</option>
+                  <option value="warn">Warning (4+)</option>
+                  <option value="notice">Notice (5+)</option>
+                  <option value="info">Info (6+)</option>
+                  <option value="debug">Debug (7+)</option>
+                </select>
+                <select id="logs-since-select" class="module-interval-select" aria-label="Filter by Time Window">
+                  <option value="15m">Last 15m</option>
+                  <option value="1h" selected>Last 1h</option>
+                  <option value="6h">Last 6h</option>
+                  <option value="24h">Last 24h</option>
+                  <option value="7d">Last 7d</option>
+                  <option value="all">All Time</option>
+                </select>
+                <select id="logs-limit-select" class="module-interval-select" aria-label="Entries Limit">
+                  <option value="100">100 rows</option>
+                  <option value="200" selected>200 rows</option>
+                  <option value="500">500 rows</option>
+                  <option value="1000">1000 rows</option>
+                </select>
+                <button id="btn-logs-autoscroll" type="button" class="btn-secondary btn-sm active" aria-pressed="true" title="Toggle auto-scroll to newest logs">Auto-scroll</button>
+                <button id="btn-logs-clear-filters" type="button" class="btn-secondary btn-sm" title="Reset all log filters">Clear</button>
+                <button id="btn-logs-copy" type="button" class="btn-secondary btn-sm" title="Copy visible logs to clipboard">Copy</button>
+                <button id="btn-logs-download" type="button" class="btn-secondary btn-sm" title="Download visible logs as a .log file">Download</button>
+              </div>
+            </div>
+
+            <!-- Log Console Viewport & Keyed Table -->
+            <div class="card table-card logs-console-card">
+              <div id="logs-console-viewport" class="table-container logs-console-viewport">
+                <table class="data-table logs-explorer-table" id="logs-explorer-table">
+                  <thead>
+                    <tr>
+                      <th>Timestamp</th>
+                      <th>Severity</th>
+                      <th>Source / Unit</th>
+                      <th>PID</th>
+                      <th>Message</th>
+                    </tr>
+                  </thead>
+                  <tbody id="logs-table-body">
+                    <tr>
+                      <td colspan="5" class="empty-state">Loading centralized host logs...</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
             </div>
           </section>
         </div>
@@ -4252,6 +4416,9 @@
           </button>
         </div>
         <div class="logs-actions-right">
+          <button id="btn-service-logs-open-explorer" type="button" class="btn-secondary" title="Open this unit in Centralized Host Log Explorer">
+            <span>Open in Log Explorer</span>
+          </button>
           <button id="btn-refresh-service-logs" type="button" class="btn-secondary">
             <svg class="refresh-icon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="23 4 23 10 17 10"></polyline>

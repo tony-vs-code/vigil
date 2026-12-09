@@ -22,9 +22,21 @@ _CONVENTIONAL_PREFIX_RE = re.compile(
 _BREAKING_BANG_RE = re.compile(
     r"^[a-zA-Z0-9_-]+(?:\([^)]*\))?!\s*:",
 )
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"(`+)[^\n]*?\1")
+_BREAKING_FOOTER_RE = re.compile(r"(?m)^[ \t]*BREAKING[ -]CHANGE\s*:\s*\S")
 _MERGE_BRANCH_RE = re.compile(
     r"^Merge pull request #\d+ from [^/\s]+/([^\s]+)",
 )
+
+
+def _has_breaking_change_footer(text: str) -> bool:
+    """Return True if text has a real Conventional Commits BREAKING CHANGE footer outside code blocks."""
+    if not text:
+        return False
+    cleaned = _FENCED_CODE_RE.sub("", text)
+    cleaned = _INLINE_CODE_RE.sub("", cleaned)
+    return bool(_BREAKING_FOOTER_RE.search(cleaned))
 
 
 def _resolve_pyproject_path(repo_root: Optional[Path] = None) -> Path:
@@ -142,7 +154,9 @@ def detect_bump_kind(
         return "patch"
 
     # 3. Breaking / Major Detection
-    if "BREAKING CHANGE" in body_str or any("BREAKING CHANGE" in msg for msg in msgs):
+    if _has_breaking_change_footer(body_str) or any(
+        _has_breaking_change_footer(msg) for msg in msgs
+    ):
         return "major"
     if _BREAKING_BANG_RE.match(title_str) or _BREAKING_BANG_RE.match(head_subj):
         return "major"

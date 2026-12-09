@@ -2263,6 +2263,101 @@ class TestSSEViewSubscriptionsAndReconciliation(unittest.TestCase):
 
         asyncio.run(_test())
 
+    def test_live_sse_views_worker_logs_cadence_filters_and_hash_dedup(self):
+        self.assertEqual(api._map_view_to_module("logs"), "logs")
+
+        logs_tick1 = {
+            "entries": [{"timestamp": "2026-12-09T12:00:00Z", "ts": 1765281600.0, "message": "boot ok"}],
+            "summary": {"total": 1, "crit": 0, "err": 0, "warn": 0},
+        }
+        logs_tick2 = {
+            "entries": [
+                {"timestamp": "2026-12-09T12:00:00Z", "ts": 1765281600.0, "message": "boot ok"},
+                {"timestamp": "2026-12-09T12:00:05Z", "ts": 1765281605.0, "message": "warn disk"},
+            ],
+            "summary": {"total": 2, "crit": 0, "err": 0, "warn": 1},
+        }
+
+        with patch.object(main, "query_host_logs", return_value=logs_tick1):
+            sub_resp = asgi_post(
+                api.app,
+                "/api/stream/subscribe",
+                json_body={
+                    "client_id": "logs-client",
+                    "view": "logs",
+                    "log_source": "unit",
+                    "log_unit": "nginx.service",
+                    "log_file": "",
+                    "log_severity": "warn",
+                    "log_since": "6h",
+                    "log_q": "disk",
+                    "log_limit": 150,
+                },
+                cookies=self.auth_cookies,
+            )
+        self.assertEqual(sub_resp.status_code, 200)
+
+        async def _test():
+            api.reset_telemetry_stream_interval()
+            api.set_telemetry_stream_interval(1.0)
+            q = api.sse_manager.subscribe()
+            sleep_calls = []
+
+            async def fake_sleep(delay):
+                sleep_calls.append(delay)
+                # 9 ticks * 0.5s = 4.5s -> triggers at 1.5s, 3.0s, 4.5s (3 times)
+                if len(sleep_calls) >= 10:
+                    raise asyncio.CancelledError
+
+            try:
+                with (
+                    patch.object(
+                        main,
+                        "get_refresh_intervals",
+                        return_value={"system": 0, "raid": 0, "notifications": 0, "docker": 0},
+                    ),
+                    patch.object(
+                        main,
+                        "query_host_logs",
+                        side_effect=[logs_tick1, logs_tick1, logs_tick2],
+                    ) as mock_logs,
+                    patch("asyncio.sleep", side_effect=fake_sleep),
+                ):
+                    await api.live_sse_views_worker()
+
+                # At stream_interval=1.0, tick_step=0.5, host_logs cadence = max(1.5, 1.0*1.5) = 1.5s
+                self.assertEqual(mock_logs.call_count, 3)
+                for call in mock_logs.call_args_list:
+                    self.assertEqual(
+                        call.kwargs,
+                        {
+                            "source": "unit",
+                            "unit": "nginx.service",
+                            "file_name": "",
+                            "severity": "warn",
+                            "since": "6h",
+                            "q": "disk",
+                            "limit": 150,
+                        },
+                    )
+
+                emitted = []
+                while not q.empty():
+                    emitted.append(q.get_nowait())
+                # Tick 1 emits logs_tick1; Tick 2 suppresses identical logs_tick1; Tick 3 emits logs_tick2
+                self.assertEqual(len(emitted), 2)
+                self.assertEqual(emitted[0][0], "module_update")
+                self.assertEqual(emitted[0][1]["module"], "logs")
+                self.assertEqual(emitted[0][1]["logs_data"], logs_tick1)
+                self.assertEqual(emitted[1][0], "module_update")
+                self.assertEqual(emitted[1][1]["module"], "logs")
+                self.assertEqual(emitted[1][1]["logs_data"], logs_tick2)
+            finally:
+                api.sse_manager.unsubscribe(q)
+                api.reset_telemetry_stream_interval()
+
+        asyncio.run(_test())
+
     # -------------------------------------------------------------------------
     # Frontend Node VM: Auth Transport Selection, All-Module SSE Rendering,
     #                   and Keyed DOM Reconciliation Identity & Listener Safety

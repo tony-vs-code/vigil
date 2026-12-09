@@ -890,6 +890,162 @@ class ZeroTouchReleaseEngineTests(unittest.TestCase):
         )
         self.assertEqual(data["jobs"]["release"]["needs"], "test")
 
+    def test_trunk_release_exports_non_interactive_pagers(self):
+        script_lines = TRUNK_RELEASE_SCRIPT.read_text(encoding="utf-8").splitlines()
+        pipefail_idx = script_lines.index("set -euo pipefail")
+        self.assertEqual(
+            script_lines[pipefail_idx + 1],
+            "export GH_PAGER=cat PAGER=cat GIT_PAGER=cat",
+        )
+        # Also verify at runtime that child commands invoked by trunk_release.sh inherit cat pagers
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            work, _ = _init_sample_repo(base, version="1.7.2")
+            bin_dir = base / "shim_bin"
+            bin_dir.mkdir()
+            env_log = base / "git_env.txt"
+            real_git = shutil.which("git")
+            fake_git = bin_dir / "git"
+            fake_git.write_text(
+                "\n".join([
+                    f"#!{sys.executable}",
+                    "import json, os, subprocess, sys",
+                    "with open(os.environ['FAKE_GIT_ENV_LOG'], 'w', encoding='utf-8') as fh:",
+                    "    json.dump({k: os.environ.get(k) for k in ('GH_PAGER', 'PAGER', 'GIT_PAGER')}, fh)",
+                    f"res = subprocess.run([{real_git!r}, *sys.argv[1:]])",
+                    "sys.exit(res.returncode)",
+                ]),
+                encoding="utf-8",
+            )
+            os.chmod(fake_git, 0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "FAKE_GIT_ENV_LOG": str(env_log),
+                "GH_PAGER": "less",
+                "PAGER": "less",
+                "GIT_PAGER": "less",
+            }
+            res = subprocess.run(
+                [
+                    str(work / "scripts" / "trunk_release.sh"),
+                    "feat/pager-env-check",
+                    "Verify non-interactive pagers",
+                    "--dry-run",
+                ],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            import json as _json
+            captured = _json.loads(env_log.read_text(encoding="utf-8"))
+            self.assertEqual(captured, {"GH_PAGER": "cat", "PAGER": "cat", "GIT_PAGER": "cat"})
+
+    def test_has_breaking_change_footer_ignores_code_and_prose(self):
+        rh = self._load_release_helper()
+        # Real line-start footers trigger major even on fix/* branches
+        self.assertTrue(rh._has_breaking_change_footer("Some summary\n\nBREAKING CHANGE: removed endpoint"))
+        self.assertTrue(rh._has_breaking_change_footer("  BREAKING-CHANGE: removed endpoint"))
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="fix/api",
+                pr_title="fix: drop legacy route",
+                pr_body="Details\n\nBREAKING CHANGE: removed endpoint",
+            ),
+            "major",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="fix/api",
+                pr_title="fix: drop legacy route",
+                pr_body="Details\n\nBREAKING-CHANGE: removed endpoint",
+            ),
+            "major",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="feat/logs",
+                commit_messages=["feat: add logs\n\nBREAKING CHANGE: removed endpoint"],
+            ),
+            "major",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="fix/logs",
+                commit_messages=["fix: clean up\n\nBREAKING-CHANGE: removed endpoint"],
+            ),
+            "major",
+        )
+
+        # Inline backticks and fenced code blocks do NOT trigger major
+        inline_only_body = (
+            "## Summary\n"
+            "Ensure `BREAKING CHANGE` and `BREAKING CHANGE: foo` in docs do not bump major.\n"
+        )
+        self.assertFalse(rh._has_breaking_change_footer(inline_only_body))
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="feat/logs",
+                pr_title="feat: add host log explorer",
+                pr_body=inline_only_body,
+            ),
+            "minor",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="fix/release-notes",
+                pr_title="fix: avoid false positive on `BREAKING CHANGE`",
+                pr_body=inline_only_body,
+            ),
+            "patch",
+        )
+
+        fenced_body = (
+            "## Notes\n"
+            "```markdown\n"
+            "BREAKING CHANGE: foo\n"
+            "```\n"
+            "```\n"
+            "BREAKING-CHANGE: inside fenced block\n"
+            "```\n"
+            "Also `BREAKING CHANGE` and `BREAKING CHANGE: foo` and ``BREAKING-CHANGE: double backtick``.\n"
+            "This prose mentions BREAKING CHANGE without starting a footer line.\n"
+            "BREAKING CHANGE:\n"
+        )
+        self.assertFalse(rh._has_breaking_change_footer(fenced_body))
+        self.assertEqual(
+            rh.detect_bump_kind(branch="feat/logs", pr_title="feat: log explorer", pr_body=fenced_body),
+            "minor",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(branch="fix/logs", pr_title="fix: parser", pr_body=fenced_body),
+            "patch",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="feat/logs",
+                commit_messages=[
+                    "feat: document `BREAKING CHANGE`\n\n```\nBREAKING CHANGE: foo\n```",
+                ],
+            ),
+            "minor",
+        )
+        self.assertEqual(
+            rh.detect_bump_kind(
+                branch="fix/logs",
+                commit_messages=[
+                    "fix: handle `BREAKING CHANGE` safely\n\n```\nBREAKING CHANGE: foo\n```",
+                ],
+            ),
+            "patch",
+        )
+        # Bang syntax still triggers major
+        self.assertEqual(rh.detect_bump_kind(pr_title="feat!: breaking change"), "major")
+        self.assertEqual(rh.detect_bump_kind(head_subject="fix!: drop endpoint"), "major")
+
 
 if __name__ == "__main__":
     unittest.main()
