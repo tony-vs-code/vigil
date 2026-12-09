@@ -1,13 +1,17 @@
-# Release v2.0.0: Zero-touch GitHub Actions release automation on PR merge
+# Release v2.1.0: Centralized Host Log Explorer with live journald and /var/log streaming
 
 ## Overview
-Vigil now offloads semantic version bumping, changelog/release note generation, Git tagging, and package publishing entirely to GitHub Actions upon PR merge to main.
+Introduces the **Centralized Host Log Explorer** for real-time host observability across systemd `journald`, kernel messages, and `/var/log` files, alongside hardening improvements to the zero-touch release pipeline.
 
 ## Highlights & Enhancements
-- **Zero-Touch SemVer & Release Doc Engine (`.github/scripts/release_helper.py`)**: Added automatic bump detection (`feat/*` -> minor, `fix/*`/`chore/*`/`docs/*` -> patch, `BREAKING CHANGE`/`feat!:` -> major, `skip-release`/`[skip release]`/`chore(release):` -> none), `pyproject.toml` + `uv.lock` updates, and curated `RELEASE_NOTES.md` / `CHANGELOG.md` synthesis.
-- **Automated CI Release Workflow (`.github/workflows/ci-release.yml`)**: Automatically reads merged PR metadata, updates version and release docs on `main` with `[skip ci]` loop guards, builds wheel/sdist/`.deb` packages, pushes `vX.Y.Z` tags, and publishes GitHub Releases.
-- **2-Argument Trunk Release Script (`scripts/trunk_release.sh`)**: Added Zero-Touch 2-argument mode (`<branch> <summary> --notes/--body-file`) while retaining 3-argument explicit-version backward compatibility.
-- **Updated Docs & Release Workflow**: Updated `README.md` roadmap & CI docs and aligned release skills.
+- **Centralized Host Log Explorer (`api.py`, `main.py`, `static/index.html`, `static/styles.css`, `static/app.js`, `README.md`)**:
+  - Added `/api/logs` and `/api/logs/sources` endpoints plus live Server-Sent Events (`view="logs"`) streaming for systemd `journald`, kernel messages, and `/var/log` files.
+  - Supports filtering by unit, log file, severity level, time window (`since`), and keyword search with XSS-safe keyword highlighting.
+  - Added live pause/auto-scroll controls, one-click copy and download export, direct integration from the Service Logs modal, and updated `README.md` documentation.
+- **Zero-Touch Release Hardening (`scripts/trunk_release.sh`, `.github/scripts/release_helper.py`)**:
+  - Exported non-interactive pager defaults (`GH_PAGER=cat`, `PAGER=cat`, `GIT_PAGER=cat`) in `scripts/trunk_release.sh` to prevent interactive pager stalls during automated release runs.
+  - Refined Conventional Commits major-bump detection in `.github/scripts/release_helper.py` to require true footer-level declarations while ignoring descriptive prose and Markdown code spans.
 
 ## Reliability & Fixes
-- **Cross-Tier Quality Gate**: Verified with 620 passing tests, 8 passing subtests, 0 failures, 0 JS syntax errors, 0 contract errors (78 API routes / 836 DOM IDs), 0 duplicate HTML IDs, and `PublicRepoHygieneTests` clean.
+- **Comprehensive Test & Quality Gate (`tests/test_log_explorer.py`, `tests/test_sse_stream.py`, `tests/test_trunk_release_script.py`, `test_main.py`)**:
+  - Verified with `639 passed, 8 subtests passed`, `validate_requirements.sh` exiting `0`, `PublicRepoHygieneTests` clean, and zero duplicate HTML IDs.

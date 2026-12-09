@@ -2,6 +2,20 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [2.1.0] - 2026-12-09
+### Added
+- **Centralized Host Log Explorer (`api.py`, `main.py`, `static/index.html`, `static/styles.css`, `static/app.js`, `README.md`)**:
+- Added `/api/logs` and `/api/logs/sources` endpoints plus live Server-Sent Events (`view="logs"`) streaming for systemd `journald`, kernel messages, and `/var/log` files.
+- Supports filtering by unit, log file, severity level, time window (`since`), and keyword search with XSS-safe keyword highlighting.
+- Added live pause/auto-scroll controls, one-click copy and download export, direct integration from the Service Logs modal, and updated `README.md` documentation.
+- Refined Conventional Commits major-bump detection in `.github/scripts/release_helper.py` to require true footer-level declarations while ignoring descriptive prose and Markdown code spans.
+
+### Fixed
+- **Zero-Touch Release Hardening (`scripts/trunk_release.sh`, `.github/scripts/release_helper.py`)**:
+- Exported non-interactive pager defaults (`GH_PAGER=cat`, `PAGER=cat`, `GIT_PAGER=cat`) in `scripts/trunk_release.sh` to prevent interactive pager stalls during automated release runs.
+- **Comprehensive Test & Quality Gate (`tests/test_log_explorer.py`, `tests/test_sse_stream.py`, `tests/test_trunk_release_script.py`, `test_main.py`)**:
+- Verified with `639 passed, 8 subtests passed`, `validate_requirements.sh` exiting `0`, `PublicRepoHygieneTests` clean, and zero duplicate HTML IDs.
+
 ## [2.0.0] - 2026-12-09
 ### Added
 - **Automated CI Release Workflow (`.github/workflows/ci-release.yml`)**: Automatically reads merged PR metadata, updates version and release docs on `main` with `[skip ci]` loop guards, builds wheel/sdist/`.deb` packages, pushes `vX.Y.Z` tags, and publishes GitHub Releases.
