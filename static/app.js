@@ -66,6 +66,9 @@ let cachedDockerContainers = [];
 let cachedDockerStacks = [];
 let cachedDockerVolumes = [];
 let cachedDockerUpdates = null;
+let cachedDockerContainerStats = {};
+let isContainersTableHovered = false;
+let lastRenderedContainerOrder = [];
 let currentStacksFilter = "all";
 let currentContainersQuickFilter = "all";
 const expandedDockerStacks = new Set();
@@ -152,6 +155,7 @@ const liveAnimState = {
   // Timing & Continuous Oscilloscope Scroll
   lastFrameTime: typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now(),
   lastSampleTime: 0,
+  lastSamplePerfNow: typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now(),
   estimatedSampleInterval: 250,
   rafId: null,
   isRunning: false,
@@ -1021,9 +1025,10 @@ function patchKeyedRow(existingRow, nextRow) {
 
 /**
  * Reconcile a <tbody> (or keyed container) in place using `data-row-key` attributes
- * so surviving DOM nodes, hover states, and button references are preserved across live updates.
+ * so surviving DOM nodes, hover states, and button references are preserved across live updates,
+ * with FLIP translateY micro-animations on reordered table rows.
  */
-function reconcileKeyedTbody(tbody, htmlString) {
+function reconcileKeyedTbody(tbody, htmlString, opts = {}) {
   if (!tbody) return;
   if (tbody.querySelector?.(".actions-dropdown-menu.show")) {
     return;
@@ -1075,6 +1080,27 @@ function reconcileKeyedTbody(tbody, htmlString) {
     return;
   }
 
+  const shouldFlip =
+    isTableBody &&
+    tbody.children.length > 0 &&
+    tbody.children.length <= 100 &&
+    opts.animateFlip !== false &&
+    typeof window !== "undefined" &&
+    typeof window.requestAnimationFrame === "function";
+  const prevTops = shouldFlip ? new Map() : null;
+  if (prevTops) {
+    for (let i = 0; i < tbody.children.length; i++) {
+      const row = tbody.children[i];
+      const key = row.getAttribute("data-row-key");
+      if (key && nextKeys.has(key) && typeof row.getBoundingClientRect === "function") {
+        const rect = row.getBoundingClientRect();
+        if (rect && rect.height > 0 && Number.isFinite(rect.top)) {
+          prevTops.set(key, rect.top);
+        }
+      }
+    }
+  }
+
   const existingByKey = new Map();
   const staleRows = [];
   for (let i = 0; i < tbody.children.length; i++) {
@@ -1106,6 +1132,34 @@ function reconcileKeyedTbody(tbody, htmlString) {
     const refNode = tbody.children[i] || null;
     if (targetRow !== refNode) {
       tbody.insertBefore(targetRow, refNode);
+    }
+  }
+
+  if (prevTops && prevTops.size > 0) {
+    const movedRows = [];
+    for (let i = 0; i < tbody.children.length; i++) {
+      const row = tbody.children[i];
+      const key = row.getAttribute("data-row-key");
+      const prevTop = key ? prevTops.get(key) : undefined;
+      if (prevTop !== undefined && typeof row.getBoundingClientRect === "function") {
+        const rect = row.getBoundingClientRect();
+        if (rect && rect.height > 0 && Number.isFinite(rect.top)) {
+          const deltaY = prevTop - rect.top;
+          if (Math.abs(deltaY) >= 2 && Math.abs(deltaY) <= 400) {
+            row.style.transition = "none";
+            row.style.transform = `translateY(${deltaY}px)`;
+            movedRows.push(row);
+          }
+        }
+      }
+    }
+    if (movedRows.length > 0) {
+      window.requestAnimationFrame(() => {
+        movedRows.forEach((row) => {
+          row.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+          row.style.transform = "";
+        });
+      });
     }
   }
 }
@@ -1366,6 +1420,16 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
     const maxSamples = (typeof CPU_CORE_HISTORY_LIMIT !== "undefined" ? CPU_CORE_HISTORY_LIMIT : 60);
     const stepX = plotW / Math.max(1, maxSamples - 1);
 
+    let subShiftPx = 0;
+    let glideFrac = 0;
+    if (!direct && typeof sseConnected !== "undefined" && sseConnected && currentTaskMgrSpeed !== "paused") {
+      const nowPerf = (typeof performance !== "undefined" && typeof performance.now === "function") ? performance.now() : Date.now();
+      const tickMs = (typeof TASKMGR_SPEED_SETTINGS !== "undefined" && TASKMGR_SPEED_SETTINGS[currentTaskMgrSpeed]?.intervalMs) || 1000;
+      const elapsedMs = Math.max(0, nowPerf - (liveAnimState.lastSamplePerfNow || nowPerf));
+      glideFrac = Math.min(1, elapsedMs / Math.max(200, tickMs));
+      subShiftPx = glideFrac * stepX;
+    }
+
     const isSingleBuffer = Array.isArray(buffers) && (buffers.length === 0 || typeof buffers[0] === "number");
     const allBuffers = isSingleBuffer ? [buffers] : (Array.isArray(buffers) ? buffers : []);
 
@@ -1395,13 +1459,21 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
         const n = rawData.length;
         const offset = Math.max(0, maxSamples - n);
         const pts = [];
+        const applyGlide = subShiftPx > 0.01 && n >= 2;
 
         for (let i = 0; i < n; i++) {
           const col = offset + i;
           const val = Math.max(0, Math.min(100, Number(rawData[i]) || 0));
-          const x = plotX + col * stepX;
+          const x = plotX + col * stepX - (applyGlide ? subShiftPx : 0);
           const y = plotY + plotH * (1 - val / 100);
           pts.push({ x, y });
+        }
+
+        if (applyGlide) {
+          const prevVal = Math.max(0, Math.min(100, Number(rawData[n - 2]) || 0));
+          const currVal = Math.max(0, Math.min(100, Number(rawData[n - 1]) || 0));
+          const edgeVal = Math.max(0, Math.min(100, prevVal + (currVal - prevVal) * glideFrac));
+          pts.push({ x: plotX + plotW, y: plotY + plotH * (1 - edgeVal / 100) });
         }
 
         if (pts.length > 0 && pts[0].x > plotX) {
@@ -1452,13 +1524,21 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
         const n = buf.length;
         const offset = Math.max(0, maxSamples - n);
         const pts = [];
+        const applyGlide = subShiftPx > 0.01 && n >= 2;
 
         for (let i = 0; i < n; i++) {
           const col = offset + i;
           const val = Math.max(0, Math.min(100, Number(buf[i]) || 0));
-          const x = plotX + col * stepX;
+          const x = plotX + col * stepX - (applyGlide ? subShiftPx : 0);
           const y = plotY + plotH * (1 - val / 100);
           pts.push({ x, y });
+        }
+
+        if (applyGlide) {
+          const prevVal = Math.max(0, Math.min(100, Number(buf[n - 2]) || 0));
+          const currVal = Math.max(0, Math.min(100, Number(buf[n - 1]) || 0));
+          const edgeVal = Math.max(0, Math.min(100, prevVal + (currVal - prevVal) * glideFrac));
+          pts.push({ x: plotX + plotW, y: plotY + plotH * (1 - edgeVal / 100) });
         }
 
         if (pts.length > 0 && pts[0].x > plotX) {
@@ -1529,6 +1609,90 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
   } else {
     render();
   }
+}
+
+let oscilloscopeGlideRafId = null;
+let lastOscilloscopeGlideDrawTime = 0;
+
+function stopOscilloscopeGlideLoop() {
+  if (oscilloscopeGlideRafId && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    window.cancelAnimationFrame(oscilloscopeGlideRafId);
+  }
+  oscilloscopeGlideRafId = null;
+}
+
+function startOscilloscopeGlideLoop() {
+  if (
+    typeof window === "undefined" ||
+    typeof window.requestAnimationFrame !== "function" ||
+    !sseConnected ||
+    currentTaskMgrSpeed === "paused" ||
+    currentViewTab !== "overview" ||
+    (typeof document !== "undefined" && document.visibilityState === "hidden")
+  ) {
+    stopOscilloscopeGlideLoop();
+    return;
+  }
+  if (oscilloscopeGlideRafId) return;
+
+  const scheduleNext = () => {
+    if (
+      !sseConnected ||
+      currentTaskMgrSpeed === "paused" ||
+      currentViewTab !== "overview" ||
+      (typeof document !== "undefined" && document.visibilityState === "hidden")
+    ) {
+      oscilloscopeGlideRafId = null;
+      return;
+    }
+    let returned = false;
+    let invokedSynchronously = false;
+    const rafId = window.requestAnimationFrame((ts) => {
+      if (!returned) {
+        invokedSynchronously = true;
+        return;
+      }
+      step(ts);
+    });
+    returned = true;
+    oscilloscopeGlideRafId = invokedSynchronously ? null : rafId;
+  };
+
+  const step = (ts) => {
+    oscilloscopeGlideRafId = null;
+    if (
+      !sseConnected ||
+      currentTaskMgrSpeed === "paused" ||
+      currentViewTab !== "overview" ||
+      (typeof document !== "undefined" && document.visibilityState === "hidden")
+    ) {
+      return;
+    }
+    const now = typeof ts === "number" ? ts : Date.now();
+    if (now - lastOscilloscopeGlideDrawTime >= 33) {
+      lastOscilloscopeGlideDrawTime = now;
+      const unifiedCanvas =
+        document.getElementById("cpu-cores-unified-canvas") ||
+        (document.querySelector && document.querySelector(".cpu-core-canvas"));
+      if (unifiedCanvas && typeof unifiedCanvas.getContext === "function") {
+        const hasOverall = Array.isArray(cpuOverallHistoryBuffer) && cpuOverallHistoryBuffer.length >= 2;
+        const hasCores = Array.isArray(cpuCoresHistoryBuffers) && cpuCoresHistoryBuffers.some((b) => Array.isArray(b) && b.length >= 2);
+        if (hasOverall || hasCores) {
+          const currentValues = cpuCoresHistoryBuffers.map((b) => (b.length > 0 ? b[b.length - 1] : 0));
+          drawCpuCoreGraph(
+            unifiedCanvas,
+            cpuCoresHistoryBuffers,
+            currentValues,
+            typeof activeHoveredCoreIndex !== "undefined" ? activeHoveredCoreIndex : null,
+            false
+          );
+        }
+      }
+    }
+    scheduleNext();
+  };
+
+  scheduleNext();
 }
 
 let cpuCanvasResizeDebounceTimer = null;
@@ -4378,6 +4542,20 @@ function pollDockerUpdates() {
   }
 }
 
+function syncFluidStreamStyling() {
+  if (typeof document === "undefined" || !document.documentElement) return;
+  const tickMap = { high: "480ms", normal: "950ms", low: "1900ms" };
+  const tickCss = tickMap[currentTaskMgrSpeed] || "950ms";
+  if (document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
+    document.documentElement.style.setProperty("--live-tick-ms", tickCss);
+  } else if (document.documentElement.style) {
+    document.documentElement.style["--live-tick-ms"] = tickCss;
+  }
+  if (document.documentElement.classList && typeof document.documentElement.classList.toggle === "function") {
+    document.documentElement.classList.toggle("live-stream-fluid", Boolean(sseConnected && currentTaskMgrSpeed !== "paused"));
+  }
+}
+
 /**
  * Apply Task Manager update speed setting (high: 0.5s, normal: 1s, low: 2s, paused: 0).
  * Persists selection to localStorage and adjusts SSE/WS cadence and polling fallback.
@@ -4398,11 +4576,16 @@ function applyTaskMgrSpeed(speed) {
   }
   if (currentTaskMgrSpeed === "paused") {
     stopPolling();
+    stopOscilloscopeGlideLoop();
   } else if (!sseConnected) {
     stopPolling();
     const ms = TASKMGR_SPEED_SETTINGS[currentTaskMgrSpeed]?.intervalMs || AUTO_REFRESH_INTERVAL_MS;
     refreshTimerId = window.setInterval(refreshDashboard, ms);
+    stopOscilloscopeGlideLoop();
+  } else {
+    startOscilloscopeGlideLoop();
   }
+  syncFluidStreamStyling();
 
   // Notify backend live telemetry worker of requested Task Manager cadence
   if (currentTaskMgrSpeed !== "paused" && typeof apiFetch === "function" && isAuthenticated) {
@@ -4507,6 +4690,8 @@ function closeSSEStream() {
   }
   sseConnected = false;
   lastSentSseSubscriptionKey = "";
+  stopOscilloscopeGlideLoop();
+  syncFluidStreamStyling();
   if (typeof VigilLiveStore !== "undefined") {
     VigilLiveStore.dispatch("connection", "disconnected");
   }
@@ -4683,6 +4868,7 @@ function handleSSETelemetry(data) {
   }
 
   // 1. CPU Telemetry
+  let pushedTelemetrySample = false;
   const cpuPercent = Number(
     data.cpu?.percent ?? data.cpu_percent ?? (typeof data.cpu === "number" ? data.cpu : NaN)
   );
@@ -4695,6 +4881,7 @@ function handleSSETelemetry(data) {
     if (cpuOverallHistoryBuffer.length > CPU_CORE_HISTORY_LIMIT) {
       cpuOverallHistoryBuffer.shift();
     }
+    pushedTelemetrySample = true;
 
     const cpuBarEl = document.getElementById("cpu-progress-bar");
     if (cpuBarEl && typeof updateProgressBar === "function") {
@@ -4707,6 +4894,7 @@ function handleSSETelemetry(data) {
   // CPU Cores Badge and grid
   const cores = data.cpu?.cores || data.cpu_cores;
   if (Array.isArray(cores) && cores.length > 0) {
+    pushedTelemetrySample = true;
     const cpuCoresBadge = document.getElementById("cpu-cores-badge");
     if (cpuCoresBadge) {
       setTextIfChanged(cpuCoresBadge, `${cores.length} ${cores.length === 1 ? "Core" : "Cores"}`);
@@ -4838,12 +5026,24 @@ function handleSSETelemetry(data) {
     }
   }
 
+  if (pushedTelemetrySample) {
+    liveAnimState.lastSamplePerfNow =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+  }
+
   // CPU Load Average
   const loadAvg = data.load_avg || data.cpu?.load_avg;
   if (Array.isArray(loadAvg) && loadAvg.length > 0) {
+    const loadStr = loadAvg.map((v) => Number(v).toFixed(2)).join(", ");
     const cpuLoadEl = document.getElementById("cpu-load-detail");
     if (cpuLoadEl) {
-      setTextIfChanged(cpuLoadEl, `Load avg: ${loadAvg.map((v) => Number(v).toFixed(2)).join(", ")}`);
+      setTextIfChanged(cpuLoadEl, `Load avg: ${loadStr}`);
+    }
+    const uptimeLoadBadge = document.getElementById("uptime-load-badge");
+    if (uptimeLoadBadge) {
+      setTextIfChanged(uptimeLoadBadge, `Load: ${loadStr}`);
     }
   }
 
@@ -4967,6 +5167,37 @@ function handleSSETelemetry(data) {
   if (data.hostname) {
     const hostHostnameEl = document.getElementById("host-hostname-detail");
     if (hostHostnameEl) setTextIfChanged(hostHostnameEl, data.hostname);
+  }
+
+  // Live Network Throughput (RX/TX totals + bytes/sec rate)
+  const net = data.network;
+  if (net && typeof net === "object") {
+    const rxBytes = Number(net.rx_bytes ?? net.total_bytes_recv ?? 0) || 0;
+    const txBytes = Number(net.tx_bytes ?? net.total_bytes_sent ?? 0) || 0;
+    const rxRateVal = net.rx_rate_bps ?? net.rx_rate;
+    const txRateVal = net.tx_rate_bps ?? net.tx_rate;
+
+    const netRxEl = document.getElementById("host-network-rx");
+    if (netRxEl && (net.rx_bytes !== undefined || net.total_bytes_recv !== undefined || rxRateVal !== undefined)) {
+      const rxRate = Number(rxRateVal) || 0;
+      setTextIfChanged(
+        netRxEl,
+        rxRateVal !== undefined
+          ? `${formatBytes(rxBytes)} (${formatBytes(rxRate)}/s)`
+          : formatBytes(rxBytes)
+      );
+    }
+
+    const netTxEl = document.getElementById("host-network-tx");
+    if (netTxEl && (net.tx_bytes !== undefined || net.total_bytes_sent !== undefined || txRateVal !== undefined)) {
+      const txRate = Number(txRateVal) || 0;
+      setTextIfChanged(
+        netTxEl,
+        txRateVal !== undefined
+          ? `${formatBytes(txBytes)} (${formatBytes(txRate)}/s)`
+          : formatBytes(txBytes)
+      );
+    }
   }
 
   // Header last-updated timestamp is intentionally NOT updated here to stop rapid flashing.
@@ -5137,22 +5368,30 @@ function handleSSEModuleUpdate(data) {
     if (data.event || data.action) {
       handleDockerEvent(data);
     }
+    if (data.container_stats && typeof data.container_stats === "object") {
+      cachedDockerContainerStats = data.container_stats;
+    }
     const dockerStatus = data.docker || data;
     renderDockerStatus(dockerStatus);
     setModuleLastUpdated("docker");
     if (Array.isArray(data.containers)) {
       cachedDockerContainers = data.containers;
       renderDockerContainers(null, data.containers);
+    } else if (data.container_stats && currentViewTab === "containers" && currentDockerSubtab === "containers") {
+      renderDockerContainers(null, cachedDockerContainers);
     }
     if (Array.isArray(data.stacks)) {
       cachedDockerStacks = data.stacks;
       renderDockerStacks(data.stacks);
+    } else if (data.container_stats && currentViewTab === "containers" && currentDockerSubtab === "stacks") {
+      renderDockerStacks(cachedDockerStacks);
     }
     if (typeof syncDockerLiveStore === "function") {
       syncDockerLiveStore({
         ...(dockerStatus && typeof dockerStatus === "object" ? dockerStatus : {}),
         ...(Array.isArray(data.containers) ? { containers: data.containers } : {}),
         ...(Array.isArray(data.stacks) ? { stacks: data.stacks } : {}),
+        ...(data.container_stats && typeof data.container_stats === "object" ? { container_stats: data.container_stats } : {}),
       });
     } else if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("docker", dockerStatus);
@@ -5317,7 +5556,20 @@ async function postSseSubscription({
   const normView = view || "overview";
   const normSubtab = subtab || "stacks";
   const normCid = container_id || "";
-  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}`;
+  const procSortVal =
+    (typeof processesSort === "string" && processesSort) ||
+    document.getElementById("processes-sort-select")?.value ||
+    "cpu";
+  const procLimitVal =
+    (typeof processesLimit === "number" && processesLimit > 0 && processesLimit) ||
+    parseInt(document.getElementById("processes-limit-select")?.value || "50", 10) ||
+    50;
+  const procQVal = (
+    typeof processesSearchTerm === "string"
+      ? processesSearchTerm
+      : document.getElementById("processes-search-input")?.value || ""
+  ).trim();
+  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}|${procSortVal}|${procLimitVal}|${procQVal}`;
   if (lastSentSseSubscriptionKey === subKey) return;
   lastSentSseSubscriptionKey = subKey;
   try {
@@ -5330,6 +5582,9 @@ async function postSseSubscription({
         subtab: normSubtab,
         container_id: container_id || null,
         clear_logs: Boolean(clear_logs),
+        proc_sort: procSortVal,
+        proc_limit: procLimitVal,
+        proc_q: procQVal || null,
       }),
     });
   } catch (err) {
@@ -5395,6 +5650,8 @@ function initSSEStream() {
     }
     updateConnectionIndicator("live");
     adjustAdaptivePolling(true);
+    syncFluidStreamStyling();
+    startOscilloscopeGlideLoop();
     syncLiveStreamSubscription();
     if (wasReconnect && isAuthenticated && typeof fetchPrivilegeStatus === "function") {
       fetchPrivilegeStatus({ reason: "reconnect" });
@@ -5410,6 +5667,8 @@ function initSSEStream() {
     }
     updateConnectionIndicator("reconnecting");
     adjustAdaptivePolling(false);
+    stopOscilloscopeGlideLoop();
+    syncFluidStreamStyling();
   };
 
   sseSource.addEventListener("snapshot", (e) => {
@@ -6478,6 +6737,13 @@ async function handleUnauthorized() {
     window.clearTimeout(backgroundWarmupTimerId);
     backgroundWarmupTimerId = null;
   }
+  stopOscilloscopeGlideLoop();
+  isProcessesTableHovered = false;
+  isProcessesOrderPinned = false;
+  lastRenderedProcessOrder = [];
+  lastProcessMetricsByPid.clear();
+  isContainersTableHovered = false;
+  lastRenderedContainerOrder = [];
   stopPrivilegeCountdownTimer();
   currentAuthStatus = null;
   eligibleLinuxUsers = [];
@@ -6593,6 +6859,13 @@ async function handleLogout() {
     window.clearTimeout(backgroundWarmupTimerId);
     backgroundWarmupTimerId = null;
   }
+  stopOscilloscopeGlideLoop();
+  isProcessesTableHovered = false;
+  isProcessesOrderPinned = false;
+  lastRenderedProcessOrder = [];
+  lastProcessMetricsByPid.clear();
+  isContainersTableHovered = false;
+  lastRenderedContainerOrder = [];
   closeWebSocket();
   closeSSEStream();
   sseHasDisconnected = false;
@@ -7822,6 +8095,11 @@ async function fetchPrivilegeStatus(options = {}) {
 
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      stopOscilloscopeGlideLoop();
+    } else if (document.visibilityState === "visible") {
+      startOscilloscopeGlideLoop();
+    }
     if (
       document.visibilityState === "visible" &&
       isAuthenticated &&
@@ -9851,13 +10129,19 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     }
 
     const cachedSys = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("system") : null;
-    if (cachedSys) {
+    if (cachedSys && typeof renderSystemMetrics === "function") {
       renderSystemMetrics(cachedSys);
     }
     const cachedRaid = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("raid") : null;
-    if (cachedRaid) {
+    if (cachedRaid && typeof renderRaidDetails === "function") {
       renderRaidDetails(cachedRaid);
     }
+  }
+
+  if (currentViewTab === "overview") {
+    if (typeof startOscilloscopeGlideLoop === "function") startOscilloscopeGlideLoop();
+  } else {
+    if (typeof stopOscilloscopeGlideLoop === "function") stopOscilloscopeGlideLoop();
   }
 
   sendWsSubscription(currentViewTab, currentDockerSubtab);
@@ -10206,6 +10490,29 @@ let processesSort = "cpu";
 let processesLimit = 50;
 let processesSearchTerm = "";
 let processToKill = null;
+let isProcessesTableHovered = false;
+let isProcessesOrderPinned = false;
+let lastRenderedProcessOrder = [];
+let lastProcessMetricsByPid = new Map();
+
+function updateProcessesLivePill() {
+  const pill = document.getElementById("processes-live-pill");
+  const textEl = document.getElementById("processes-live-pill-text");
+  if (!pill || !textEl) return;
+  const paused = (isProcessesTableHovered || isProcessesOrderPinned) && lastRenderedProcessOrder.length > 0;
+  if (isProcessesOrderPinned || paused) {
+    pill.classList.remove("is-live");
+    pill.classList.add("is-paused");
+    setTextIfChanged(
+      textEl,
+      isProcessesOrderPinned ? "ORDER PINNED" : "ORDER PAUSED (HOVER)"
+    );
+  } else {
+    pill.classList.remove("is-paused");
+    pill.classList.add("is-live");
+    setTextIfChanged(textEl, "LIVE");
+  }
+}
 
 async function fetchProcesses() {
   const refreshBtn = document.getElementById("refresh-processes-btn");
@@ -10287,6 +10594,9 @@ function renderProcesses(data) {
 
   const procs = Array.isArray(data.processes) ? data.processes : [];
   if (procs.length === 0) {
+    lastRenderedProcessOrder = [];
+    lastProcessMetricsByPid.clear();
+    updateProcessesLivePill();
     const emptyHtml = `<tr><td colspan="8" class="empty-state">No matching processes found.</td></tr>`;
     if (typeof reconcileKeyedTbody === "function") {
       reconcileKeyedTbody(tbody, emptyHtml);
@@ -10296,7 +10606,64 @@ function renderProcesses(data) {
     return;
   }
 
-  const rowsHtml = procs.map((p) => {
+  const freezeOrder = (isProcessesTableHovered || isProcessesOrderPinned) && lastRenderedProcessOrder.length > 0;
+  let orderedProcs = [];
+  if (freezeOrder) {
+    const byPid = new Map();
+    procs.forEach((p) => {
+      if (p && p.pid !== undefined) {
+        byPid.set(String(p.pid), p);
+      }
+    });
+    lastRenderedProcessOrder.forEach((pidKey) => {
+      if (byPid.has(pidKey)) {
+        orderedProcs.push(byPid.get(pidKey));
+        byPid.delete(pidKey);
+      }
+    });
+    byPid.forEach((p) => orderedProcs.push(p));
+    updateProcessesLivePill();
+  } else {
+    orderedProcs = [...procs];
+    const metricKey = processesSort === "memory" ? "memory_percent" : "cpu_percent";
+    if ((processesSort === "cpu" || processesSort === "memory") && lastRenderedProcessOrder.length > 0) {
+      const prevRank = new Map();
+      lastRenderedProcessOrder.forEach((pidKey, idx) => prevRank.set(String(pidKey), idx));
+      let swapped = true;
+      let passes = 0;
+      while (swapped && passes < orderedProcs.length) {
+        swapped = false;
+        passes += 1;
+        for (let i = 0; i < orderedProcs.length - 1; i++) {
+          const a = orderedProcs[i];
+          const b = orderedProcs[i + 1];
+          const ra = prevRank.get(String(a.pid));
+          const rb = prevRank.get(String(b.pid));
+          if (ra !== undefined && rb !== undefined && rb < ra) {
+            const mA = Number(a[metricKey]) || 0;
+            const mB = Number(b[metricKey]) || 0;
+            if (mA - mB >= 0 && mA - mB < 0.35) {
+              orderedProcs[i] = b;
+              orderedProcs[i + 1] = a;
+              swapped = true;
+            }
+          }
+        }
+      }
+    }
+    lastRenderedProcessOrder = orderedProcs.map((p) => String(p.pid));
+    updateProcessesLivePill();
+  }
+
+  lastProcessMetricsByPid.clear();
+  orderedProcs.forEach((p) => {
+    lastProcessMetricsByPid.set(String(p.pid), {
+      cpu_percent: Number(p.cpu_percent) || 0,
+      memory_percent: Number(p.memory_percent) || 0,
+    });
+  });
+
+  const rowsHtml = orderedProcs.map((p) => {
     const cpuPct = Math.max(0, Math.min(100, Number(p.cpu_percent) || 0));
     const memPct = Math.max(0, Math.min(100, Number(p.memory_percent) || 0));
 
@@ -12046,6 +12413,11 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
             const childUpdateHtml = isContainerUpdateAvailable(c)
               ? `<span class="docker-update-pill">⚡ Update Available</span>`
               : `<span class="docker-uptodate-pill">✅ Up to date</span>`;
+            const childStatsMap = typeof cachedDockerContainerStats !== "undefined" && cachedDockerContainerStats ? cachedDockerContainerStats : {};
+            const childStat = (c && (childStatsMap[c.id] || childStatsMap[c.name])) || (typeof c?.cpu_percent === "number" ? c : null);
+            const childLiveStatsHtml = cIsRunning && childStat
+              ? `<div class="container-live-stats mono-text"><span>CPU ${Number(childStat.cpu_percent || 0).toFixed(1)}%</span><span class="stats-sep">·</span><span>RAM ${escapeHtml(childStat.mem_usage || (typeof formatBytes === "function" ? formatBytes(childStat.mem_usage_bytes || 0) : "0 B"))}</span></div>`
+              : "";
 
             return `<tr>
               <td>
@@ -12054,6 +12426,7 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
                   <strong>${cName}</strong>
                 </div>
                 <div class="text-muted docker-child-status">${cStatusLabel}</div>
+                ${childLiveStatsHtml}
               </td>
               <td><span class="mono-text">${cService}</span></td>
               <td>
@@ -14222,6 +14595,27 @@ function handleCustomizeTemplate(template) {
   });
 }
 
+async function fetchDockerContainerStats() {
+  try {
+    const resp = await apiFetch("/api/docker/stats");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && data.stats && typeof data.stats === "object") {
+      cachedDockerContainerStats = data.stats;
+      if (typeof syncDockerLiveStore === "function") {
+        syncDockerLiveStore({ container_stats: cachedDockerContainerStats });
+      }
+      if (currentViewTab === "containers" && currentDockerSubtab === "containers") {
+        renderDockerContainers(null, null);
+      } else if (currentViewTab === "containers" && currentDockerSubtab === "stacks") {
+        renderDockerStacks(cachedDockerStacks);
+      }
+    }
+  } catch (err) {
+    console.debug("fetchDockerContainerStats error:", err);
+  }
+}
+
 /**
  * Fetch and render Docker Containers.
  */
@@ -14230,6 +14624,7 @@ async function fetchDockerContainers(highlightCid = null) {
   if (!tbody) return;
   if (isFetchingDockerContainers) return;
   isFetchingDockerContainers = true;
+  fetchDockerContainerStats();
 
   try {
     const resp = await apiFetch(`/api/docker/containers?all=true`);
@@ -14305,6 +14700,15 @@ function renderDockerContainers(highlightCid = null, containers = null) {
     syncContainersFilterBarUI();
   }
 
+  const statsMap = typeof cachedDockerContainerStats !== "undefined" && cachedDockerContainerStats ? cachedDockerContainerStats : {};
+  const statsSig = (Array.isArray(cachedDockerContainers) ? cachedDockerContainers : [])
+    .map((c) => {
+      const st = (c && (statsMap[c.id] || statsMap[c.name])) || null;
+      return st ? `${c.id}:${Number(st.cpu_percent || 0).toFixed(1)}:${st.mem_usage || st.mem_usage_bytes || ""}` : "";
+    })
+    .filter(Boolean)
+    .join("|");
+
   const renderKey = JSON.stringify({
     query,
     statusFilter,
@@ -14313,6 +14717,7 @@ function renderDockerContainers(highlightCid = null, containers = null) {
     highlightCid,
     containers: cachedDockerContainers,
     updatesCount: Array.isArray(cachedDockerUpdates) ? cachedDockerUpdates.length : 0,
+    statsSig,
   });
   if (lastContainersRenderKey === renderKey && tbody.children.length > 0) {
     return;
@@ -14364,6 +14769,9 @@ function renderDockerContainers(highlightCid = null, containers = null) {
   }
 
   if (filtered.length === 0) {
+    if (typeof lastRenderedContainerOrder !== "undefined") {
+      lastRenderedContainerOrder = [];
+    }
     const emptyHtml = `<tr><td colspan="6" class="empty-state">${query || effectiveStatusFilter !== "all" || quickFilter !== "all" || stackFilter !== "all" ? "No containers matching current filters." : "No containers found."}</td></tr>`;
     if (typeof reconcileKeyedTbody === "function") {
       reconcileKeyedTbody(tbody, emptyHtml);
@@ -14371,6 +14779,30 @@ function renderDockerContainers(highlightCid = null, containers = null) {
       tbody.innerHTML = emptyHtml;
     }
     return;
+  }
+
+  if (
+    !highlightCid &&
+    typeof isContainersTableHovered !== "undefined" &&
+    isContainersTableHovered &&
+    typeof lastRenderedContainerOrder !== "undefined" &&
+    lastRenderedContainerOrder.length > 0
+  ) {
+    const byId = new Map();
+    filtered.forEach((c) => {
+      if (c && c.id !== undefined) byId.set(String(c.id), c);
+    });
+    const ordered = [];
+    lastRenderedContainerOrder.forEach((idKey) => {
+      if (byId.has(idKey)) {
+        ordered.push(byId.get(idKey));
+        byId.delete(idKey);
+      }
+    });
+    byId.forEach((c) => ordered.push(c));
+    filtered = ordered;
+  } else if (typeof lastRenderedContainerOrder !== "undefined") {
+    lastRenderedContainerOrder = filtered.map((c) => String(c.id));
   }
 
   const rowsHtml = filtered.map((c) => {
@@ -14398,6 +14830,11 @@ function renderDockerContainers(highlightCid = null, containers = null) {
     const safePorts = escapeHtml(c.ports || "-");
     const safeStack = escapeHtml(c.stack_name || c.stack || "-");
     const safeStatus = escapeHtml(c.status || c.state || "unknown");
+    const liveStat = (c && (statsMap[c.id] || statsMap[c.name])) || (typeof c?.cpu_percent === "number" ? c : null);
+    const liveStatsHtml =
+      isRunning && liveStat
+        ? `<div class="container-live-stats mono-text"><span>CPU ${Number(liveStat.cpu_percent || 0).toFixed(1)}%</span><span class="stats-sep">·</span><span>RAM ${escapeHtml(liveStat.mem_usage || (typeof formatBytes === "function" ? formatBytes(liveStat.mem_usage_bytes || 0) : "0 B"))}</span></div>`
+        : "";
     const updateBadgeHtml = hasUpdate
       ? ` <span class="docker-update-pill" title="Newer image digest available">⚡ Update Available</span>`
       : "";
@@ -14456,6 +14893,7 @@ function renderDockerContainers(highlightCid = null, containers = null) {
           <span class="status-dot"></span>
           ${safeStatus}
         </span>
+        ${liveStatsHtml}
       </td>
       <td title="${safePorts}"><span class="mono-text">${safePorts}</span></td>
       <td>${safeStack !== "-" ? `<span class="kind-badge kind-weekly">${safeStack}</span>` : "-"}</td>
@@ -22178,19 +22616,49 @@ function initDashboard() {
     .getElementById("refresh-processes-btn")
     ?.addEventListener("click", fetchProcesses);
 
+  const procTbodyEl = document.getElementById("processes-table-body");
+  procTbodyEl?.addEventListener("mouseenter", () => {
+    isProcessesTableHovered = true;
+    updateProcessesLivePill();
+  });
+  procTbodyEl?.addEventListener("mouseleave", () => {
+    isProcessesTableHovered = false;
+    updateProcessesLivePill();
+  });
+
+  document.getElementById("processes-live-pill")?.addEventListener("click", () => {
+    isProcessesOrderPinned = !isProcessesOrderPinned;
+    updateProcessesLivePill();
+    if (!isProcessesOrderPinned && cachedProcessesData) {
+      renderProcesses(cachedProcessesData);
+    }
+  });
+
+  const dockerContainersTbodyEl = document.getElementById("docker-containers-tbody");
+  dockerContainersTbodyEl?.addEventListener("mouseenter", () => {
+    isContainersTableHovered = true;
+  });
+  dockerContainersTbodyEl?.addEventListener("mouseleave", () => {
+    isContainersTableHovered = false;
+  });
+
   let procSearchDebounce = null;
   document
     .getElementById("processes-search-input")
     ?.addEventListener("input", (e) => {
       processesSearchTerm = e.target.value;
       clearTimeout(procSearchDebounce);
-      procSearchDebounce = setTimeout(() => fetchProcesses(), 250);
+      procSearchDebounce = setTimeout(() => {
+        if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+        fetchProcesses();
+      }, 250);
     });
 
   document
     .getElementById("processes-sort-select")
     ?.addEventListener("change", (e) => {
       processesSort = e.target.value;
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchProcesses();
     });
 
@@ -22198,6 +22666,7 @@ function initDashboard() {
     .getElementById("processes-limit-select")
     ?.addEventListener("change", (e) => {
       processesLimit = parseInt(e.target.value, 10) || 50;
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchProcesses();
     });
 

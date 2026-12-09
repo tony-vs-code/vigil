@@ -147,3 +147,4 @@ We are actively expanding Vigil with the following upcoming capabilities:
 * **Maintenance Windows & Alert Silencing**: Scheduled mute rules and one-click snooze controls to suppress expected alerts during planned host reboots or upgrades.
 * **Two-Factor Authentication (TOTP / Passkeys) & OIDC Federation**: Hardware passkey/WebAuthn support, TOTP authenticator apps, and OpenID Connect SSO integration.
 * **Multi-Host Fleet Switcher**: Connect and monitor multiple Vigil nodes from a unified fleet overview and instant host switcher.
+* **Zero-Touch GitHub Actions Release Automation**: Offload semantic version bumping (`pyproject.toml` / `uv.lock`), `CHANGELOG.md` and `RELEASE_NOTES.md` generation, Git tagging, and `.deb`/wheel/sdist release publishing entirely to GitHub Actions upon PR merge to `main`, so `release-manager` only manages branch lifecycle and PR merging.

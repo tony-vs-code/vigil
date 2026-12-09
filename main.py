@@ -6988,6 +6988,7 @@ class DockerManager:
         self._cache: dict[str, tuple[float, Any]] = {}
         self._updates_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._updates_cache_ttl = updates_cache_ttl
+        self._live_stats_cache: dict[str, Any] = {"ts": 0.0, "data": {}}
         self._cache_lock = threading.Lock()
 
     def _socket_request(
@@ -7025,6 +7026,7 @@ class DockerManager:
         with self._cache_lock:
             self._cache.clear()
             self._updates_cache = None
+            self._live_stats_cache = {"ts": 0.0, "data": {}}
 
     def _get_cached(self, key: str, bypass_cache: bool = False) -> Any:
         if bypass_cache:
@@ -9498,6 +9500,71 @@ class DockerManager:
         except Exception as exc:
             logging.debug(f"Failed to fetch container stats for {cid}: {exc}")
             return {}
+
+    @staticmethod
+    def _parse_stat_percent(raw_val: Any) -> float:
+        """Parse a Docker stats percentage string like '2.45%' into a float."""
+        if raw_val is None:
+            return 0.0
+        if isinstance(raw_val, (int, float)):
+            return float(raw_val)
+        s = str(raw_val).strip().rstrip("%").strip()
+        if not s or s in ("--", "N/A", "nan", "NaN"):
+            return 0.0
+        try:
+            return float(s)
+        except (ValueError, TypeError):
+            return 0.0
+
+    def get_live_stats_map(self, ttl: float = 2.0) -> dict[str, dict[str, Any]]:
+        """Fetch and TTL-cache live per-container CPU/memory/net stats keyed by short ID and name."""
+        now = time.time()
+        with self._cache_lock:
+            ts = float(self._live_stats_cache.get("ts", 0.0) or 0.0)
+            if (now - ts) < ttl:
+                return copy.deepcopy(self._live_stats_cache.get("data") or {})
+
+        if not self.is_running():
+            return {}
+
+        try:
+            raw = self._run_docker(
+                ["stats", "--no-stream", "--format", "{{json .}}"],
+                timeout=3,
+            )
+        except Exception:
+            return {}
+
+        stats_map: dict[str, dict[str, Any]] = {}
+        for item in self._parse_json_lines(raw):
+            cid = str(item.get("ID") or item.get("Container") or "").strip()[:12]
+            cname = str(item.get("Name") or "").strip().lstrip("/")
+            if not cid and not cname:
+                continue
+            mem_full = str(item.get("MemUsage") or "").strip()
+            mem_used = (
+                mem_full.split("/", 1)[0].strip() if "/" in mem_full else mem_full
+            )
+            entry = {
+                "id": cid,
+                "name": cname,
+                "cpu_percent": round(self._parse_stat_percent(item.get("CPUPerc")), 2),
+                "mem_percent": round(self._parse_stat_percent(item.get("MemPerc")), 2),
+                "mem_usage": mem_used,
+                "mem_usage_full": mem_full,
+                "net_io": str(item.get("NetIO") or "").strip(),
+            }
+            if cid:
+                stats_map[cid] = dict(entry)
+            if cname:
+                stats_map[cname] = dict(entry)
+
+        with self._cache_lock:
+            self._live_stats_cache = {
+                "ts": time.time(),
+                "data": copy.deepcopy(stats_map),
+            }
+        return stats_map
 
     def remove_network(self, network_id: str) -> dict[str, Any]:
         clean_id = network_id.strip()
@@ -13374,6 +13441,16 @@ class PackageManager:
 package_manager = PackageManager()
 
 
+_PROCESS_CPU_DELTA_CACHE: dict[int, tuple[float, float, float, float]] = {}
+_PROCESS_CPU_LOCK = threading.Lock()
+
+
+def reset_process_cpu_cache() -> None:
+    """Clear persistent per-PID CPU delta cache for deterministic testing."""
+    with _PROCESS_CPU_LOCK:
+        _PROCESS_CPU_DELTA_CACHE.clear()
+
+
 def get_process_list(
     sort: str = "cpu",
     limit: int = 50,
@@ -13390,32 +13467,90 @@ def get_process_list(
     processes: list[dict[str, Any]] = []
     running_count = 0
     sleeping_count = 0
+    now_mono = time.monotonic()
+    seen_pids: set[int] = set()
 
-    attrs = ["pid", "name", "username", "cpu_percent", "memory_percent", "status", "num_threads", "create_time"]
+    attrs = [
+        "pid",
+        "name",
+        "username",
+        "cpu_percent",
+        "cpu_times",
+        "memory_percent",
+        "status",
+        "num_threads",
+        "create_time",
+    ]
     for p in psutil.process_iter(attrs):
         try:
             info = p.info
             if not info or info.get("pid") is None:
                 continue
+            pid = int(info["pid"])
+            seen_pids.add(pid)
+            create_time = float(info.get("create_time") or 0.0)
+
             status_val = str(info.get("status") or "")
             if status_val == psutil.STATUS_RUNNING or status_val == "running":
                 running_count += 1
             elif status_val == psutil.STATUS_SLEEPING or status_val == "sleeping":
                 sleeping_count += 1
 
+            ct = info.get("cpu_times")
+            has_ct = False
+            user_t = 0.0
+            sys_t = 0.0
+            if ct is not None:
+                if isinstance(ct, dict) and "user" in ct and "system" in ct:
+                    user_t = float(ct.get("user") or 0.0)
+                    sys_t = float(ct.get("system") or 0.0)
+                    has_ct = True
+                elif hasattr(ct, "user") and hasattr(ct, "system"):
+                    user_t = float(getattr(ct, "user") or 0.0)
+                    sys_t = float(getattr(ct, "system") or 0.0)
+                    has_ct = True
+
+            if has_ct:
+                total_cpu = user_t + sys_t
+                with _PROCESS_CPU_LOCK:
+                    prev = _PROCESS_CPU_DELTA_CACHE.get(pid)
+                    if (
+                        prev is not None
+                        and abs(prev[0] - create_time) < 1.0
+                        and 0.02 <= (now_mono - prev[2]) <= 30.0
+                    ):
+                        dt = now_mono - prev[2]
+                        raw_pct = max(0.0, (total_cpu - prev[1]) / dt * 100.0)
+                        smoothed_pct = 0.65 * raw_pct + 0.35 * prev[3]
+                    else:
+                        smoothed_pct = max(0.0, float(info.get("cpu_percent") or 0.0))
+                    _PROCESS_CPU_DELTA_CACHE[pid] = (
+                        create_time,
+                        total_cpu,
+                        now_mono,
+                        smoothed_pct,
+                    )
+                cpu_val = round(smoothed_pct, 2)
+            else:
+                cpu_val = round(float(info.get("cpu_percent") or 0.0), 2)
+
             proc_data = {
-                "pid": int(info["pid"]),
+                "pid": pid,
                 "name": str(info.get("name") or "unknown"),
                 "username": str(info.get("username") or ""),
-                "cpu_percent": round(float(info.get("cpu_percent") or 0.0), 2),
+                "cpu_percent": cpu_val,
                 "memory_percent": round(float(info.get("memory_percent") or 0.0), 2),
                 "status": status_val,
                 "num_threads": int(info.get("num_threads") or 1),
-                "create_time": float(info.get("create_time") or 0.0),
+                "create_time": create_time,
             }
             processes.append(proc_data)
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
+
+    with _PROCESS_CPU_LOCK:
+        for stale_pid in [k for k in _PROCESS_CPU_DELTA_CACHE if k not in seen_pids]:
+            _PROCESS_CPU_DELTA_CACHE.pop(stale_pid, None)
 
     total_processes = len(processes)
     top_cpu = max(processes, key=lambda p: p["cpu_percent"])["name"] if processes else None
@@ -15046,19 +15181,25 @@ def get_system_metrics_data() -> dict[str, Any]:
 
 _last_ewma_cpu_percent: Optional[float] = None
 _last_ewma_cpu_cores: Optional[list[float]] = None
+_last_live_io_sample: Optional[dict[str, float]] = None
 _LIVE_TELEMETRY_EWMA_ALPHA: float = 0.5
 
 
-def reset_live_telemetry_ewma() -> None:
-    """Reset EWMA filter state for live telemetry CPU metrics."""
-    global _last_ewma_cpu_percent, _last_ewma_cpu_cores
+def reset_live_telemetry_smoothing() -> None:
+    """Reset EWMA filter and I/O delta state for live telemetry metrics."""
+    global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample
     _last_ewma_cpu_percent = None
     _last_ewma_cpu_cores = None
+    _last_live_io_sample = None
+
+
+reset_live_telemetry_ewma = reset_live_telemetry_smoothing
 
 
 def get_live_telemetry_tick() -> dict[str, Any]:
     """Collect non-blocking real-time metrics (<2ms) for steady live telemetry streaming with EWMA smoothing."""
-    global _last_ewma_cpu_percent, _last_ewma_cpu_cores
+    global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample
+    now_mono = time.monotonic()
     cpu_err = False
     try:
         raw_cpu_percent = float(psutil.cpu_percent(interval=None) or 0.0)
@@ -15124,6 +15265,83 @@ def get_live_telemetry_tick() -> dict[str, Any]:
         for c in smoothed_cores
     ]
 
+    rx_bytes = 0
+    tx_bytes = 0
+    try:
+        per_nic = psutil.net_io_counters(pernic=True) or {}
+        if isinstance(per_nic, dict) and per_nic:
+            excluded_prefixes = ("veth", "docker", "br-", "virbr")
+            selected = [
+                counters
+                for nic, counters in per_nic.items()
+                if nic != "lo" and not str(nic).startswith(excluded_prefixes)
+            ]
+            if not selected:
+                selected = [
+                    counters for nic, counters in per_nic.items() if nic != "lo"
+                ]
+            if selected:
+                rx_bytes = sum(int(getattr(c, "bytes_recv", 0) or 0) for c in selected)
+                tx_bytes = sum(int(getattr(c, "bytes_sent", 0) or 0) for c in selected)
+            else:
+                agg = psutil.net_io_counters()
+                if agg is not None:
+                    rx_bytes = int(getattr(agg, "bytes_recv", 0) or 0)
+                    tx_bytes = int(getattr(agg, "bytes_sent", 0) or 0)
+        else:
+            agg = psutil.net_io_counters()
+            if agg is not None:
+                rx_bytes = int(getattr(agg, "bytes_recv", 0) or 0)
+                tx_bytes = int(getattr(agg, "bytes_sent", 0) or 0)
+    except Exception:
+        rx_bytes = 0
+        tx_bytes = 0
+
+    read_bytes = 0
+    write_bytes = 0
+    try:
+        disk_io = psutil.disk_io_counters()
+        if disk_io is not None:
+            read_bytes = int(getattr(disk_io, "read_bytes", 0) or 0)
+            write_bytes = int(getattr(disk_io, "write_bytes", 0) or 0)
+    except Exception:
+        read_bytes = 0
+        write_bytes = 0
+
+    rx_rate = 0.0
+    tx_rate = 0.0
+    r_rate = 0.0
+    w_rate = 0.0
+    prev_io = _last_live_io_sample
+    if prev_io is not None:
+        dt = now_mono - float(prev_io.get("ts", 0.0))
+        if 0.02 <= dt <= 30.0:
+            io_alpha = 0.6
+            if rx_bytes >= prev_io.get("rx_bytes", 0.0):
+                inst_rx = (rx_bytes - prev_io["rx_bytes"]) / dt
+                rx_rate = io_alpha * inst_rx + (1.0 - io_alpha) * float(prev_io.get("rx_rate_bps", 0.0))
+            if tx_bytes >= prev_io.get("tx_bytes", 0.0):
+                inst_tx = (tx_bytes - prev_io["tx_bytes"]) / dt
+                tx_rate = io_alpha * inst_tx + (1.0 - io_alpha) * float(prev_io.get("tx_rate_bps", 0.0))
+            if read_bytes >= prev_io.get("read_bytes", 0.0):
+                inst_r = (read_bytes - prev_io["read_bytes"]) / dt
+                r_rate = io_alpha * inst_r + (1.0 - io_alpha) * float(prev_io.get("read_rate_bps", 0.0))
+            if write_bytes >= prev_io.get("write_bytes", 0.0):
+                inst_w = (write_bytes - prev_io["write_bytes"]) / dt
+                w_rate = io_alpha * inst_w + (1.0 - io_alpha) * float(prev_io.get("write_rate_bps", 0.0))
+
+    _last_live_io_sample = {
+        "ts": now_mono,
+        "rx_bytes": float(rx_bytes),
+        "tx_bytes": float(tx_bytes),
+        "read_bytes": float(read_bytes),
+        "write_bytes": float(write_bytes),
+        "rx_rate_bps": float(rx_rate),
+        "tx_rate_bps": float(tx_rate),
+        "read_rate_bps": float(r_rate),
+        "write_rate_bps": float(w_rate),
+    }
+
     tick = {
         "cpu": {
             "percent": round(max(0.0, min(100.0, float(smoothed_cpu_percent))), 1),
@@ -15138,6 +15356,18 @@ def get_live_telemetry_tick() -> dict[str, Any]:
             "cached": int(getattr(vm, "cached", 0) or 0) if vm else 0,
         },
         "load_avg": [round(float(x), 2) for x in load_avg],
+        "network": {
+            "rx_bytes": int(rx_bytes),
+            "tx_bytes": int(tx_bytes),
+            "rx_rate_bps": round(rx_rate, 1),
+            "tx_rate_bps": round(tx_rate, 1),
+        },
+        "disk_io": {
+            "read_bytes": int(read_bytes),
+            "write_bytes": int(write_bytes),
+            "read_rate_bps": round(r_rate, 1),
+            "write_rate_bps": round(w_rate, 1),
+        },
         "timestamp": time.time(),
     }
     if "live_state_hub" in globals() and globals()["live_state_hub"] is not None:

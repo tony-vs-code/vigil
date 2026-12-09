@@ -2,6 +2,18 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.9.0] - 2026-12-08
+### Added
+- **Persistent Per-PID CPU Delta Engine & Sub-Second SSE Cadence (`main.py`, `api.py`)**: Added monotonic `cpu_times` delta + `0.65 / 0.35` EWMA smoothing with `create_time` PID-reuse checks and exited-PID cache pruning in `get_process_list` (`reset_process_cpu_cache`), sub-second `live_sse_views_worker` cadence (`0.5s` High / `1.0s` Normal / `2.0s` Low), and `proc_sort`/`proc_limit`/`proc_q` sync via `POST /api/stream/subscribe`.
+- **Live Network RX/TX & Disk I/O Byte-Rate Deltas (`main.py`, `static/app.js`)**: Extended `get_live_telemetry_tick` (`reset_live_telemetry_smoothing`) with EWMA-smoothed `network` (`rx_rate_bps`, `tx_rate_bps`) and `disk_io` (`read_rate_bps`, `write_rate_bps`) byte-rate deltas, patching `#host-network-rx`, `#host-network-tx`, and `#uptime-load-badge` live without mutating `#last-updated`.
+- **Speed-Matched Meter Gliding & Continuous Rolling Oscilloscope (`static/app.js`, `static/styles.css`)**: Added `html.live-stream-fluid` `--live-tick-ms` CSS transition synchronization and a ~30 FPS throttled `requestAnimationFrame` sub-pixel canvas glide loop (`drawCpuCoreGraph` + `startOscilloscopeGlideLoop`).
+- **`htop`-Style Process Explorer Stability (`static/index.html`, `static/app.js`, `static/styles.css`)**: Added fixed `#processes-table` column geometry with `tabular-nums`, `0.35%` CPU sort hysteresis, hover-freeze and `#processes-live-pill` row-order pinning while metrics stay live, and FLIP `translateY` row-reorder micro-animations in `reconcileKeyedTbody`.
+- **`ctop`-Style Live Per-Container CPU% & Memory Telemetry (`main.py`, `api.py`, `static/app.js`, `static/styles.css`)**: Added TTL-cached `DockerManager.get_live_stats_map`, `GET /api/docker/stats`, `docker_full` SSE `container_stats`, and `.container-live-stats` badges inside the 6-column Containers table and Stack child rows.
+- **Roadmap Addition (`README.md`)**: Documented Zero-Touch GitHub Actions Release Automation on the upcoming roadmap.
+
+### Fixed
+- **QA Quality Gate (`tests/test_ui_live_rendering.py`, `tests/test_sse_stream.py`, `test_main.py`)**: Verified with `608` passing tests, `8` passing subtests, `0` failures, `0` contract errors (`78` API routes / `820` DOM IDs aligned), `0` duplicate HTML IDs, and `PublicRepoHygieneTests` clean.
+
 ## [1.8.0] - 2026-12-08
 ### Added
 - **Single-Stream SSE Live View Multiplexing (`api.py`, `static/app.js`)**: Added `POST /api/stream/subscribe` (`client_id`, `view`, `subtab`, `container_id`, `clear_logs`) and hash-diffed `live_sse_views_worker` over `/api/events` so all active dashboard views and container logs receive live `module_update` and `container_logs` payloads over a single SSE stream without duplicate WebSocket/SSE connections or login request storms.

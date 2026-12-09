@@ -2188,6 +2188,81 @@ class TestSSEViewSubscriptionsAndReconciliation(unittest.TestCase):
 
         asyncio.run(_test())
 
+    def test_live_sse_views_worker_subsecond_high_speed_cadence_and_proc_query_forwarding(self):
+        proc_tick1 = {
+            "processes": [{"pid": 11, "name": "uvicorn", "cpu_percent": 15.0, "memory_percent": 3.0}],
+            "summary": {"total_processes": 1, "running_count": 1, "sleeping_count": 0},
+        }
+        proc_tick2 = {
+            "processes": [{"pid": 11, "name": "uvicorn", "cpu_percent": 25.0, "memory_percent": 3.0}],
+            "summary": {"total_processes": 1, "running_count": 1, "sleeping_count": 0},
+        }
+
+        with patch.object(main, "get_process_list", return_value=proc_tick1):
+            sub_resp = asgi_post(
+                api.app,
+                "/api/stream/subscribe",
+                json_body={
+                    "client_id": "fast-proc-client",
+                    "view": "processes",
+                    "proc_sort": "memory",
+                    "proc_limit": 25,
+                    "proc_q": "uvicorn",
+                },
+                cookies=self.auth_cookies,
+            )
+        self.assertEqual(sub_resp.status_code, 200)
+
+        async def _test():
+            api.reset_telemetry_stream_interval()
+            api.set_telemetry_stream_interval(0.5)
+            q = api.sse_manager.subscribe()
+            sleep_calls = []
+
+            async def fake_sleep(delay):
+                sleep_calls.append(delay)
+                if len(sleep_calls) >= 4:
+                    raise asyncio.CancelledError
+
+            try:
+                with (
+                    patch.object(
+                        main,
+                        "get_refresh_intervals",
+                        return_value={"system": 0, "raid": 0, "notifications": 0, "docker": 0},
+                    ),
+                    patch.object(
+                        main,
+                        "get_process_list",
+                        side_effect=[proc_tick1, proc_tick1, proc_tick2],
+                    ) as mock_proc,
+                    patch("asyncio.sleep", side_effect=fake_sleep),
+                ):
+                    await api.live_sse_views_worker()
+
+                self.assertGreaterEqual(len(sleep_calls), 3)
+                self.assertEqual(sleep_calls[:3], [0.5, 0.5, 0.5])
+
+                # Forwarded proc_sort / proc_limit / proc_q to get_process_list on every 0.5s tick
+                self.assertEqual(mock_proc.call_count, 3)
+                for call in mock_proc.call_args_list:
+                    self.assertEqual(call.kwargs, {"sort": "memory", "limit": 25, "q": "uvicorn"})
+
+                # Tick 1 emits proc_tick1; Tick 2 suppresses identical proc_tick1; Tick 3 emits proc_tick2
+                emitted = []
+                while not q.empty():
+                    emitted.append(q.get_nowait())
+                self.assertEqual(len(emitted), 2)
+                self.assertEqual(emitted[0][0], "module_update")
+                self.assertEqual(emitted[0][1]["processes"]["processes"][0]["cpu_percent"], 15.0)
+                self.assertEqual(emitted[1][0], "module_update")
+                self.assertEqual(emitted[1][1]["processes"]["processes"][0]["cpu_percent"], 25.0)
+            finally:
+                api.sse_manager.unsubscribe(q)
+                api.reset_telemetry_stream_interval()
+
+        asyncio.run(_test())
+
     # -------------------------------------------------------------------------
     # Frontend Node VM: Auth Transport Selection, All-Module SSE Rendering,
     #                   and Keyed DOM Reconciliation Identity & Listener Safety
