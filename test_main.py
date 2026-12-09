@@ -16525,5 +16525,331 @@ class TestFluidLiveTelemetryBackend(unittest.TestCase):
             mock_proc.assert_called_once_with(sort="memory", limit=25, q="python")
 
 
+class TestGpuTelemetryBackend(unittest.TestCase):
+    """Tests for multi-vendor GPU discovery, caching/EWMA, REST /api/gpu, and SQLite GPU telemetry history."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "gpu_test.sqlite3"
+        self.db_patcher = patch.object(main, "RAID_STATE_DB", self.db_path)
+        self.db_patcher.start()
+        main.init_state_db()
+        main.create_user("gpuuser", "gpupass123", email="gpu@test.local")
+        self.token = main.create_session("gpuuser")
+        self.cookies = {"session_token": self.token}
+        main.reset_live_telemetry_smoothing()
+
+    def tearDown(self):
+        main.reset_live_telemetry_smoothing()
+        self.db_patcher.stop()
+        self.temp_dir.cleanup()
+
+    def test_nvidia_smi_parsing_ewma_and_cache_ttl(self):
+        empty_drm = Path(self.temp_dir.name) / "empty_drm"
+        empty_drm.mkdir()
+        csv_t1 = "0, NVIDIA GeForce RTX 4090, 40, [N/A], 4096, 24576, 58, 180.5, 450.0, [Not Supported], 2520\n"
+        csv_t2 = "0, NVIDIA GeForce RTX 4090, 80, 25, 6144, 24576, 63, 240.0, 450.0, 55, 2600\n"
+
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", empty_drm),
+            patch.object(main, "_find_nvidia_smi_binary", return_value="/usr/bin/nvidia-smi"),
+            patch("shutil.which", return_value=None),
+            patch("subprocess.run", side_effect=[
+                MagicMock(returncode=0, stdout=csv_t1),
+                MagicMock(returncode=0, stdout=csv_t2),
+            ]) as mock_run,
+        ):
+            m1 = main.get_gpu_metrics()
+            # Within 0.45s TTL -> cached result, no second subprocess call
+            m_cached = main.get_gpu_metrics()
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertTrue(m1["available"])
+            self.assertEqual(m1["count"], 1)
+            self.assertEqual(m1["primary_vendor"], "NVIDIA")
+            self.assertEqual(m1["primary_name"], "NVIDIA GeForce RTX 4090")
+            self.assertEqual(m1["percent"], 40.0)
+            self.assertEqual(m1["gpus"][0]["memory_used_bytes"], 4096 * 1024 * 1024)
+            self.assertEqual(m1["gpus"][0]["memory_total_bytes"], 24576 * 1024 * 1024)
+            # memory_percent computed from used/total since utilization.memory was [N/A]
+            self.assertEqual(m1["gpus"][0]["memory_percent"], 16.7)
+            self.assertIsNone(m1["gpus"][0]["fan_percent"])
+            self.assertEqual(m_cached, m1)
+
+            # force_refresh=True bypasses TTL and applies EWMA (0.55*80 + 0.45*40 = 62.0)
+            m2 = main.get_gpu_metrics(force_refresh=True)
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(m2["percent"], 62.0)
+            self.assertEqual(m2["gpus"][0]["temp_c"], 63.0)
+            self.assertEqual(m2["gpus"][0]["fan_percent"], 55.0)
+            self.assertEqual(m2["clock_mhz"], 2600.0)
+
+        # Multi-GPU + WSL2 [N/A] power/fan fields
+        main.reset_gpu_metrics_cache()
+        main.reset_live_telemetry_smoothing()
+        csv_multi = (
+            "0, NVIDIA GeForce RTX 4090, 60, [N/A], 8192, 24576, 61, [N/A], [N/A], [N/A], 2400\n"
+            "1, NVIDIA GeForce RTX 3060, 20, [N/A], 2048, 12288, 49, [N/A], [N/A], [N/A], 1700\n"
+        )
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", empty_drm),
+            patch.object(main, "_find_nvidia_smi_binary", return_value="/usr/bin/nvidia-smi"),
+            patch("shutil.which", return_value=None),
+            patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=csv_multi)),
+        ):
+            multi = main.get_gpu_metrics(force_refresh=True)
+        self.assertTrue(multi["available"])
+        self.assertEqual(multi["count"], 2)
+        self.assertEqual(multi["percent"], 40.0)
+        self.assertIsNone(multi["gpus"][0]["power_watts"])
+        self.assertIsNone(multi["gpus"][0]["power_limit_watts"])
+        self.assertIsNone(multi["gpus"][0]["fan_percent"])
+        self.assertEqual(multi["memory_used_bytes"], (8192 + 2048) * 1024 * 1024)
+        self.assertEqual(multi["memory_total_bytes"], (24576 + 12288) * 1024 * 1024)
+
+    def test_amd_sysfs_and_gtt_fallback_and_rocm_smi_fallback(self):
+        drm_root = Path(self.temp_dir.name) / "drm_amd"
+        card0_dev = drm_root / "card0" / "device"
+        hwmon0 = card0_dev / "hwmon" / "hwmon0"
+        hwmon0.mkdir(parents=True)
+        (card0_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+        (card0_dev / "gpu_busy_percent").write_text("74\n", encoding="utf-8")
+        (card0_dev / "mem_info_vram_used").write_text("0\n", encoding="utf-8")
+        (card0_dev / "mem_info_vram_total").write_text("0\n", encoding="utf-8")
+        (card0_dev / "mem_info_gtt_used").write_text(str(1024 * 1024 * 512), encoding="utf-8")
+        (card0_dev / "mem_info_gtt_total").write_text(str(1024 * 1024 * 2048), encoding="utf-8")
+        (card0_dev / "pp_dpm_sclk").write_text("0: 500Mhz \n1: 1950Mhz *\n", encoding="utf-8")
+        (card0_dev / "product_name").write_text("AMD Radeon RX 7800 XT\n", encoding="utf-8")
+        (hwmon0 / "temp1_input").write_text("64500\n", encoding="utf-8")
+        (hwmon0 / "power1_average").write_text("145200000\n", encoding="utf-8")
+        (hwmon0 / "power1_cap").write_text("263000000\n", encoding="utf-8")
+
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", drm_root),
+            patch.object(main, "_find_nvidia_smi_binary", return_value=None),
+            patch("shutil.which", return_value=None),
+            patch("subprocess.run") as mock_subproc,
+        ):
+            res = main.get_gpu_metrics(force_refresh=True)
+            mock_subproc.assert_not_called()
+
+        self.assertTrue(res["available"])
+        self.assertEqual(res["primary_vendor"], "AMD")
+        self.assertEqual(res["primary_name"], "AMD Radeon RX 7800 XT")
+        self.assertEqual(res["percent"], 74.0)
+        self.assertEqual(res["memory_percent"], 25.0)
+        self.assertEqual(res["temp_c"], 64.5)
+        self.assertEqual(res["power_watts"], 145.2)
+        self.assertEqual(res["power_limit_watts"], 263.0)
+        self.assertEqual(res["clock_mhz"], 1950.0)
+
+        # AMD sysfs with dedicated VRAM (mem_info_vram_used/total) also uses zero subprocesses
+        (card0_dev / "mem_info_vram_used").write_text(str(1024 * 1024 * 4096), encoding="utf-8")
+        (card0_dev / "mem_info_vram_total").write_text(str(1024 * 1024 * 16384), encoding="utf-8")
+        main.reset_gpu_metrics_cache()
+        main.reset_live_telemetry_smoothing()
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", drm_root),
+            patch.object(main, "_find_nvidia_smi_binary", return_value=None),
+            patch("shutil.which", return_value=None),
+            patch("subprocess.run") as mock_subproc_vram,
+        ):
+            vram_res = main.get_gpu_metrics(force_refresh=True)
+            mock_subproc_vram.assert_not_called()
+        self.assertEqual(vram_res["memory_used_bytes"], 1024 * 1024 * 4096)
+        self.assertEqual(vram_res["memory_total_bytes"], 1024 * 1024 * 16384)
+        self.assertEqual(vram_res["memory_percent"], 25.0)
+
+        # Test rocm-smi fallback when no sysfs amdgpu card exists
+        empty_drm = Path(self.temp_dir.name) / "drm_empty_rocm"
+        empty_drm.mkdir()
+        rocm_json = json.dumps({
+            "card0": {
+                "Card series": "AMD Instinct MI210",
+                "GPU use (%)": "55",
+                "VRAM Total Used Memory (B)": "2147483648",
+                "VRAM Total Memory (B)": "8589934592",
+                "Temperature (Sensor edge) (C)": "51.0",
+                "Average Graphics Package Power (W)": "112.5",
+            }
+        })
+        main.reset_gpu_metrics_cache()
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", empty_drm),
+            patch.object(main, "_find_nvidia_smi_binary", return_value=None),
+            patch("shutil.which", side_effect=lambda name: "/usr/bin/rocm-smi" if name == "rocm-smi" else None),
+            patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=rocm_json)),
+        ):
+            rocm_res = main.get_gpu_metrics(force_refresh=True)
+        self.assertTrue(rocm_res["available"])
+        self.assertEqual(rocm_res["gpus"][0]["source"], "rocm-smi")
+        self.assertEqual(rocm_res["percent"], 55.0)
+        self.assertEqual(rocm_res["memory_percent"], 25.0)
+
+    def test_intel_sysfs_and_bmc_exclusion(self):
+        drm_root = Path(self.temp_dir.name) / "drm_intel"
+        # card0 is ASPEED BMC -> must be ignored
+        bmc_dev = drm_root / "card0" / "device"
+        bmc_dev.mkdir(parents=True)
+        (bmc_dev / "vendor").write_text("0x1a03\n", encoding="utf-8")
+
+        # card1 is Intel Iris/Arc with gt_cur_freq_mhz
+        intel_card = drm_root / "card1"
+        intel_dev = intel_card / "device"
+        hwmon = intel_dev / "hwmon" / "hwmon1"
+        hwmon.mkdir(parents=True)
+        (intel_dev / "vendor").write_text("0x8086\n", encoding="utf-8")
+        (intel_card / "gt_min_freq_mhz").write_text("300\n", encoding="utf-8")
+        (intel_card / "gt_max_freq_mhz").write_text("1300\n", encoding="utf-8")
+        (intel_card / "gt_cur_freq_mhz").write_text("800\n", encoding="utf-8")
+        (hwmon / "temp1_input").write_text("52000\n", encoding="utf-8")
+
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", drm_root),
+            patch.object(main, "_find_nvidia_smi_binary", return_value=None),
+            patch("shutil.which", return_value=None),
+        ):
+            res = main.get_gpu_metrics(force_refresh=True)
+
+        self.assertTrue(res["available"])
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["primary_vendor"], "Intel")
+        # (800 - 300) / (1300 - 300) * 100 = 50.0%
+        self.assertEqual(res["percent"], 50.0)
+        self.assertEqual(res["clock_mhz"], 800.0)
+        self.assertEqual(res["temp_c"], 52.0)
+
+        # Headless server with only excluded BMC/virtual vendors returns available=False & caches 30s
+        headless_drm = Path(self.temp_dir.name) / "drm_headless"
+        for idx, vid in enumerate(("0x1a03", "0x102b", "0x1af4", "0x1414", "0x1234")):
+            d = headless_drm / f"card{idx}" / "device"
+            d.mkdir(parents=True)
+            (d / "vendor").write_text(f"{vid}\n", encoding="utf-8")
+        main.reset_gpu_metrics_cache()
+        with (
+            patch.object(main, "_DRM_SYSFS_ROOT", headless_drm),
+            patch.object(main, "_find_nvidia_smi_binary", return_value=None),
+            patch("shutil.which", return_value=None),
+        ):
+            headless_res = main.get_gpu_metrics(force_refresh=True)
+            self.assertFalse(headless_res["available"])
+            self.assertEqual(headless_res["count"], 0)
+            self.assertEqual(headless_res["gpus"], [])
+
+            # Negative cache should persist across calls within 30s even if _find_nvidia_smi_binary changes
+            with patch.object(main, "_find_nvidia_smi_binary") as mock_find:
+                cached_neg = main.get_gpu_metrics()
+                self.assertFalse(cached_neg["available"])
+                mock_find.assert_not_called()
+
+    def test_gpu_wired_into_live_tick_system_metrics_api_and_sqlite_history(self):
+        fake_gpu = {
+            "available": True,
+            "count": 1,
+            "percent": 64.5,
+            "gpus": [{"id": "nvidia_0", "index": 0, "name": "RTX 4070", "vendor": "NVIDIA", "utilization_percent": 64.5}],
+            "memory_used_bytes": 4000,
+            "memory_total_bytes": 8000,
+            "memory_percent": 50.0,
+            "temp_c": 61.2,
+            "power_watts": 120.0,
+            "power_limit_watts": 200.0,
+            "clock_mhz": 2400.0,
+            "primary_name": "RTX 4070",
+            "primary_vendor": "NVIDIA",
+        }
+        with patch.object(main, "get_gpu_metrics", return_value=fake_gpu):
+            tick = main.get_live_telemetry_tick()
+            self.assertEqual(tick["gpu"], fake_gpu)
+
+            with (
+                patch.object(main, "get_storage_metrics", return_value=[]),
+                patch.object(main, "get_services_summary", return_value={}),
+                patch.object(main, "get_network_metrics", return_value={}),
+                patch.object(main, "get_all_disks_smart_metrics", return_value=[]),
+                patch.object(main, "get_hardware_thermal_metrics", return_value={}),
+            ):
+                sys_m = main.get_system_metrics_data()
+                self.assertEqual(sys_m["gpu"], fake_gpu)
+
+            unauth = asgi_get(api.app, "/api/gpu")
+            self.assertEqual(unauth.status_code, 401)
+            auth_resp = asgi_get(api.app, "/api/gpu", cookies=self.cookies)
+            self.assertEqual(auth_resp.status_code, 200)
+            self.assertEqual(auth_resp.json()["primary_name"], "RTX 4070")
+
+        # Verify legacy telemetry_samples migration + record_telemetry_sample + get_telemetry_history
+        legacy_db = Path(self.temp_dir.name) / "legacy_telem.sqlite3"
+        raw_conn = sqlite3.connect(str(legacy_db))
+        raw_conn.execute(
+            "CREATE TABLE telemetry_samples ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "timestamp INTEGER NOT NULL, "
+            "cpu_percent REAL NOT NULL, "
+            "memory_percent REAL NOT NULL, "
+            "memory_used_bytes INTEGER NOT NULL DEFAULT 0, "
+            "memory_total_bytes INTEGER NOT NULL DEFAULT 0, "
+            "net_rx_rate_bps REAL NOT NULL DEFAULT 0, "
+            "net_tx_rate_bps REAL NOT NULL DEFAULT 0, "
+            "cpu_temp REAL DEFAULT NULL)"
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        main.init_state_db(db_path=legacy_db)
+        check_conn = sqlite3.connect(str(legacy_db))
+        cols = {row[1] for row in check_conn.execute("PRAGMA table_info(telemetry_samples)")}
+        check_conn.close()
+        self.assertTrue({"gpu_percent", "gpu_mem_percent", "gpu_temp"}.issubset(cols))
+
+        now_ts = int(time.time())
+        with patch.object(main, "get_gpu_metrics", return_value=fake_gpu):
+            rec = main.record_telemetry_sample(
+                db_path=legacy_db,
+                timestamp=now_ts - 60,
+                cpu_percent=22.0,
+                memory_percent=44.0,
+                memory_used_bytes=100,
+                memory_total_bytes=200,
+                net_rx_rate_bps=10.0,
+                net_tx_rate_bps=5.0,
+                cpu_temp=48.0,
+            )
+        self.assertEqual(rec["gpu_percent"], 64.5)
+        self.assertEqual(rec["gpu_mem_percent"], 50.0)
+        self.assertEqual(rec["gpu_temp"], 61.2)
+
+        hist = main.get_telemetry_history(range_key="1h", points_limit=60, db_path=legacy_db, end_time=now_ts)
+        self.assertTrue(hist["has_gpu"])
+        self.assertEqual(hist["summary"]["gpu"]["avg"], 64.5)
+        self.assertEqual(hist["summary"]["gpu_temp"]["avg"], 61.2)
+        self.assertEqual(hist["points"][0]["gpu_percent"], 64.5)
+        self.assertEqual(hist["points"][0]["gpu_mem_percent"], 50.0)
+        self.assertEqual(hist["points"][0]["gpu_temp"], 61.2)
+
+        # Absent GPU (NULL columns) yields has_gpu=False and summary.gpu=None
+        nogpu_db = Path(self.temp_dir.name) / "nogpu_telem.sqlite3"
+        main.init_state_db(db_path=nogpu_db)
+        with patch.object(main, "get_gpu_metrics", return_value={"available": False, "count": 0, "gpus": []}):
+            nogpu_rec = main.record_telemetry_sample(
+                db_path=nogpu_db,
+                timestamp=now_ts - 30,
+                cpu_percent=18.0,
+                memory_percent=35.0,
+                memory_used_bytes=100,
+                memory_total_bytes=200,
+                net_rx_rate_bps=0.0,
+                net_tx_rate_bps=0.0,
+                cpu_temp=None,
+            )
+        self.assertIsNone(nogpu_rec["gpu_percent"])
+        self.assertIsNone(nogpu_rec["gpu_mem_percent"])
+        self.assertIsNone(nogpu_rec["gpu_temp"])
+        nogpu_hist = main.get_telemetry_history(range_key="1h", points_limit=60, db_path=nogpu_db, end_time=now_ts)
+        self.assertFalse(nogpu_hist["has_gpu"])
+        self.assertEqual(nogpu_hist["summary"]["gpu"], {"min": None, "max": None, "avg": None})
+        self.assertEqual(nogpu_hist["summary"]["gpu_temp"], {"min": None, "max": None, "avg": None})
+        self.assertIsNone(nogpu_hist["points"][0]["gpu_percent"])
+
+
 if __name__ == "__main__":
     unittest.main()

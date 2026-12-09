@@ -2416,6 +2416,7 @@ hr.overview-flow-divider {
 }
 
 .overview-flow-grid > #cpu-metric-card,
+.overview-flow-grid > #gpu-metric-card,
 .overview-flow-grid > #memory-metric-card,
 .overview-flow-grid > #host-platform-card {
   width: 100%;
@@ -2643,6 +2644,7 @@ hr.overview-flow-divider {
 .cpu-core-percent,
 .cpu-percent-value,
 #cpu-percent-value,
+#gpu-percent-value,
 #ram-percent-value,
 #memory-percent-value,
 #disk-percent-value,
@@ -2761,6 +2763,89 @@ hr.overview-flow-divider {
 .cpu-unified-chart-container .cpu-core-canvas {
   border: none;
   border-radius: 0;
+}
+
+/* Conditional Overview GPU Telemetry Card */
+.gpu-unified-chart-container {
+  border-color: rgba(16, 185, 129, 0.24);
+}
+
+.gpu-unified-chart-container .cpu-chart-header-row {
+  border-bottom-color: rgba(16, 185, 129, 0.18);
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gpu-chart-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gpu-unified-chart-canvas {
+  width: 100%;
+  height: 150px;
+  display: block;
+  border: none;
+  border-radius: 0;
+}
+
+.gpu-model-badge {
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  font-weight: 600;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gpu-summary-block {
+  margin-bottom: 10px;
+}
+
+.gpu-progress-fill {
+  background: linear-gradient(90deg, #10b981, #06b6d4);
+}
+
+.gpu-progress-fill.warn {
+  background: linear-gradient(90deg, #f59e0b, #f97316);
+}
+
+.gpu-progress-fill.danger {
+  background: linear-gradient(90deg, #ef4444, #dc2626);
+}
+
+.gpu-vram-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gpu-vram-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gpu-vram-track {
+  height: 6px;
+}
+
+.gpu-vram-fill {
+  background: linear-gradient(90deg, #06b6d4, #3b82f6);
+}
+
+.gpu-vram-fill.warn {
+  background: linear-gradient(90deg, #f59e0b, #f97316);
+}
+
+.gpu-vram-fill.danger {
+  background: linear-gradient(90deg, #ef4444, #dc2626);
 }
 
 .cpu-cores-grid {

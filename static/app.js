@@ -95,6 +95,13 @@ const cpuCoresHistoryBuffers = [];
 let activeHoveredCoreIndex = null;
 let currentCpuViewMode = (typeof localStorage !== "undefined" && localStorage.getItem("systemalerts_cpu_view_mode")) || "overall";
 
+const GPU_HISTORY_LIMIT = 60;
+const gpuOverallHistoryBuffer = [];
+const gpuPerDeviceHistoryBuffers = [];
+let selectedGpuDeviceMode = "all";
+let lastGpuTelemetry = null;
+const GPU_DEVICE_COLORS = ["#10b981", "#06b6d4", "#a855f7", "#f59e0b", "#38bdf8", "#ec4899"];
+
 const TASKMGR_SPEED_SETTINGS = {
   high: { intervalMs: 500, label: "High (0.5s)" },
   normal: { intervalMs: 1000, label: "Normal (1s)" },
@@ -156,6 +163,7 @@ const liveAnimState = {
   lastFrameTime: typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now(),
   lastSampleTime: 0,
   lastSamplePerfNow: typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now(),
+  lastGpuSamplePerfNow: typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now(),
   estimatedSampleInterval: 250,
   rafId: null,
   isRunning: false,
@@ -394,6 +402,7 @@ const VigilLiveStore = (function () {
   const state = {
     telemetry: null,
     system: null,
+    gpu: null,
     docker: null,
     raid: null,
     notifications: null,
@@ -1688,11 +1697,415 @@ function startOscilloscopeGlideLoop() {
           );
         }
       }
+      const gpuCard = document.getElementById("gpu-metric-card");
+      const gpuCanvas = document.getElementById("gpu-unified-canvas");
+      if (
+        gpuCard &&
+        !gpuCard.classList?.contains("hidden") &&
+        gpuCanvas &&
+        typeof gpuCanvas.getContext === "function" &&
+        gpuOverallHistoryBuffer.length >= 2 &&
+        typeof drawGpuGraph === "function"
+      ) {
+        drawGpuGraph(gpuCanvas, gpuOverallHistoryBuffer, gpuPerDeviceHistoryBuffers, selectedGpuDeviceMode, false);
+      }
     }
     scheduleNext();
   };
 
   scheduleNext();
+}
+
+/**
+ * Draw Task Manager style 60-second rolling GPU utilization oscilloscope on #gpu-unified-canvas.
+ */
+function drawGpuGraph(canvas, overallBuf, deviceBuffers, selectedMode = "all", direct = false) {
+  if (!canvas || typeof canvas.getContext !== "function") return;
+
+  const render = () => {
+    const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+    let w = canvas._cachedWidth;
+    let h = canvas._cachedHeight;
+    if (!w || !h) {
+      const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : null;
+      w = (rect && Math.floor(rect.width)) || canvas.clientWidth || 600;
+      h = (rect && Math.floor(rect.height)) || canvas.clientHeight || 150;
+      canvas._cachedWidth = w;
+      canvas._cachedHeight = h;
+    }
+
+    const targetW = Math.round(w * dpr);
+    const targetH = Math.round(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Dark Task Manager background
+    ctx.fillStyle = "#090d16";
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. Plot geometry
+    const padLeft = 34;
+    const padRight = 12;
+    const padTop = 14;
+    const padBottom = 18;
+    const plotW = Math.max(10, w - padLeft - padRight);
+    const plotH = Math.max(10, h - padTop - padBottom);
+    const plotX = padLeft;
+    const plotY = padTop;
+
+    // 3. Grid lines & labels
+    ctx.strokeStyle = "rgba(16, 185, 129, 0.22)";
+    ctx.lineWidth = 1;
+    if (typeof ctx.strokeRect === "function") {
+      ctx.strokeRect(plotX + 0.5, plotY + 0.5, plotW, plotH);
+    }
+
+    const horizPcts = [100, 75, 50, 25, 0];
+    ctx.font = "10px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'JetBrains Mono', monospace";
+    horizPcts.forEach((pct) => {
+      const y = Math.round(plotY + plotH * (1 - pct / 100)) + 0.5;
+      ctx.strokeStyle = (pct === 0 || pct === 100)
+        ? "rgba(16, 185, 129, 0.22)"
+        : "rgba(16, 185, 129, 0.10)";
+      ctx.beginPath();
+      ctx.moveTo(plotX, y);
+      ctx.lineTo(plotX + plotW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${pct}%`, plotX - 5, y);
+    });
+
+    for (let d = 1; d < 4; d++) {
+      const x = Math.round(plotX + (plotW / 4) * d) + 0.5;
+      ctx.strokeStyle = "rgba(16, 185, 129, 0.10)";
+      ctx.beginPath();
+      ctx.moveTo(x, plotY);
+      ctx.lineTo(x, plotY + plotH);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillText("% utilization", plotX, plotY - 4);
+
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText("60 seconds", plotX, plotY + plotH + 4);
+
+    ctx.textAlign = "right";
+    ctx.textBaseline = "top";
+    ctx.fillText("0", plotX + plotW, plotY + plotH + 4);
+
+    // 4. Waveform Rendering
+    const maxSamples = GPU_HISTORY_LIMIT;
+    const stepX = plotW / Math.max(1, maxSamples - 1);
+
+    let subShiftPx = 0;
+    let glideFrac = 0;
+    if (!direct && typeof sseConnected !== "undefined" && sseConnected && currentTaskMgrSpeed !== "paused") {
+      const nowPerf = (typeof performance !== "undefined" && typeof performance.now === "function") ? performance.now() : Date.now();
+      const tickMs = (typeof TASKMGR_SPEED_SETTINGS !== "undefined" && TASKMGR_SPEED_SETTINGS[currentTaskMgrSpeed]?.intervalMs) || 1000;
+      const elapsedMs = Math.max(0, nowPerf - (liveAnimState.lastGpuSamplePerfNow || liveAnimState.lastSamplePerfNow || nowPerf));
+      glideFrac = Math.min(1, elapsedMs / Math.max(200, tickMs));
+      subShiftPx = glideFrac * stepX;
+    }
+
+    const canClip = typeof ctx.rect === "function" && typeof ctx.clip === "function";
+    if (canClip) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotX, plotY, plotW, plotH + 2);
+      ctx.clip();
+    }
+
+    const drawSeries = (rawData, strokeColor, lineWidth, withFill) => {
+      if (!Array.isArray(rawData) || rawData.length === 0) return;
+      const n = rawData.length;
+      const offset = Math.max(0, maxSamples - n);
+      const pts = [];
+      const applyGlide = subShiftPx > 0.01 && n >= 2;
+
+      for (let i = 0; i < n; i++) {
+        const col = offset + i;
+        const val = Math.max(0, Math.min(100, Number(rawData[i]) || 0));
+        const x = plotX + col * stepX - (applyGlide ? subShiftPx : 0);
+        const y = plotY + plotH * (1 - val / 100);
+        pts.push({ x, y });
+      }
+
+      if (applyGlide) {
+        const prevVal = Math.max(0, Math.min(100, Number(rawData[n - 2]) || 0));
+        const currVal = Math.max(0, Math.min(100, Number(rawData[n - 1]) || 0));
+        const edgeVal = Math.max(0, Math.min(100, prevVal + (currVal - prevVal) * glideFrac));
+        pts.push({ x: plotX + plotW, y: plotY + plotH * (1 - edgeVal / 100) });
+      }
+
+      if (pts.length > 0 && pts[0].x > plotX) {
+        pts.unshift({ x: plotX, y: pts[0].y });
+      }
+
+      if (pts.length >= 2) {
+        if (withFill) {
+          const areaGrad = ctx.createLinearGradient(0, plotY, 0, plotY + plotH);
+          areaGrad.addColorStop(0, "rgba(16, 185, 129, 0.18)");
+          areaGrad.addColorStop(1, "rgba(16, 185, 129, 0.0)");
+
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, plotY + plotH);
+          for (let i = 0; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.lineTo(pts[pts.length - 1].x, plotY + plotH);
+          ctx.closePath();
+          ctx.fillStyle = areaGrad;
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.lineWidth = lineWidth;
+        ctx.strokeStyle = strokeColor;
+        ctx.lineCap = "square";
+        ctx.lineJoin = "miter";
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.stroke();
+      }
+    };
+
+    const devBufs = Array.isArray(deviceBuffers) ? deviceBuffers : [];
+    const isAllMode = selectedMode === "all" || selectedMode === null || selectedMode === undefined;
+    if (isAllMode) {
+      if (devBufs.length > 1) {
+        for (let idx = 0; idx < devBufs.length; idx++) {
+          const color = GPU_DEVICE_COLORS[idx % GPU_DEVICE_COLORS.length];
+          drawSeries(devBufs[idx], color, 1.6, false);
+        }
+        drawSeries(overallBuf, "#10b981", 2, true);
+      } else {
+        const single = Array.isArray(overallBuf) && overallBuf.length > 0 ? overallBuf : (devBufs[0] || []);
+        drawSeries(single, "#10b981", 2, true);
+      }
+    } else {
+      const idx = parseInt(String(selectedMode), 10);
+      const targetBuf = (!Number.isNaN(idx) && devBufs[idx]) ? devBufs[idx] : overallBuf;
+      drawSeries(targetBuf, "#10b981", 2, true);
+    }
+
+    if (canClip) {
+      ctx.restore();
+    }
+    ctx.restore();
+  };
+
+  if (direct) {
+    render();
+  } else if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    if (canvas._gpuRafId) {
+      window.cancelAnimationFrame(canvas._gpuRafId);
+    }
+    canvas._gpuRafId = window.requestAnimationFrame(() => {
+      canvas._gpuRafId = null;
+      render();
+    });
+  } else {
+    render();
+  }
+}
+
+/**
+ * Conditionally render Overview GPU Telemetry card, rolling oscilloscope, VRAM bar, and multi-GPU switcher.
+ * Hidden completely on GPU-less hosts.
+ */
+function renderGpuTelemetry(gpuData, { fromTick = false } = {}) {
+  const card = document.getElementById("gpu-metric-card");
+  const divider = document.getElementById("gpu-flow-divider");
+
+  if (!gpuData || !gpuData.available || !Array.isArray(gpuData.gpus) || gpuData.gpus.length === 0) {
+    card?.classList.add("hidden");
+    divider?.classList.add("hidden");
+    lastGpuTelemetry = gpuData || null;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("gpu", gpuData || { available: false, gpus: [] });
+    }
+    return;
+  }
+
+  card?.classList.remove("hidden");
+  divider?.classList.remove("hidden");
+  lastGpuTelemetry = gpuData;
+  if (typeof VigilLiveStore !== "undefined") {
+    VigilLiveStore.dispatch("gpu", gpuData);
+  }
+
+  const gpus = gpuData.gpus;
+  const shouldPushSample = fromTick || !sseConnected || gpuOverallHistoryBuffer.length === 0;
+  if (shouldPushSample) {
+    const aggUtil = Math.max(0, Math.min(100, Number(gpuData.percent ?? gpus[0]?.utilization_percent ?? 0) || 0));
+    gpuOverallHistoryBuffer.push(aggUtil);
+    if (gpuOverallHistoryBuffer.length > GPU_HISTORY_LIMIT) {
+      gpuOverallHistoryBuffer.shift();
+    }
+
+    while (gpuPerDeviceHistoryBuffers.length < gpus.length) {
+      gpuPerDeviceHistoryBuffers.push([]);
+    }
+    if (gpuPerDeviceHistoryBuffers.length > gpus.length) {
+      gpuPerDeviceHistoryBuffers.length = gpus.length;
+    }
+    gpus.forEach((g, idx) => {
+      const u = Math.max(0, Math.min(100, Number(g?.utilization_percent) || 0));
+      if (!gpuPerDeviceHistoryBuffers[idx]) gpuPerDeviceHistoryBuffers[idx] = [];
+      gpuPerDeviceHistoryBuffers[idx].push(u);
+      if (gpuPerDeviceHistoryBuffers[idx].length > GPU_HISTORY_LIMIT) {
+        gpuPerDeviceHistoryBuffers[idx].shift();
+      }
+    });
+
+    liveAnimState.lastGpuSamplePerfNow =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+  }
+
+  // Validate active device mode
+  if (selectedGpuDeviceMode !== "all") {
+    const selIdx = parseInt(String(selectedGpuDeviceMode), 10);
+    if (Number.isNaN(selIdx) || selIdx < 0 || selIdx >= gpus.length) {
+      selectedGpuDeviceMode = "all";
+    }
+  }
+
+  // Multi-GPU selector
+  const selectorEl = document.getElementById("gpu-device-selector");
+  if (selectorEl) {
+    if (gpus.length > 1) {
+      selectorEl.classList.remove("hidden");
+      const selKey = `${gpus.length}|${selectedGpuDeviceMode}`;
+      if (selectorEl.dataset?.renderedKey !== selKey) {
+        if (selectorEl.dataset) selectorEl.dataset.renderedKey = selKey;
+        const buttonsHtml = [
+          `<button type="button" class="btn-cpu-view${selectedGpuDeviceMode === "all" ? " active" : ""}" data-gpu-mode="all">All (${gpus.length})</button>`,
+          ...gpus.map((_, idx) => `<button type="button" class="btn-cpu-view${String(selectedGpuDeviceMode) === String(idx) ? " active" : ""}" data-gpu-mode="${idx}">GPU ${idx}</button>`),
+        ].join("");
+        selectorEl.innerHTML = buttonsHtml;
+        if (typeof selectorEl.querySelectorAll === "function") {
+          selectorEl.querySelectorAll("button[data-gpu-mode]").forEach((btn) => {
+            if (btn._vigilClickBound) return;
+            btn._vigilClickBound = true;
+            btn.addEventListener("click", () => {
+              const mode = btn.getAttribute("data-gpu-mode") || "all";
+              selectedGpuDeviceMode = mode === "all" ? "all" : parseInt(mode, 10);
+              if (lastGpuTelemetry) {
+                renderGpuTelemetry(lastGpuTelemetry, { fromTick: false });
+              }
+            });
+          });
+        }
+      }
+    } else {
+      selectorEl.classList.add("hidden");
+    }
+  }
+
+  const isAll = selectedGpuDeviceMode === "all";
+  const activeGpu = !isAll ? gpus[Number(selectedGpuDeviceMode)] || gpus[0] : null;
+
+  const displayPercent = Math.max(
+    0,
+    Math.min(
+      100,
+      Number(isAll ? (gpuData.percent ?? gpus[0]?.utilization_percent ?? 0) : (activeGpu?.utilization_percent ?? 0)) || 0
+    )
+  );
+  const displayName = isAll
+    ? (gpus.length > 1 ? `${gpuData.primary_name || gpus[0]?.name || "GPU"} (+${gpus.length - 1})` : (gpuData.primary_name || gpus[0]?.name || "GPU"))
+    : (activeGpu?.name || `GPU ${selectedGpuDeviceMode}`);
+  const displayVendor = isAll ? (gpuData.primary_vendor || gpus[0]?.vendor || "GPU") : (activeGpu?.vendor || "GPU");
+  const displayTemp = isAll ? gpuData.temp_c : activeGpu?.temp_c;
+  const displayPower = isAll ? gpuData.power_watts : activeGpu?.power_watts;
+  const displayPowerLimit = isAll ? gpuData.power_limit_watts : activeGpu?.power_limit_watts;
+  const displayClock = isAll ? gpuData.clock_mhz : activeGpu?.clock_mhz;
+  const displayMemUsed = Number(isAll ? (gpuData.memory_used_bytes ?? 0) : (activeGpu?.memory_used_bytes ?? 0)) || 0;
+  const displayMemTotal = Number(isAll ? (gpuData.memory_total_bytes ?? 0) : (activeGpu?.memory_total_bytes ?? 0)) || 0;
+  const displayMemPct = displayMemTotal > 0
+    ? Math.max(0, Math.min(100, Number(isAll ? (gpuData.memory_percent ?? (displayMemUsed / displayMemTotal) * 100) : (activeGpu?.memory_percent ?? (displayMemUsed / displayMemTotal) * 100)) || 0))
+    : 0;
+
+  const modelBadge = document.getElementById("gpu-model-badge");
+  if (modelBadge) setTextIfChanged(modelBadge, displayName);
+
+  const vendorBadge = document.getElementById("gpu-vendor-badge");
+  if (vendorBadge) setTextIfChanged(vendorBadge, displayVendor);
+
+  const pctEl = document.getElementById("gpu-percent-value");
+  if (pctEl) setTextIfChanged(pctEl, `${displayPercent.toFixed(1)}%`);
+
+  const gpuBar = document.getElementById("gpu-progress-bar");
+  if (gpuBar && typeof updateProgressBar === "function") {
+    updateProgressBar(gpuBar, displayPercent);
+  }
+
+  const tempBadge = document.getElementById("gpu-temp-badge");
+  if (tempBadge) {
+    if (displayTemp !== null && displayTemp !== undefined && !Number.isNaN(Number(displayTemp))) {
+      const t = Number(displayTemp);
+      setTextIfChanged(tempBadge, `${Math.round(t)}°C`);
+      tempBadge.classList.remove("hidden");
+    } else {
+      tempBadge.classList.add("hidden");
+    }
+  }
+
+  const powerBadge = document.getElementById("gpu-power-badge");
+  if (powerBadge) {
+    if (displayPower !== null && displayPower !== undefined && !Number.isNaN(Number(displayPower))) {
+      const p = Math.round(Number(displayPower));
+      const hasLim = displayPowerLimit !== null && displayPowerLimit !== undefined && Number(displayPowerLimit) > 0;
+      setTextIfChanged(powerBadge, hasLim ? `${p}W / ${Math.round(Number(displayPowerLimit))}W` : `${p}W`);
+      powerBadge.classList.remove("hidden");
+    } else {
+      powerBadge.classList.add("hidden");
+    }
+  }
+
+  const clockBadge = document.getElementById("gpu-clock-badge");
+  if (clockBadge) {
+    if (displayClock !== null && displayClock !== undefined && !Number.isNaN(Number(displayClock))) {
+      setTextIfChanged(clockBadge, `${Math.round(Number(displayClock))} MHz`);
+      clockBadge.classList.remove("hidden");
+    } else {
+      clockBadge.classList.add("hidden");
+    }
+  }
+
+  const vramDetail = document.getElementById("gpu-vram-detail");
+  const vramBar = document.getElementById("gpu-vram-progress-bar");
+  if (vramDetail) {
+    if (displayMemTotal > 0) {
+      setTextIfChanged(vramDetail, `${formatBytes(displayMemUsed)} / ${formatBytes(displayMemTotal)} (${displayMemPct.toFixed(1)}%)`);
+    } else {
+      setTextIfChanged(vramDetail, "Shared System Memory");
+    }
+  }
+  if (vramBar && typeof updateProgressBar === "function") {
+    updateProgressBar(vramBar, displayMemTotal > 0 ? displayMemPct : 0);
+  }
+
+  const gpuCanvas = document.getElementById("gpu-unified-canvas");
+  if (gpuCanvas && typeof gpuCanvas.getContext === "function") {
+    drawGpuGraph(gpuCanvas, gpuOverallHistoryBuffer, gpuPerDeviceHistoryBuffers, selectedGpuDeviceMode, true);
+  }
 }
 
 let cpuCanvasResizeDebounceTimer = null;
@@ -1709,6 +2122,15 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
         if (typeof cpuCoresHistoryBuffers !== "undefined" && cpuCoresHistoryBuffers.length > 0) {
           const currentValues = cpuCoresHistoryBuffers.map((b) => (b.length > 0 ? b[b.length - 1] : 0));
           drawCpuCoreGraph(unifiedCanvas, cpuCoresHistoryBuffers, currentValues, typeof activeHoveredCoreIndex !== "undefined" ? activeHoveredCoreIndex : null);
+        }
+      }
+      const gpuCanvas = document.getElementById("gpu-unified-canvas");
+      const gpuCard = document.getElementById("gpu-metric-card");
+      if (gpuCanvas) {
+        gpuCanvas._cachedWidth = null;
+        gpuCanvas._cachedHeight = null;
+        if (gpuCard && !gpuCard.classList?.contains("hidden") && gpuOverallHistoryBuffer.length > 0) {
+          drawGpuGraph(gpuCanvas, gpuOverallHistoryBuffer, gpuPerDeviceHistoryBuffers, selectedGpuDeviceMode, true);
         }
       }
     }, 150);
@@ -1819,6 +2241,10 @@ function renderSystemMetrics(system) {
     updateCpuTempBadge(system.thermal || system.thermals);
   } else {
     fetchHardwareThermals();
+  }
+
+  if (system.gpu !== undefined && typeof renderGpuTelemetry === "function") {
+    renderGpuTelemetry(system.gpu, { fromTick: false });
   }
 
   const cpuLoadEl = document.getElementById("cpu-load-detail");
@@ -2344,6 +2770,25 @@ function renderTelemetryHistorySummary(data) {
       tempEl.textContent = "Avg: --°C (Min: --°C / Max: --°C)";
     }
   }
+
+  // 5. GPU Load (Conditional)
+  const gpuStatCard = document.getElementById("telemetry-stat-gpu-card");
+  const gpuLegendEl = document.getElementById("telemetry-legend-gpu");
+  const gpuStatEl = document.getElementById("telemetry-stat-gpu");
+  const hasGpu = Boolean(
+    data.has_gpu ||
+      (summary.gpu && summary.gpu.avg !== null && summary.gpu.avg !== undefined)
+  );
+  gpuStatCard?.classList.toggle("hidden", !hasGpu);
+  gpuLegendEl?.classList.toggle("hidden", !hasGpu);
+  if (gpuStatEl) {
+    const g = summary.gpu;
+    if (hasGpu && g && g.avg !== null && g.avg !== undefined) {
+      gpuStatEl.textContent = `Avg: ${Number(g.avg).toFixed(1)}% (Min: ${Number(g.min).toFixed(1)}% / Max: ${Number(g.max).toFixed(1)}%)`;
+    } else {
+      gpuStatEl.textContent = "Avg: --% (Min: --% / Max: --%)";
+    }
+  }
 }
 
 /**
@@ -2471,13 +2916,16 @@ function renderTelemetryHistoricalChart(data) {
     const memP = Math.max(0, Math.min(100, Number(p.memory_percent) || 0));
     const rxP = Math.max(0, Math.min(maxNetBps, Number(p.net_rx_rate_bps) || 0));
     const txP = Math.max(0, Math.min(maxNetBps, Number(p.net_tx_rate_bps) || 0));
+    const hasGpuVal = p.gpu_percent !== null && p.gpu_percent !== undefined && !Number.isNaN(Number(p.gpu_percent));
+    const gpuP = hasGpuVal ? Math.max(0, Math.min(100, Number(p.gpu_percent))) : null;
 
     const yCpu = padTop + plotH * (1 - cpuP / 100);
     const yMem = padTop + plotH * (1 - memP / 100);
     const yRx = padTop + plotH * (1 - rxP / maxNetBps);
     const yTx = padTop + plotH * (1 - txP / maxNetBps);
+    const yGpu = gpuP !== null ? padTop + plotH * (1 - gpuP / 100) : null;
 
-    return { x, yCpu, yMem, yRx, yTx, p };
+    return { x, yCpu, yMem, yRx, yTx, yGpu, p };
   });
 
   // Helper to draw a line
@@ -2515,10 +2963,34 @@ function renderTelemetryHistoricalChart(data) {
     ctx.restore();
   }
 
-  // Draw Series in Order (Net RX, Net TX, Memory, CPU)
+  // Draw Series in Order (Net RX, Net TX, Memory, GPU, CPU)
   drawLine("yRx", "#10b981", 1.6, true);
   drawLine("yTx", "#f59e0b", 1.6, true);
   drawLine("yMem", "#c084fc", 2.0, false);
+  const hasAnyGpu = seriesCoords.some((pt) => pt.yGpu !== null);
+  if (hasAnyGpu) {
+    ctx.save();
+    ctx.strokeStyle = "#f43f5e";
+    ctx.lineWidth = 2.0;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    let started = false;
+    seriesCoords.forEach((pt) => {
+      if (pt.yGpu === null) {
+        started = false;
+        return;
+      }
+      if (!started) {
+        ctx.moveTo(pt.x, pt.yGpu);
+        started = true;
+      } else {
+        ctx.lineTo(pt.x, pt.yGpu);
+      }
+    });
+    ctx.stroke();
+    ctx.restore();
+  }
   drawLine("yCpu", "#00f0ff", 2.2, false);
 
   // 6. Interactive Hover Crosshair and Tooltip
@@ -2559,6 +3031,9 @@ function renderTelemetryHistoricalChart(data) {
     drawDot(hoverItem.yRx, "#10b981");
     drawDot(hoverItem.yTx, "#f59e0b");
     drawDot(hoverItem.yMem, "#c084fc");
+    if (hoverItem.yGpu !== null) {
+      drawDot(hoverItem.yGpu, "#f43f5e");
+    }
     drawDot(hoverItem.yCpu, "#00f0ff");
   }
 
@@ -2580,6 +3055,8 @@ function positionTelemetryTooltip(canvas, mouseX, mouseY, point) {
   const rx = formatNetworkRate(point.net_rx_rate_bps);
   const tx = formatNetworkRate(point.net_tx_rate_bps);
   const tempStr = point.cpu_temp !== null && point.cpu_temp !== undefined ? `${Number(point.cpu_temp).toFixed(1)}°C` : null;
+  const gpuStr = point.gpu_percent !== null && point.gpu_percent !== undefined ? `${Number(point.gpu_percent).toFixed(1)}%` : null;
+  const gpuTempStr = point.gpu_temp !== null && point.gpu_temp !== undefined ? `${Number(point.gpu_temp).toFixed(1)}°C` : null;
 
   tooltip.innerHTML = `
     <div class="tt-header">${escapeHtml(timeFormatted)}</div>
@@ -2590,6 +3067,15 @@ function positionTelemetryTooltip(canvas, mouseX, mouseY, point) {
       </div>
       <span class="tt-val">${cpu}</span>
     </div>
+    ${gpuStr ? `
+    <div class="tt-row">
+      <div class="tt-label-group">
+        <span class="tt-dot" style="background-color: #f43f5e;"></span>
+        <span class="tt-label">GPU:</span>
+      </div>
+      <span class="tt-val">${gpuStr}</span>
+    </div>
+    ` : ""}
     <div class="tt-row">
       <div class="tt-label-group">
         <span class="tt-dot" style="background-color: #c084fc;"></span>
@@ -2618,6 +3104,15 @@ function positionTelemetryTooltip(canvas, mouseX, mouseY, point) {
         <span class="tt-label">CPU Temp:</span>
       </div>
       <span class="tt-val">${tempStr}</span>
+    </div>
+    ` : ""}
+    ${gpuTempStr ? `
+    <div class="tt-row">
+      <div class="tt-label-group">
+        <span class="tt-dot" style="background-color: #fb7185;"></span>
+        <span class="tt-label">GPU Temp:</span>
+      </div>
+      <span class="tt-val">${gpuTempStr}</span>
     </div>
     ` : ""}
   `;
@@ -5198,6 +5693,11 @@ function handleSSETelemetry(data) {
           : formatBytes(txBytes)
       );
     }
+  }
+
+  // Live GPU Telemetry (conditional card)
+  if (data.gpu !== undefined && typeof renderGpuTelemetry === "function") {
+    renderGpuTelemetry(data.gpu, { fromTick: true });
   }
 
   // Header last-updated timestamp is intentionally NOT updated here to stop rapid flashing.
@@ -23414,6 +23914,8 @@ if (typeof window !== "undefined") {
   window.startLiveRenderLoop = startLiveRenderLoop;
   window.stopLiveRenderLoop = stopLiveRenderLoop;
   window.drawCpuCoreGraph = drawCpuCoreGraph;
+  window.renderGpuTelemetry = renderGpuTelemetry;
+  window.drawGpuGraph = drawGpuGraph;
   window.setCpuViewMode = setCpuViewMode;
   window.applyTaskMgrSpeed = applyTaskMgrSpeed;
   window.getTaskMgrProcessHeatStyle = getTaskMgrProcessHeatStyle;

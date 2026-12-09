@@ -10,6 +10,7 @@
 * **Real-Time Telemetry & 7-Day Time-Machine**: Live sub-second CPU, memory, and network throughput streaming over Server-Sent Events (SSE), backed by a persistent 7-day SQLite telemetry Time-Machine with interactive range inspection (`Live`, `1h`, `6h`, `24h`, `7d`).
 * **Per-Core CPU Drill-Down & Oscilloscope**: Task Manager-style overall and logical-processor rolling waveform charts, individual core utilization bars, and load averages (`1m`, `5m`, `15m`).
 * **Rolling Memory & Thermal Tracking**: Real-time memory trend graph with Used, Available, Cached, and Free breakdowns alongside hardware sensor and CPU package thermal badges.
+* **Multi-Vendor GPU Usage Graphing**: Automatic GPU telemetry for NVIDIA (`nvidia-smi`, including WSL2), AMD (`amdgpu` sysfs / `rocm-smi`), and Intel DRM sysfs with a 60-second rolling oscilloscope, VRAM/thermal/power/clock badges, and 7-day Time-Machine GPU history (automatically hidden on GPU-less hosts).
 
 ### 2. Storage, `mdadm` RAID & Hardware Health Cockpit
 * **RAID Array Health & Sync Tracking**: Live status for `mdadm` arrays (`clean`, `active`, `degraded`, `resyncing`, `recovering`) with adaptive fast-polling, rebuild progress bars, and estimated completion times (ETA).
