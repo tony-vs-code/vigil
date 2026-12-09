@@ -5,6 +5,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import copy
+import csv
 import errno
 import fnmatch
 import glob
@@ -685,8 +686,23 @@ def _connect_state_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
         "memory_total_bytes INTEGER NOT NULL DEFAULT 0, "
         "net_rx_rate_bps REAL NOT NULL DEFAULT 0, "
         "net_tx_rate_bps REAL NOT NULL DEFAULT 0, "
-        "cpu_temp REAL DEFAULT NULL)"
+        "cpu_temp REAL DEFAULT NULL, "
+        "gpu_percent REAL DEFAULT NULL, "
+        "gpu_mem_percent REAL DEFAULT NULL, "
+        "gpu_temp REAL DEFAULT NULL)"
     )
+    telem_cols = {
+        row[1] for row in connection.execute("PRAGMA table_info(telemetry_samples)")
+    }
+    for col_name, col_def in (
+        ("gpu_percent", "REAL DEFAULT NULL"),
+        ("gpu_mem_percent", "REAL DEFAULT NULL"),
+        ("gpu_temp", "REAL DEFAULT NULL"),
+    ):
+        if col_name not in telem_cols:
+            connection.execute(
+                f"ALTER TABLE telemetry_samples ADD COLUMN {col_name} {col_def}"
+            )
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_telemetry_samples_timestamp ON telemetry_samples(timestamp)"
     )
@@ -774,6 +790,19 @@ def init_db(
             ):
                 if col_name not in session_cols:
                     conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
+        telem_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(telemetry_samples)")
+        }
+        if telem_cols:
+            for col_name, col_def in (
+                ("gpu_percent", "REAL DEFAULT NULL"),
+                ("gpu_mem_percent", "REAL DEFAULT NULL"),
+                ("gpu_temp", "REAL DEFAULT NULL"),
+            ):
+                if col_name not in telem_cols:
+                    conn.execute(
+                        f"ALTER TABLE telemetry_samples ADD COLUMN {col_name} {col_def}"
+                    )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS container_registries ("
             "id TEXT PRIMARY KEY, "
@@ -15103,6 +15132,502 @@ def get_network_security_telemetry() -> dict[str, Any]:
 get_network_security_overview = get_network_security_telemetry
 
 
+_DRM_SYSFS_ROOT = Path("/sys/class/drm")
+_GPU_CACHE_TTL_SEC = 0.45
+_GPU_NEGATIVE_CACHE_TTL_SEC = 30.0
+_GPU_EWMA_ALPHA = 0.55
+_GPU_EXCLUDED_PCI_VENDORS = {
+    "0x1a03",  # ASPEED
+    "0x102b",  # Matrox
+    "0x1af4",  # VirtIO
+    "0x1234",  # Bochs
+    "0x15ad",  # VMware
+    "0x1013",  # Cirrus
+    "0x1b36",  # QXL
+    "0x1414",  # Microsoft / dxgkrnl stub
+}
+_GPU_METRICS_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "available": False,
+    "data": None,
+}
+_GPU_CACHE_LOCK = threading.Lock()
+_last_ewma_gpu_utils: dict[str, float] = {}
+
+
+def reset_gpu_metrics_cache() -> None:
+    """Clear GPU telemetry TTL cache and EWMA utilization state."""
+    with _GPU_CACHE_LOCK:
+        _GPU_METRICS_CACHE["ts"] = 0.0
+        _GPU_METRICS_CACHE["available"] = False
+        _GPU_METRICS_CACHE["data"] = None
+        _last_ewma_gpu_utils.clear()
+
+
+def _find_nvidia_smi_binary() -> Optional[str]:
+    which_bin = shutil.which("nvidia-smi")
+    if which_bin:
+        return which_bin
+    for candidate in (
+        "/usr/bin/nvidia-smi",
+        "/usr/local/bin/nvidia-smi",
+        "/usr/lib/wsl/lib/nvidia-smi",
+        "/opt/bin/nvidia-smi",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _parse_gpu_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return None if (f != f) else f
+    s = str(val).strip()
+    if not s:
+        return None
+    lower = s.lower()
+    if lower in (
+        "n/a",
+        "[n/a]",
+        "[not supported]",
+        "not supported",
+        "--",
+        "nan",
+        "unknown",
+        "none",
+    ):
+        return None
+    s = s.rstrip("%").strip()
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return None
+
+
+def _read_sysfs_text(path: Path) -> Optional[str]:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    return None
+
+
+def _read_hwmon_temp_c(device_dir: Path) -> Optional[float]:
+    hwmon_root = device_dir / "hwmon"
+    if not hwmon_root.is_dir():
+        return None
+    try:
+        for hwmon_dir in sorted(hwmon_root.glob("hwmon*")):
+            val = _parse_gpu_float(_read_sysfs_text(hwmon_dir / "temp1_input"))
+            if val is not None:
+                return round(val / 1000.0, 1)
+    except OSError:
+        pass
+    return None
+
+
+def _read_hwmon_power_watts(device_dir: Path) -> tuple[Optional[float], Optional[float]]:
+    hwmon_root = device_dir / "hwmon"
+    if not hwmon_root.is_dir():
+        return None, None
+    power_w: Optional[float] = None
+    limit_w: Optional[float] = None
+    try:
+        for hwmon_dir in sorted(hwmon_root.glob("hwmon*")):
+            if power_w is None:
+                for fname in ("power1_average", "power1_input"):
+                    val = _parse_gpu_float(_read_sysfs_text(hwmon_dir / fname))
+                    if val is not None:
+                        power_w = round(val / 1_000_000.0, 1)
+                        break
+            if limit_w is None:
+                cap_val = _parse_gpu_float(_read_sysfs_text(hwmon_dir / "power1_cap"))
+                if cap_val is not None:
+                    limit_w = round(cap_val / 1_000_000.0, 1)
+            if power_w is not None and limit_w is not None:
+                break
+    except OSError:
+        pass
+    return power_w, limit_w
+
+
+def _read_sysfs_gpu_name(device_dir: Path, default_name: str) -> str:
+    product = _read_sysfs_text(device_dir / "product_name")
+    if product:
+        return product
+    uevent = _read_sysfs_text(device_dir / "uevent")
+    if uevent:
+        for line in uevent.splitlines():
+            if line.startswith("PCI_SLOT_NAME="):
+                slot = line.split("=", 1)[1].strip()
+                if slot:
+                    return f"{default_name} ({slot})"
+    return default_name
+
+
+def _collect_nvidia_gpus() -> list[dict[str, Any]]:
+    nvidia_smi = _find_nvidia_smi_binary()
+    if not nvidia_smi:
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                nvidia_smi,
+                "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,clocks.current.graphics",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except Exception:
+        return []
+
+    if proc.returncode != 0 or not proc.stdout or not proc.stdout.strip():
+        return []
+
+    gpus: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            fields = next(csv.reader([line]))
+        except Exception:
+            fields = line.split(",")
+        if len(fields) < 11:
+            continue
+        fields = [f.strip() for f in fields]
+        idx_val = _parse_gpu_float(fields[0])
+        idx = int(idx_val) if idx_val is not None else len(gpus)
+        name = fields[1] or f"NVIDIA GPU {idx}"
+        util_gpu = _parse_gpu_float(fields[2])
+        util_gpu = 0.0 if util_gpu is None else max(0.0, min(100.0, util_gpu))
+        util_mem = _parse_gpu_float(fields[3])
+        mem_used_mib = _parse_gpu_float(fields[4])
+        mem_total_mib = _parse_gpu_float(fields[5])
+        mem_used_bytes = int(round(mem_used_mib * 1024 * 1024)) if mem_used_mib is not None else 0
+        mem_total_bytes = int(round(mem_total_mib * 1024 * 1024)) if mem_total_mib is not None else 0
+        if util_mem is not None:
+            mem_pct = round(max(0.0, min(100.0, util_mem)), 1)
+        elif mem_total_bytes > 0:
+            mem_pct = round((mem_used_bytes / mem_total_bytes) * 100.0, 1)
+        else:
+            mem_pct = 0.0
+
+        temp_c = _parse_gpu_float(fields[6])
+        power_watts = _parse_gpu_float(fields[7])
+        power_limit_watts = _parse_gpu_float(fields[8])
+        fan_percent = _parse_gpu_float(fields[9])
+        clock_mhz = _parse_gpu_float(fields[10])
+
+        gpus.append({
+            "id": f"nvidia_{idx}",
+            "index": idx,
+            "name": name,
+            "vendor": "NVIDIA",
+            "source": "nvidia-smi",
+            "utilization_percent": round(util_gpu, 1),
+            "memory_used_bytes": mem_used_bytes,
+            "memory_total_bytes": mem_total_bytes,
+            "memory_percent": mem_pct,
+            "temp_c": round(temp_c, 1) if temp_c is not None else None,
+            "power_watts": round(power_watts, 1) if power_watts is not None else None,
+            "power_limit_watts": round(power_limit_watts, 1) if power_limit_watts is not None else None,
+            "fan_percent": round(max(0.0, min(100.0, fan_percent)), 1) if fan_percent is not None else None,
+            "clock_mhz": round(clock_mhz, 1) if clock_mhz is not None else None,
+        })
+    return gpus
+
+
+def _collect_amd_gpus() -> list[dict[str, Any]]:
+    gpus: list[dict[str, Any]] = []
+    if _DRM_SYSFS_ROOT.is_dir():
+        try:
+            cards = sorted(_DRM_SYSFS_ROOT.glob("card[0-9]*"))
+        except OSError:
+            cards = []
+        for card in cards:
+            if not re.fullmatch(r"card(\d+)", card.name):
+                continue
+            device_dir = card / "device"
+            vendor = (_read_sysfs_text(device_dir / "vendor") or "").lower()
+            if vendor in _GPU_EXCLUDED_PCI_VENDORS or vendor != "0x1002":
+                continue
+            busy_file = device_dir / "gpu_busy_percent"
+            if not busy_file.is_file():
+                continue
+            util_val = _parse_gpu_float(_read_sysfs_text(busy_file))
+            util_pct = 0.0 if util_val is None else max(0.0, min(100.0, util_val))
+
+            vram_used = _parse_gpu_float(_read_sysfs_text(device_dir / "mem_info_vram_used"))
+            vram_total = _parse_gpu_float(_read_sysfs_text(device_dir / "mem_info_vram_total"))
+            if not vram_total:
+                gtt_used = _parse_gpu_float(_read_sysfs_text(device_dir / "mem_info_gtt_used"))
+                gtt_total = _parse_gpu_float(_read_sysfs_text(device_dir / "mem_info_gtt_total"))
+                if gtt_total:
+                    vram_used = gtt_used
+                    vram_total = gtt_total
+            mem_used_bytes = int(round(vram_used)) if vram_used is not None else 0
+            mem_total_bytes = int(round(vram_total)) if vram_total is not None else 0
+            mem_pct = round((mem_used_bytes / mem_total_bytes) * 100.0, 1) if mem_total_bytes > 0 else 0.0
+
+            temp_c = _read_hwmon_temp_c(device_dir)
+            power_watts, power_limit_watts = _read_hwmon_power_watts(device_dir)
+
+            clock_mhz: Optional[float] = None
+            sclk_raw = _read_sysfs_text(device_dir / "pp_dpm_sclk")
+            if sclk_raw:
+                for line in sclk_raw.splitlines():
+                    if "*" in line:
+                        m = re.search(r"(\d+(?:\.\d+)?)\s*mhz", line, re.IGNORECASE)
+                        if m:
+                            clock_mhz = round(float(m.group(1)), 1)
+                            break
+
+            idx = len(gpus)
+            gpus.append({
+                "id": f"amd_{idx}",
+                "index": idx,
+                "name": _read_sysfs_gpu_name(device_dir, "AMD Radeon GPU"),
+                "vendor": "AMD",
+                "source": "sysfs-amdgpu",
+                "utilization_percent": round(util_pct, 1),
+                "memory_used_bytes": mem_used_bytes,
+                "memory_total_bytes": mem_total_bytes,
+                "memory_percent": mem_pct,
+                "temp_c": temp_c,
+                "power_watts": power_watts,
+                "power_limit_watts": power_limit_watts,
+                "fan_percent": None,
+                "clock_mhz": clock_mhz,
+            })
+
+    if not gpus:
+        rocm_bin = shutil.which("rocm-smi")
+        if rocm_bin:
+            try:
+                proc = subprocess.run(
+                    [rocm_bin, "--showuse", "--showmeminfo", "vram", "--showtemp", "--showpower", "--json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
+                    parsed = json.loads(proc.stdout)
+                    if isinstance(parsed, dict):
+                        for card_key in sorted(parsed.keys()):
+                            info = parsed.get(card_key)
+                            if not isinstance(info, dict):
+                                continue
+                            util_val = _parse_gpu_float(info.get("GPU use (%)"))
+                            mem_used_val = _parse_gpu_float(info.get("VRAM Total Used Memory (B)"))
+                            mem_total_val = _parse_gpu_float(info.get("VRAM Total Memory (B)"))
+                            mem_used_bytes = int(round(mem_used_val)) if mem_used_val is not None else 0
+                            mem_total_bytes = int(round(mem_total_val)) if mem_total_val is not None else 0
+                            mem_pct = (
+                                round((mem_used_bytes / mem_total_bytes) * 100.0, 1)
+                                if mem_total_bytes > 0
+                                else 0.0
+                            )
+                            temp_c = _parse_gpu_float(
+                                info.get("Temperature (Sensor edge) (C)")
+                                or info.get("Temperature (Sensor junction) (C)")
+                            )
+                            power_w = _parse_gpu_float(
+                                info.get("Average Graphics Package Power (W)")
+                                or info.get("Current Socket Graphics Package Power (W)")
+                            )
+                            idx = len(gpus)
+                            gpus.append({
+                                "id": f"amd_{idx}",
+                                "index": idx,
+                                "name": str(info.get("Card series") or info.get("Card model") or "AMD Radeon GPU"),
+                                "vendor": "AMD",
+                                "source": "rocm-smi",
+                                "utilization_percent": round(max(0.0, min(100.0, util_val or 0.0)), 1),
+                                "memory_used_bytes": mem_used_bytes,
+                                "memory_total_bytes": mem_total_bytes,
+                                "memory_percent": mem_pct,
+                                "temp_c": round(temp_c, 1) if temp_c is not None else None,
+                                "power_watts": round(power_w, 1) if power_w is not None else None,
+                                "power_limit_watts": None,
+                                "fan_percent": None,
+                                "clock_mhz": None,
+                            })
+            except Exception:
+                pass
+    return gpus
+
+
+def _collect_intel_gpus() -> list[dict[str, Any]]:
+    gpus: list[dict[str, Any]] = []
+    if not _DRM_SYSFS_ROOT.is_dir():
+        return gpus
+    try:
+        cards = sorted(_DRM_SYSFS_ROOT.glob("card[0-9]*"))
+    except OSError:
+        return gpus
+
+    for card in cards:
+        if not re.fullmatch(r"card(\d+)", card.name):
+            continue
+        device_dir = card / "device"
+        vendor = (_read_sysfs_text(device_dir / "vendor") or "").lower()
+        if vendor in _GPU_EXCLUDED_PCI_VENDORS or vendor != "0x8086":
+            continue
+
+        cur_f: Optional[float] = None
+        max_f: Optional[float] = None
+        min_f: Optional[float] = None
+
+        candidates = (
+            (card / "gt_cur_freq_mhz", card / "gt_max_freq_mhz", (card / "gt_min_freq_mhz", card / "gt_RPn_freq_mhz")),
+            (card / "gt" / "gt0" / "rps_cur_freq_mhz", card / "gt" / "gt0" / "rps_max_freq_mhz", (card / "gt" / "gt0" / "rps_min_freq_mhz", card / "gt" / "gt0" / "rps_RPn_freq_mhz")),
+            (device_dir / "tile0" / "gt0" / "freq0" / "cur_freq", device_dir / "tile0" / "gt0" / "freq0" / "max_freq", (device_dir / "tile0" / "gt0" / "freq0" / "min_freq", device_dir / "tile0" / "gt0" / "freq0" / "rpn_freq")),
+        )
+        for cur_p, max_p, min_paths in candidates:
+            if cur_p.is_file() and max_p.is_file():
+                cur_f = _parse_gpu_float(_read_sysfs_text(cur_p))
+                max_f = _parse_gpu_float(_read_sysfs_text(max_p))
+                for mp in min_paths:
+                    if mp.is_file():
+                        min_f = _parse_gpu_float(_read_sysfs_text(mp))
+                        if min_f is not None:
+                            break
+                if cur_f is not None and max_f is not None:
+                    break
+                cur_f = None
+                max_f = None
+
+        if cur_f is None or max_f is None:
+            continue
+
+        min_val = min_f if min_f is not None else 0.0
+        if cur_f <= min_val:
+            util_pct = 0.0
+        else:
+            util_pct = max(0.0, min(100.0, (cur_f - min_val) / max(1.0, max_f - min_val) * 100.0))
+
+        mem_used_val = _parse_gpu_float(
+            _read_sysfs_text(device_dir / "local_memory_used")
+            or _read_sysfs_text(device_dir / "mem_info_vram_used")
+        )
+        mem_total_val = _parse_gpu_float(
+            _read_sysfs_text(device_dir / "local_memory_total")
+            or _read_sysfs_text(device_dir / "mem_info_vram_total")
+        )
+        mem_used_bytes = int(round(mem_used_val)) if mem_used_val is not None else 0
+        mem_total_bytes = int(round(mem_total_val)) if mem_total_val is not None else 0
+        mem_pct = round((mem_used_bytes / mem_total_bytes) * 100.0, 1) if mem_total_bytes > 0 else 0.0
+
+        idx = len(gpus)
+        gpus.append({
+            "id": f"intel_{idx}",
+            "index": idx,
+            "name": _read_sysfs_gpu_name(device_dir, "Intel Graphics"),
+            "vendor": "Intel",
+            "source": "sysfs-intel",
+            "utilization_percent": round(util_pct, 1),
+            "memory_used_bytes": mem_used_bytes,
+            "memory_total_bytes": mem_total_bytes,
+            "memory_percent": mem_pct,
+            "temp_c": _read_hwmon_temp_c(device_dir),
+            "power_watts": None,
+            "power_limit_watts": None,
+            "fan_percent": None,
+            "clock_mhz": round(cur_f, 1),
+        })
+    return gpus
+
+
+def get_gpu_metrics(force_refresh: bool = False) -> dict[str, Any]:
+    """Collect multi-vendor (NVIDIA, AMD, Intel) non-root GPU telemetry with TTL caching and EWMA smoothing."""
+    now = time.time()
+    if not force_refresh:
+        with _GPU_CACHE_LOCK:
+            cached_data = _GPU_METRICS_CACHE.get("data")
+            ts = float(_GPU_METRICS_CACHE.get("ts") or 0.0)
+            ttl = (
+                _GPU_CACHE_TTL_SEC
+                if _GPU_METRICS_CACHE.get("available")
+                else _GPU_NEGATIVE_CACHE_TTL_SEC
+            )
+            if cached_data is not None and (now - ts) < ttl:
+                return copy.deepcopy(cached_data)
+
+    gpus: list[dict[str, Any]] = []
+    for collector in (_collect_nvidia_gpus, _collect_amd_gpus, _collect_intel_gpus):
+        try:
+            gpus.extend(collector())
+        except Exception:
+            continue
+
+    with _GPU_CACHE_LOCK:
+        active_ids: set[str] = set()
+        for gpu in gpus:
+            gid = gpu["id"]
+            active_ids.add(gid)
+            raw_u = float(gpu.get("utilization_percent") or 0.0)
+            prev_u = _last_ewma_gpu_utils.get(gid)
+            if prev_u is None:
+                smoothed_u = raw_u
+            else:
+                smoothed_u = _GPU_EWMA_ALPHA * raw_u + (1.0 - _GPU_EWMA_ALPHA) * prev_u
+            _last_ewma_gpu_utils[gid] = smoothed_u
+            gpu["utilization_percent"] = round(max(0.0, min(100.0, smoothed_u)), 1)
+        for stale_gid in [k for k in _last_ewma_gpu_utils if k not in active_ids]:
+            _last_ewma_gpu_utils.pop(stale_gid, None)
+
+    available = len(gpus) > 0
+    count = len(gpus)
+    percent = round(sum(g["utilization_percent"] for g in gpus) / count, 1) if count > 0 else 0.0
+    memory_used_bytes = sum(int(g.get("memory_used_bytes") or 0) for g in gpus)
+    memory_total_bytes = sum(int(g.get("memory_total_bytes") or 0) for g in gpus)
+    if memory_total_bytes > 0:
+        memory_percent = round((memory_used_bytes / memory_total_bytes) * 100.0, 1)
+    elif count > 0:
+        memory_percent = round(sum(float(g.get("memory_percent") or 0.0) for g in gpus) / count, 1)
+    else:
+        memory_percent = 0.0
+
+    temps = [float(g["temp_c"]) for g in gpus if g.get("temp_c") is not None]
+    temp_c = round(max(temps), 1) if temps else None
+    powers = [float(g["power_watts"]) for g in gpus if g.get("power_watts") is not None]
+    power_watts = round(sum(powers), 1) if powers else None
+    power_limits = [float(g["power_limit_watts"]) for g in gpus if g.get("power_limit_watts") is not None]
+    power_limit_watts = round(sum(power_limits), 1) if power_limits else None
+
+    result: dict[str, Any] = {
+        "available": available,
+        "count": count,
+        "percent": percent,
+        "gpus": gpus,
+        "memory_used_bytes": memory_used_bytes,
+        "memory_total_bytes": memory_total_bytes,
+        "memory_percent": memory_percent,
+        "temp_c": temp_c,
+        "power_watts": power_watts,
+        "power_limit_watts": power_limit_watts,
+        "clock_mhz": gpus[0].get("clock_mhz") if gpus else None,
+        "primary_name": gpus[0].get("name") if gpus else None,
+        "primary_vendor": gpus[0].get("vendor") if gpus else None,
+    }
+
+    with _GPU_CACHE_LOCK:
+        _GPU_METRICS_CACHE["ts"] = time.time()
+        _GPU_METRICS_CACHE["available"] = available
+        _GPU_METRICS_CACHE["data"] = copy.deepcopy(result)
+
+    return result
+
+
 def get_system_metrics_data() -> dict[str, Any]:
     """Collect real-time system metrics via psutil, mounted disks, and services summary."""
     cpu_percent = psutil.cpu_percent(interval=None)
@@ -15130,6 +15655,7 @@ def get_system_metrics_data() -> dict[str, Any]:
     network_metrics = get_network_metrics()
     physical_disks = get_all_disks_smart_metrics()
     thermals = get_hardware_thermal_metrics()
+    gpu_metrics = get_gpu_metrics()
 
     os_distro = ""
     try:
@@ -15169,6 +15695,7 @@ def get_system_metrics_data() -> dict[str, Any]:
         "physical_disks": physical_disks,
         "thermals": thermals,
         "thermal": thermals,
+        "gpu": gpu_metrics,
         "services_summary": services_summary,
         "network": network_metrics,
         "boot_time": boot_time,
@@ -15186,11 +15713,12 @@ _LIVE_TELEMETRY_EWMA_ALPHA: float = 0.5
 
 
 def reset_live_telemetry_smoothing() -> None:
-    """Reset EWMA filter and I/O delta state for live telemetry metrics."""
+    """Reset EWMA filter, I/O delta state, and GPU cache for live telemetry metrics."""
     global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample
     _last_ewma_cpu_percent = None
     _last_ewma_cpu_cores = None
     _last_live_io_sample = None
+    reset_gpu_metrics_cache()
 
 
 reset_live_telemetry_ewma = reset_live_telemetry_smoothing
@@ -15368,6 +15896,7 @@ def get_live_telemetry_tick() -> dict[str, Any]:
             "read_rate_bps": round(r_rate, 1),
             "write_rate_bps": round(w_rate, 1),
         },
+        "gpu": get_gpu_metrics(),
         "timestamp": time.time(),
     }
     if "live_state_hub" in globals() and globals()["live_state_hub"] is not None:
@@ -15414,6 +15943,9 @@ def record_telemetry_sample(
     net_rx_rate_bps: Optional[float] = None,
     net_tx_rate_bps: Optional[float] = None,
     cpu_temp: Optional[float] = None,
+    gpu_percent: Optional[float] = None,
+    gpu_mem_percent: Optional[float] = None,
+    gpu_temp: Optional[float] = None,
 ) -> dict[str, Any]:
     """Collect real-time system telemetry and record a new historical sample into SQLite."""
     global _last_telemetry_net_sample
@@ -15506,13 +16038,31 @@ def record_telemetry_sample(
     else:
         cpu_temp = round(float(cpu_temp), 1)
 
+    if gpu_percent is None and gpu_mem_percent is None and gpu_temp is None:
+        try:
+            gpu_m = get_gpu_metrics()
+            if gpu_m.get("available"):
+                gpu_percent = round(float(gpu_m.get("percent") or 0.0), 1)
+                gpu_mem_percent = round(float(gpu_m.get("memory_percent") or 0.0), 1)
+                raw_gt = gpu_m.get("temp_c")
+                gpu_temp = round(float(raw_gt), 1) if raw_gt is not None else None
+        except Exception:
+            pass
+    else:
+        if gpu_percent is not None:
+            gpu_percent = round(float(gpu_percent), 1)
+        if gpu_mem_percent is not None:
+            gpu_mem_percent = round(float(gpu_mem_percent), 1)
+        if gpu_temp is not None:
+            gpu_temp = round(float(gpu_temp), 1)
+
     conn = _connect_state_db(db_path)
     try:
         conn.execute(
             """
             INSERT INTO telemetry_samples
-            (timestamp, cpu_percent, memory_percent, memory_used_bytes, memory_total_bytes, net_rx_rate_bps, net_tx_rate_bps, cpu_temp)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (timestamp, cpu_percent, memory_percent, memory_used_bytes, memory_total_bytes, net_rx_rate_bps, net_tx_rate_bps, cpu_temp, gpu_percent, gpu_mem_percent, gpu_temp)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -15523,6 +16073,9 @@ def record_telemetry_sample(
                 net_rx_rate_bps,
                 net_tx_rate_bps,
                 cpu_temp,
+                gpu_percent,
+                gpu_mem_percent,
+                gpu_temp,
             ),
         )
         conn.commit()
@@ -15538,6 +16091,9 @@ def record_telemetry_sample(
         "net_rx_rate_bps": net_rx_rate_bps,
         "net_tx_rate_bps": net_tx_rate_bps,
         "cpu_temp": cpu_temp,
+        "gpu_percent": gpu_percent,
+        "gpu_mem_percent": gpu_mem_percent,
+        "gpu_temp": gpu_temp,
     }
 
 
@@ -15596,7 +16152,9 @@ def get_telemetry_history(
                 MIN(memory_percent), MAX(memory_percent), AVG(memory_percent),
                 MIN(net_rx_rate_bps), MAX(net_rx_rate_bps), AVG(net_rx_rate_bps),
                 MIN(net_tx_rate_bps), MAX(net_tx_rate_bps), AVG(net_tx_rate_bps),
-                MIN(cpu_temp), MAX(cpu_temp), AVG(cpu_temp)
+                MIN(cpu_temp), MAX(cpu_temp), AVG(cpu_temp),
+                MIN(gpu_percent), MAX(gpu_percent), AVG(gpu_percent),
+                MIN(gpu_temp), MAX(gpu_temp), AVG(gpu_temp)
             FROM telemetry_samples
             WHERE timestamp >= ? AND timestamp <= ?
             """,
@@ -15604,6 +16162,7 @@ def get_telemetry_history(
         ).fetchone()
 
         total_samples = summary_row[0] if summary_row else 0
+        has_gpu = bool(total_samples > 0 and summary_row is not None and summary_row[18] is not None)
 
         if total_samples > 0 and summary_row is not None:
             summary = {
@@ -15632,6 +16191,16 @@ def get_telemetry_history(
                     "max": round(summary_row[14], 1) if summary_row[14] is not None else None,
                     "avg": round(summary_row[15], 1) if summary_row[15] is not None else None,
                 },
+                "gpu": {
+                    "min": round(summary_row[16], 1) if summary_row[16] is not None else None,
+                    "max": round(summary_row[17], 1) if summary_row[17] is not None else None,
+                    "avg": round(summary_row[18], 1) if summary_row[18] is not None else None,
+                },
+                "gpu_temp": {
+                    "min": round(summary_row[19], 1) if summary_row[19] is not None else None,
+                    "max": round(summary_row[20], 1) if summary_row[20] is not None else None,
+                    "avg": round(summary_row[21], 1) if summary_row[21] is not None else None,
+                },
             }
         else:
             summary = {
@@ -15640,6 +16209,8 @@ def get_telemetry_history(
                 "net_rx": {"min": 0.0, "max": 0.0, "avg": 0.0},
                 "net_tx": {"min": 0.0, "max": 0.0, "avg": 0.0},
                 "cpu_temp": {"min": None, "max": None, "avg": None},
+                "gpu": {"min": None, "max": None, "avg": None},
+                "gpu_temp": {"min": None, "max": None, "avg": None},
             }
 
         rows = conn.execute(
@@ -15651,7 +16222,10 @@ def get_telemetry_history(
                 AVG(memory_percent) AS avg_mem,
                 AVG(net_rx_rate_bps) AS avg_net_rx,
                 AVG(net_tx_rate_bps) AS avg_net_tx,
-                AVG(cpu_temp) AS avg_cpu_temp
+                AVG(cpu_temp) AS avg_cpu_temp,
+                AVG(gpu_percent) AS avg_gpu,
+                AVG(gpu_mem_percent) AS avg_gpu_mem,
+                AVG(gpu_temp) AS avg_gpu_temp
             FROM telemetry_samples
             WHERE timestamp >= ? AND timestamp <= ?
             GROUP BY (timestamp / ?)
@@ -15671,6 +16245,9 @@ def get_telemetry_history(
                 "net_rx_rate_bps": round(r[4], 2) if r[4] is not None else 0.0,
                 "net_tx_rate_bps": round(r[5], 2) if r[5] is not None else 0.0,
                 "cpu_temp": round(r[6], 1) if r[6] is not None else None,
+                "gpu_percent": round(r[7], 1) if r[7] is not None else None,
+                "gpu_mem_percent": round(r[8], 1) if r[8] is not None else None,
+                "gpu_temp": round(r[9], 1) if r[9] is not None else None,
             })
 
         return {
@@ -15679,6 +16256,7 @@ def get_telemetry_history(
             "end_time": end_time_val,
             "bucket_seconds": bucket_seconds,
             "total_samples": total_samples,
+            "has_gpu": has_gpu,
             "summary": summary,
             "points": points,
         }

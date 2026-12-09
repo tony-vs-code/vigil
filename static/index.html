@@ -780,6 +780,13 @@
                     </div>
                     <span id="telemetry-stat-temp" class="telemetry-stat-val">Avg: --°C (Min: --°C / Max: --°C)</span>
                   </div>
+                  <div id="telemetry-stat-gpu-card" class="telemetry-stat-card hidden">
+                    <div class="telemetry-stat-label-row">
+                      <span class="stat-dot dot-gpu" style="background-color: #f43f5e;" aria-hidden="true"></span>
+                      <span class="telemetry-stat-name">GPU Load</span>
+                    </div>
+                    <span id="telemetry-stat-gpu" class="telemetry-stat-val">Avg: --% (Min: --% / Max: --%)</span>
+                  </div>
                 </div>
               </div>
 
@@ -802,6 +809,10 @@
                     <span class="legend-chip legend-net-tx">
                       <span class="legend-color-dot" style="background-color: #f59e0b;" aria-hidden="true"></span>
                       <span>Net Tx</span>
+                    </span>
+                    <span id="telemetry-legend-gpu" class="legend-chip legend-gpu hidden">
+                      <span class="legend-color-dot" style="background-color: #f43f5e;" aria-hidden="true"></span>
+                      <span>GPU</span>
                     </span>
                   </div>
                   <div class="telemetry-chart-actions">
@@ -873,6 +884,51 @@
 
                   <!-- 3. Per-Core Utilization Display Under CPU Telemetry -->
                   <div id="cpu-cores-grid" class="cpu-cores-grid"></div>
+                </div>
+              </article>
+
+              <hr id="gpu-flow-divider" class="overview-flow-divider hidden" aria-hidden="true" />
+
+              <!-- GPU Telemetry (Auto-hidden on GPU-less hosts) -->
+              <article class="metric-card hidden" id="gpu-metric-card" aria-label="GPU Telemetry">
+                <div id="gpu-chart-container" class="cpu-unified-chart-container gpu-unified-chart-container">
+                  <div class="cpu-chart-header-row">
+                    <div class="cpu-chart-title-group">
+                      <span class="cpu-chart-title">GPU Utilization</span>
+                      <span class="cpu-chart-hint" id="gpu-chart-subtext">60-second rolling grid (% 3D / compute)</span>
+                    </div>
+                    <div class="gpu-chart-header-right">
+                      <span id="gpu-model-badge" class="kind-badge gpu-model-badge">--</span>
+                      <div id="gpu-device-selector" class="cpu-view-toggle-group hidden" role="group" aria-label="Select GPU Device"></div>
+                    </div>
+                  </div>
+                  <canvas id="gpu-unified-canvas" class="cpu-core-canvas gpu-unified-chart-canvas" width="600" height="150" aria-label="GPU utilization 60-second time-series graph"></canvas>
+                </div>
+
+                <div class="cpu-summary-block gpu-summary-block">
+                  <div class="metric-header">
+                    <span class="metric-title">GPU Telemetry</span>
+                    <div class="metric-header-right">
+                      <span id="gpu-vendor-badge" class="kind-badge">--</span>
+                      <span id="gpu-temp-badge" class="kind-badge hidden" title="GPU Temperature">--°C</span>
+                      <span id="gpu-power-badge" class="kind-badge hidden" title="GPU Power Draw">--W</span>
+                      <span id="gpu-clock-badge" class="kind-badge hidden" title="GPU Graphics Clock">-- MHz</span>
+                      <span id="gpu-percent-value" class="metric-value">--%</span>
+                    </div>
+                  </div>
+                  <div class="progress-track" aria-label="GPU usage bar">
+                    <div id="gpu-progress-bar" class="progress-fill gpu-progress-fill" style="width: 0%"></div>
+                  </div>
+                </div>
+
+                <div id="gpu-vram-block" class="gpu-vram-block">
+                  <div class="gpu-vram-header">
+                    <span class="metric-subtext">Dedicated GPU Memory (VRAM)</span>
+                    <span id="gpu-vram-detail" class="metric-subtext mono-text">-- / -- VRAM</span>
+                  </div>
+                  <div class="progress-track gpu-vram-track" aria-label="GPU VRAM usage bar">
+                    <div id="gpu-vram-progress-bar" class="progress-fill gpu-vram-fill" style="width: 0%"></div>
+                  </div>
                 </div>
               </article>
 

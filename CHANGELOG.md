@@ -2,6 +2,16 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [1.10.0] - 2026-12-08
+### Added
+- **Multi-Vendor Non-Root GPU Telemetry Engine (`main.py`, `api.py`)**: Added `get_gpu_metrics()` and `reset_gpu_metrics_cache()` with `0.45s` positive / `30.0s` negative TTL caching, EWMA utilization smoothing (`alpha = 0.55`), NVIDIA `nvidia-smi` CSV parsing (multi-GPU & WSL2 `[N/A]` power/fan tolerance), AMD `amdgpu` sysfs (`/sys/class/drm` + `hwmon` + `rocm-smi` fallback), Intel DRM sysfs GT frequency telemetry, headless/BMC virtual adapter exclusion, `GET /api/gpu`, and wiring into `get_live_telemetry_tick()` and `get_system_metrics_data()`.
+- **Conditional 60s GPU Oscilloscope & Live VRAM/Thermal/Power Telemetry (`static/index.html`, `static/styles.css`, `static/app.js`)**: Added `#gpu-metric-card` and `#gpu-flow-divider` (hidden by default on GPU-less hosts and auto-shown when `available === true`), `drawGpuGraph()` `#10b981` 60-second rolling canvas with sub-pixel glide in `startOscilloscopeGlideLoop()`, multi-GPU `#gpu-device-selector`, VRAM progress bar (`"Shared System Memory"` fallback), and optional thermal/power/clock badges.
+- **7-Day Historical Time-Machine GPU Series (`main.py`, `static/index.html`, `static/app.js`)**: Added SQLite `telemetry_samples` auto-migration (`gpu_percent`, `gpu_mem_percent`, `gpu_temp`), `record_telemetry_sample()` / `get_telemetry_history()` (`has_gpu`, `summary.gpu`, `summary.gpu_temp`), and `#f43f5e` historical chart series, tooltip readout, `#telemetry-stat-gpu-card`, and `#telemetry-legend-gpu`.
+- **Documentation (`README.md`)**: Documented multi-vendor GPU usage graphing and conditional GPU-less host hiding in `README.md`.
+
+### Fixed
+- **QA Quality Gate (`tests/test_gpu_telemetry.py`, `test_main.py`)**: Verified with `616` passing tests, `8` passing subtests, `0` failures, `0` contract errors (`78` API routes / `836` DOM IDs aligned), `0` duplicate HTML IDs, and `PublicRepoHygieneTests` clean.
+
 ## [1.9.0] - 2026-12-08
 ### Added
 - **Persistent Per-PID CPU Delta Engine & Sub-Second SSE Cadence (`main.py`, `api.py`)**: Added monotonic `cpu_times` delta + `0.65 / 0.35` EWMA smoothing with `create_time` PID-reuse checks and exited-PID cache pruning in `get_process_list` (`reset_process_cpu_cache`), sub-second `live_sse_views_worker` cadence (`0.5s` High / `1.0s` Normal / `2.0s` Low), and `proc_sort`/`proc_limit`/`proc_q` sync via `POST /api/stream/subscribe`.

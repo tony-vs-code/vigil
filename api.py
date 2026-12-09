@@ -2045,6 +2045,19 @@ def api_telemetry_live(
         )
 
 
+@app.get("/api/gpu")
+async def api_gpu_metrics(
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    """Return real-time multi-vendor GPU discovery and telemetry metrics."""
+    try:
+        return await asyncio.to_thread(main.get_gpu_metrics)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Error fetching GPU metrics: {exc}"
+        )
+
+
 @app.get("/api/status")
 def api_status(_user: str = Depends(require_auth)) -> dict[str, Any]:
     settings = main.get_app_settings()
