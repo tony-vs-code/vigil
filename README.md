@@ -127,7 +127,7 @@ uv run main.py web --host 0.0.0.0 --port 8000
 
 ## Running Test Suite
 
-Vigil features an extensive cross-tier test suite covering backend logic, FastAPI endpoints, WebSocket streams, and UI contracts:
+Vigil features an extensive cross-tier test suite covering backend logic, FastAPI endpoints, live SSE & WebSocket streams, and UI contracts:
 
 ```bash
 uv run pytest -v

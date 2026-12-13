@@ -17153,5 +17153,125 @@ class HostLogsEngineTests(unittest.TestCase):
             self.assertEqual(bad_resp.status_code, 400)
 
 
+class TestStep1SqliteCacheAndSubprocessTimeouts(unittest.TestCase):
+    """Tests for Step 1.1 SQLite WAL/schema init cache and Step 1.2 subprocess timeouts."""
+
+    def test_sqlite_wal_busy_timeout_and_schema_init_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "wal_cache_test.sqlite3"
+            main.reset_db_init_cache()
+            with patch.object(
+                main, "_initialize_state_db_schema", wraps=main._initialize_state_db_schema
+            ) as mock_init_schema:
+                conn1 = main._connect_state_db(db_path)
+                try:
+                    journal_mode = conn1.execute("PRAGMA journal_mode").fetchone()[0]
+                    busy_timeout = conn1.execute("PRAGMA busy_timeout").fetchone()[0]
+                    self.assertEqual(str(journal_mode).lower(), "wal")
+                    self.assertEqual(int(busy_timeout), 5000)
+                finally:
+                    conn1.close()
+                self.assertEqual(mock_init_schema.call_count, 1)
+
+                # Second connect hits _INITIALIZED_DB_KEYS cache and skips DDL
+                conn2 = main._connect_state_db(db_path)
+                try:
+                    busy_timeout2 = conn2.execute("PRAGMA busy_timeout").fetchone()[0]
+                    self.assertEqual(int(busy_timeout2), 5000)
+                finally:
+                    conn2.close()
+                self.assertEqual(mock_init_schema.call_count, 1)
+
+                # Clearing cache forces DDL check on next connect
+                main.reset_db_init_cache()
+                conn3 = main._connect_state_db(db_path)
+                conn3.close()
+                self.assertEqual(mock_init_schema.call_count, 2)
+
+            # :memory: always initializes schema without caching
+            mem_conn = main._connect_state_db(Path(":memory:"))
+            try:
+                tables = {
+                    r[0]
+                    for r in mem_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                self.assertIn("app_settings", tables)
+            finally:
+                mem_conn.close()
+
+    def test_subprocess_timeouts_raid_duf_git_update_and_openssl(self):
+        # mdadm timeout -> ("error", ...)
+        with (
+            patch.object(main, "resolve_raid_device", return_value="/dev/md0"),
+            patch.object(main, "read_sysfs_raid_state", return_value=None),
+            patch(
+                "main.check_output",
+                side_effect=subprocess.TimeoutExpired(["mdadm"], 10),
+            ) as mock_co,
+        ):
+            status, details = main.check_raid_status()
+            self.assertEqual(status, "error")
+            self.assertIn("timed out", details.lower())
+            self.assertEqual(mock_co.call_args.kwargs.get("timeout"), 10)
+
+        # duf timeout -> "Error getting disk usage: ..."
+        with patch(
+            "main.check_output",
+            side_effect=subprocess.TimeoutExpired(["duf"], 10),
+        ) as mock_duf_co:
+            duf_res = main.get_duf_output()
+            self.assertIn("Error getting disk usage:", duf_res)
+            self.assertEqual(mock_duf_co.call_args.kwargs.get("timeout"), 10)
+
+        # git fetch timeout + GIT_TERMINAL_PROMPT=0
+        seen_calls = []
+
+        def fake_git(cmd, *args, **kwargs):
+            seen_calls.append((cmd, kwargs))
+            if cmd[:3] == ["git", "fetch", "origin"]:
+                raise subprocess.TimeoutExpired(cmd, 15)
+            if cmd[:3] == ["git", "tag", "-l"]:
+                return b"v1.0.0\n"
+            return b""
+
+        with (
+            patch.object(
+                main,
+                "get_current_version_info",
+                return_value={"version": "1.0.0", "commit": "abc1234"},
+            ),
+            patch.object(main, "check_output", side_effect=fake_git),
+            patch.object(main, "_fetch_latest_github_release", return_value=None),
+        ):
+            upd = main.check_for_release_update()
+            self.assertFalse(upd["update_available"])
+
+        fetch_calls = [kw for cmd, kw in seen_calls if cmd[:3] == ["git", "fetch", "origin"]]
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertEqual(fetch_calls[0].get("timeout"), 15)
+        self.assertEqual(fetch_calls[0].get("env", {}).get("GIT_TERMINAL_PROMPT"), "0")
+
+        # decrypt_secret timeout -> ""
+        import base64
+        import hashlib
+        import hmac as _hmac
+
+        salt = b"0" * 16
+        iv = b"1" * 16
+        ct = b"2" * 16
+        master_key = main._derive_registry_master_key()
+        _, mac_key = main._derive_record_keys(master_key, salt)
+        mac = _hmac.new(mac_key, b"v1:" + salt + iv + ct, hashlib.sha256).digest()
+        payload = main._SECRET_ENCRYPTION_PREFIX + base64.urlsafe_b64encode(salt + iv + mac + ct).decode("ascii")
+        with patch(
+            "main.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["openssl"], 10),
+        ) as mock_run:
+            self.assertEqual(main.decrypt_secret(payload), "")
+            self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 10)
+
+
 if __name__ == "__main__":
     unittest.main()

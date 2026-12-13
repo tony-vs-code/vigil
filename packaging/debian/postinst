@@ -16,7 +16,7 @@ case "$1" in
                     --shell /usr/sbin/nologin vigil
         fi
 
-        for grp_name in docker systemd-journal adm disk; do
+        for grp_name in docker systemd-journal adm disk video render; do
             if getent group "$grp_name" >/dev/null 2>&1; then
                 usermod -aG "$grp_name" vigil >/dev/null 2>&1 || true
             fi

@@ -12,7 +12,7 @@ import sqlite3
 from subprocess import CalledProcessError
 import threading
 import time
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional, Union
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import psutil
+from starlette.middleware.gzip import GZipMiddleware
 
 import main
 
@@ -101,6 +102,9 @@ async def docker_events_listener(
                             main.docker_manager.invalidate_cache()
                             actor = event.get("Actor", {})
                             attributes = actor.get("Attributes", {})
+                            docker_status = await asyncio.to_thread(
+                                main.docker_mgr.get_status
+                            )
                             notification_payload = {
                                 "type": "docker_event",
                                 "event": {
@@ -110,7 +114,7 @@ async def docker_events_listener(
                                     "name": attributes.get("name", ""),
                                     "time": event.get("time", time.time()),
                                 },
-                                "docker": main.docker_mgr.get_status(),
+                                "docker": docker_status,
                             }
                             await ws_manager.broadcast(notification_payload)
                             await sse_manager.broadcast("docker_event", notification_payload)
@@ -274,10 +278,10 @@ async def notifications_evaluator_loop() -> None:
     while True:
         sample = None
         try:
-            sample = main.record_telemetry_sample()
+            sample = await asyncio.to_thread(main.record_telemetry_sample)
             _eval_loop_count += 1
             if _eval_loop_count % 120 == 0:
-                main.prune_telemetry_samples(7)
+                await asyncio.to_thread(main.prune_telemetry_samples, 7)
         except Exception as exc:
             logging.debug(f"Telemetry collector in evaluator loop error: {exc}")
 
@@ -297,7 +301,7 @@ async def notifications_evaluator_loop() -> None:
         try:
             await main.evaluate_threshold_alerts()
             await main.evaluate_scheduled_reports()
-            cron_runs = main.evaluate_due_cron_jobs()
+            cron_runs = await asyncio.to_thread(main.evaluate_due_cron_jobs)
             if cron_runs:
                 await _broadcast_module("backups")
         except asyncio.CancelledError:
@@ -363,7 +367,30 @@ async def lifespan(app: FastAPI):
                 pass
 
 
+class SSESafeGZipMiddleware:
+    """ASGI middleware applying GZip compression while bypassing SSE streams and WebSockets."""
+
+    def __init__(self, app: Any, minimum_size: int = 1000) -> None:
+        self.app = app
+        self.gzip_middleware = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path in ("/api/stream", "/api/events", "/api/stream/events"):
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope.get("headers", ()):
+            if name.lower() == b"accept" and b"text/event-stream" in value.lower():
+                await self.app(scope, receive, send)
+                return
+        await self.gzip_middleware(scope, receive, send)
+
+
 app = FastAPI(title="Vigil", lifespan=lifespan)
+app.add_middleware(SSESafeGZipMiddleware, minimum_size=1000)
 
 
 class ConnectionManager:
@@ -479,6 +506,37 @@ class SSEManager:
 
         item = (event, data)
         for queue in subscribers:
+            try:
+                queue.put_nowait(item)
+            except asyncio.QueueFull:
+                try:
+                    queue.get_nowait()
+                    queue.put_nowait(item)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    async def send_to_queues(
+        self, queues: Iterable[asyncio.Queue], event: str, data: Any
+    ) -> None:
+        """Send an event and its data payload to specific subscriber queues asynchronously."""
+        target_queues: list[asyncio.Queue] = []
+        seen: set[int] = set()
+        for queue in queues:
+            if queue is None:
+                continue
+            qid = id(queue)
+            if qid in seen:
+                continue
+            seen.add(qid)
+            target_queues.append(queue)
+
+        if not target_queues:
+            return
+
+        item = (event, data)
+        for queue in target_queues:
             try:
                 queue.put_nowait(item)
             except asyncio.QueueFull:
@@ -1002,18 +1060,47 @@ def _build_full_snapshot() -> dict[str, Any]:
     }
 
 
-async def _build_module_update(module_name: str) -> dict[str, Any]:
+_UNSET = object()
+
+
+def _get_unmapped_sse_queues() -> list[asyncio.Queue]:
+    """Return active SSE queues that are not mapped to an explicit client_id."""
+    mapped = set(_sse_client_queues.values())
+    return [q for q in sse_manager.subscribers if q not in mapped]
+
+
+def _prune_orphan_sse_subscriptions(max_age: float = 300.0) -> None:
+    """Prune stale SSE subscriptions that have no live stream queue and exceed max_age."""
+    now = time.time()
+    stale_cids = [
+        cid
+        for cid, sub in list(_sse_subscriptions.items())
+        if cid not in _sse_client_queues
+        and (now - float(sub.get("updated_at") or 0.0)) > max_age
+    ]
+    for cid in stale_cids:
+        _sse_subscriptions.pop(cid, None)
+
+
+async def _build_module_update(
+    module_name: str,
+    proc_sort: Any = _UNSET,
+    proc_limit: Any = _UNSET,
+    proc_q: Any = _UNSET,
+    log_params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     mod = (module_name or "").strip().lower()
     if mod == "system":
+        system_metrics = await asyncio.to_thread(get_system_metrics)
         return {
             "type": "module_update",
             "module": "system",
-            "system": get_system_metrics(),
+            "system": system_metrics,
         }
     if mod in ("raid", "disks"):
-        raid = _get_raid_summary()
+        raid = await asyncio.to_thread(_get_raid_summary)
         adaptive_fast = raid.get("status") in ("recovering", "resyncing", "degraded")
-        intervals = main.get_refresh_intervals()
+        intervals = await asyncio.to_thread(main.get_refresh_intervals)
         effective_interval = (
             min(intervals["raid"], 5)
             if adaptive_fast and intervals["raid"] > 0
@@ -1027,12 +1114,17 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
             "effective_interval": effective_interval,
         }
     if mod in ("notifications", "schedule", "notification_state", "history"):
+        notif_state = await asyncio.to_thread(_get_formatted_notification_state)
+        notif_history = await asyncio.to_thread(_get_formatted_history, 20)
+        notif_center = await asyncio.to_thread(
+            main.get_masked_notification_center_config
+        )
         return {
             "type": "module_update",
             "module": "notifications",
-            "notification_state": _get_formatted_notification_state(),
-            "history": _get_formatted_history(20),
-            "notification_center": main.get_masked_notification_center_config(),
+            "notification_state": notif_state,
+            "history": notif_history,
+            "notification_center": notif_center,
         }
     if mod == "docker_full":
         docker_status = await asyncio.to_thread(main.docker_mgr.get_status)
@@ -1069,13 +1161,33 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
             "services": services_data,
         }
     if mod in ("processes", "process"):
-        proc_sort, proc_limit, proc_q = _get_active_process_query_params()
-        if proc_sort != "cpu" or proc_limit != 50 or proc_q is not None:
+        if proc_sort is _UNSET or proc_limit is _UNSET or proc_q is _UNSET:
+            def_sort, def_limit, def_q = _get_active_process_query_params()
+        else:
+            def_sort, def_limit, def_q = "cpu", 50, None
+        eff_sort = (
+            def_sort
+            if proc_sort is _UNSET
+            else (str(proc_sort or "cpu").strip().lower() or "cpu")
+        )
+        if proc_limit is _UNSET:
+            eff_limit = def_limit
+        else:
+            try:
+                eff_limit = max(1, min(int(proc_limit or 50), 200))
+            except (TypeError, ValueError):
+                eff_limit = def_limit
+        if proc_q is _UNSET:
+            eff_q = def_q
+        else:
+            eff_q = (str(proc_q).strip() or None) if proc_q is not None else None
+
+        if eff_sort != "cpu" or eff_limit != 50 or eff_q is not None:
             processes_data = await asyncio.to_thread(
                 main.get_process_list,
-                sort=proc_sort,
-                limit=proc_limit,
-                q=proc_q,
+                sort=eff_sort,
+                limit=eff_limit,
+                q=eff_q,
             )
         else:
             processes_data = await asyncio.to_thread(main.get_process_list)
@@ -1132,17 +1244,32 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
             "total": total_count,
         }
     if mod == "logs":
-        log_params = _get_active_log_query_params()
+        if log_params is not None:
+            try:
+                eff_limit = max(1, min(int(log_params.get("limit") or 200), 1000))
+            except (TypeError, ValueError):
+                eff_limit = 200
+            eff_log_params = {
+                "source": str(log_params.get("source") or "all").strip().lower() or "all",
+                "unit": str(log_params.get("unit") or "").strip(),
+                "file_name": str(log_params.get("file_name") or "").strip(),
+                "severity": str(log_params.get("severity") or "all").strip().lower() or "all",
+                "since": str(log_params.get("since") or "1h").strip() or "1h",
+                "q": str(log_params.get("q") or "").strip(),
+                "limit": eff_limit,
+            }
+        else:
+            eff_log_params = _get_active_log_query_params()
         try:
             logs_data = await asyncio.to_thread(
                 main.query_host_logs,
-                source=log_params["source"],
-                unit=log_params["unit"],
-                file_name=log_params["file_name"],
-                severity=log_params["severity"],
-                since=log_params["since"],
-                q=log_params["q"],
-                limit=log_params["limit"],
+                source=eff_log_params["source"],
+                unit=eff_log_params["unit"],
+                file_name=eff_log_params["file_name"],
+                severity=eff_log_params["severity"],
+                since=eff_log_params["since"],
+                q=eff_log_params["q"],
+                limit=eff_log_params["limit"],
             )
         except ValueError as exc:
             logs_data = {
@@ -1160,9 +1287,9 @@ async def _build_module_update(module_name: str) -> dict[str, Any]:
                     "info": 0,
                     "debug": 0,
                 },
-                "filters": log_params,
+                "filters": eff_log_params,
                 "source_meta": {
-                    "active_source": log_params["source"],
+                    "active_source": eff_log_params["source"],
                     "journald_queried": False,
                     "journald_available": False,
                     "files_queried": [],
@@ -1226,14 +1353,24 @@ def _compute_module_payload_hash(payload: Any) -> str:
     return hashlib.sha1(serialized.encode("utf-8")).hexdigest()
 
 
-async def _emit_sse_module_if_changed(module_name: str) -> Optional[dict[str, Any]]:
-    """Build a module update payload and broadcast to SSE only if its hash changed."""
+async def _emit_sse_module_if_changed(
+    module_name: str,
+    *,
+    target_queues: Optional[list[asyncio.Queue]] = None,
+    hash_key: Optional[str] = None,
+    build_kwargs: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Build a module update payload and emit to SSE only if its hash changed."""
     try:
-        payload = await _build_module_update(module_name)
+        payload = await _build_module_update(module_name, **(build_kwargs or {}))
         payload_hash = _compute_module_payload_hash(payload)
-        if _last_sse_module_hashes.get(module_name) != payload_hash:
-            _last_sse_module_hashes[module_name] = payload_hash
-            await sse_manager.broadcast("module_update", payload)
+        dedup_key = hash_key or module_name
+        if _last_sse_module_hashes.get(dedup_key) != payload_hash:
+            _last_sse_module_hashes[dedup_key] = payload_hash
+            if target_queues is not None:
+                await sse_manager.send_to_queues(target_queues, "module_update", payload)
+            else:
+                await sse_manager.broadcast("module_update", payload)
         return payload
     except Exception as exc:
         logging.debug(f"Live SSE module '{module_name}' error: {exc}")
@@ -1265,6 +1402,7 @@ async def live_sse_views_worker() -> None:
 
     while True:
         try:
+            _prune_orphan_sse_subscriptions(300.0)
             if sse_manager.subscriber_count == 0:
                 _last_sse_module_hashes.clear()
                 _last_sse_container_logs.clear()
@@ -1277,16 +1415,18 @@ async def live_sse_views_worker() -> None:
             tick_step = min(0.5, max(0.1, stream_interval))
             await asyncio.sleep(tick_step)
 
+            _prune_orphan_sse_subscriptions(300.0)
             if sse_manager.subscriber_count == 0:
                 continue
 
             for key in elapsed:
                 elapsed[key] += tick_step
 
-            subs_snapshot = list(_sse_subscriptions.values())
+            subs_items = list(_sse_subscriptions.items())
+            unmapped_queues = _get_unmapped_sse_queues()
             active_views = {
                 str(sub.get("view") or "overview").strip().lower()
-                for sub in subs_snapshot
+                for _, sub in subs_items
             }
             if not active_views:
                 active_views = {"overview"}
@@ -1295,16 +1435,84 @@ async def live_sse_views_worker() -> None:
                 for view_name in active_views
                 if (mod := _map_view_to_module(view_name)) is not None
             }
-            active_container_ids = {
-                str(sub.get("container_id")).strip()
-                for sub in subs_snapshot
-                if sub.get("container_id") and str(sub.get("container_id")).strip()
+
+            module_mapped_queues: dict[str, list[asyncio.Queue]] = {}
+            proc_groups: dict[tuple[str, int, Optional[str]], list[asyncio.Queue]] = {}
+            log_groups: dict[tuple[str, str, str, str, str, str, int], list[asyncio.Queue]] = {}
+            container_log_queues: dict[str, list[asyncio.Queue]] = {}
+
+            for cid, sub in subs_items:
+                mod = _map_view_to_module(str(sub.get("view") or ""))
+                q_for_cid = _sse_client_queues.get(cid)
+                if mod:
+                    if q_for_cid is not None:
+                        module_mapped_queues.setdefault(mod, []).append(q_for_cid)
+                    if mod == "processes":
+                        p_sort = str(sub.get("proc_sort") or "cpu").strip().lower() or "cpu"
+                        try:
+                            p_limit = max(1, min(int(sub.get("proc_limit") or 50), 200))
+                        except (TypeError, ValueError):
+                            p_limit = 50
+                        p_q_raw = sub.get("proc_q")
+                        p_q = (str(p_q_raw).strip() or None) if p_q_raw is not None else None
+                        p_list = proc_groups.setdefault((p_sort, p_limit, p_q), [])
+                        if q_for_cid is not None:
+                            p_list.append(q_for_cid)
+                    elif mod == "logs":
+                        try:
+                            l_limit = max(1, min(int(sub.get("log_limit") or 200), 1000))
+                        except (TypeError, ValueError):
+                            l_limit = 200
+                        l_key = (
+                            str(sub.get("log_source") or "all").strip().lower() or "all",
+                            str(sub.get("log_unit") or "").strip(),
+                            str(sub.get("log_file") or "").strip(),
+                            str(sub.get("log_severity") or "all").strip().lower() or "all",
+                            str(sub.get("log_since") or "1h").strip() or "1h",
+                            str(sub.get("log_q") or "").strip(),
+                            l_limit,
+                        )
+                        l_list = log_groups.setdefault(l_key, [])
+                        if q_for_cid is not None:
+                            l_list.append(q_for_cid)
+
+                c_id_val = str(sub.get("container_id") or "").strip()
+                if c_id_val:
+                    c_list = container_log_queues.setdefault(c_id_val, [])
+                    if q_for_cid is not None:
+                        c_list.append(q_for_cid)
+
+            active_container_ids = set(container_log_queues.keys())
+
+            active_proc_hash_keys = {
+                f"processes:{p_sort}:{p_limit}:{p_q or ''}"
+                for p_sort, p_limit, p_q in proc_groups
             }
+            for stale_key in [
+                k
+                for k in list(_last_sse_module_hashes)
+                if k.startswith("processes:") and k not in active_proc_hash_keys
+            ]:
+                _last_sse_module_hashes.pop(stale_key, None)
 
             if "processes" in active_view_modules:
                 if elapsed["processes"] >= stream_interval:
                     elapsed["processes"] = 0.0
-                    await _emit_sse_module_if_changed("processes")
+                    for (p_sort, p_limit, p_q), mapped_queues in proc_groups.items():
+                        target_queues = [*mapped_queues, *unmapped_queues]
+                        if not target_queues:
+                            continue
+                        hash_key = f"processes:{p_sort}:{p_limit}:{p_q or ''}"
+                        await _emit_sse_module_if_changed(
+                            "processes",
+                            target_queues=target_queues,
+                            hash_key=hash_key,
+                            build_kwargs={
+                                "proc_sort": p_sort,
+                                "proc_limit": p_limit,
+                                "proc_q": p_q,
+                            },
+                        )
             else:
                 elapsed["processes"] = 0.0
 
@@ -1313,16 +1521,56 @@ async def live_sse_views_worker() -> None:
                 docker_full_interval = max(1.5, stream_interval * 2.0)
                 if elapsed["docker_full"] >= docker_full_interval:
                     elapsed["docker_full"] = 0.0
-                    await _emit_sse_module_if_changed("docker_full")
+                    target_queues = [
+                        *module_mapped_queues.get("docker_full", []),
+                        *unmapped_queues,
+                    ]
+                    if target_queues:
+                        await _emit_sse_module_if_changed(
+                            "docker_full", target_queues=target_queues
+                        )
                     ran_docker_full_this_tick = True
             else:
                 elapsed["docker_full"] = 0.0
+
+            active_log_hash_keys = {
+                f"logs:{l_source}:{l_unit}:{l_file}:{l_severity}:{l_since}:{l_q}:{l_limit}"
+                for l_source, l_unit, l_file, l_severity, l_since, l_q, l_limit in log_groups
+            }
+            for stale_key in [
+                k
+                for k in list(_last_sse_module_hashes)
+                if k.startswith("logs:") and k not in active_log_hash_keys
+            ]:
+                _last_sse_module_hashes.pop(stale_key, None)
 
             if "logs" in active_view_modules:
                 host_logs_interval = max(1.5, stream_interval * 1.5)
                 if elapsed["host_logs"] >= host_logs_interval:
                     elapsed["host_logs"] = 0.0
-                    await _emit_sse_module_if_changed("logs")
+                    for l_key, mapped_queues in log_groups.items():
+                        target_queues = [*mapped_queues, *unmapped_queues]
+                        if not target_queues:
+                            continue
+                        l_source, l_unit, l_file, l_severity, l_since, l_q, l_limit = l_key
+                        sig = f"{l_source}:{l_unit}:{l_file}:{l_severity}:{l_since}:{l_q}:{l_limit}"
+                        hash_key = f"logs:{sig}"
+                        await _emit_sse_module_if_changed(
+                            "logs",
+                            target_queues=target_queues,
+                            hash_key=hash_key,
+                            build_kwargs={
+                                "log_params": {
+                                    "source": l_source,
+                                    "unit": l_unit,
+                                    "file_name": l_file,
+                                    "severity": l_severity,
+                                    "since": l_since,
+                                    "q": l_q,
+                                    "limit": l_limit,
+                                }
+                            },
+                        )
             else:
                 elapsed["host_logs"] = 0.0
 
@@ -1331,7 +1579,14 @@ async def live_sse_views_worker() -> None:
                 elapsed["view_modules"] = 0.0
                 for mod in other_view_modules:
                     if mod in active_view_modules:
-                        await _emit_sse_module_if_changed(mod)
+                        target_queues = [
+                            *module_mapped_queues.get(mod, []),
+                            *unmapped_queues,
+                        ]
+                        if target_queues:
+                            await _emit_sse_module_if_changed(
+                                mod, target_queues=target_queues
+                            )
 
             intervals = main.get_refresh_intervals()
             if intervals.get("system", 0) > 0 and elapsed["system"] >= intervals["system"]:
@@ -1382,14 +1637,20 @@ async def live_sse_views_worker() -> None:
                         )
                         if _last_sse_container_logs.get(cid) != logs_text:
                             _last_sse_container_logs[cid] = logs_text
-                            await sse_manager.broadcast(
-                                "container_logs",
-                                {
-                                    "type": "container_logs",
-                                    "container_id": cid,
-                                    "logs": logs_text,
-                                },
-                            )
+                            target_queues = [
+                                *container_log_queues.get(cid, []),
+                                *unmapped_queues,
+                            ]
+                            if target_queues:
+                                await sse_manager.send_to_queues(
+                                    target_queues,
+                                    "container_logs",
+                                    {
+                                        "type": "container_logs",
+                                        "container_id": cid,
+                                        "logs": logs_text,
+                                    },
+                                )
                     except Exception as exc:
                         logging.debug(
                             f"Live SSE views worker container logs error ({cid}): {exc}"
@@ -2162,15 +2423,16 @@ async def api_update_notification_center(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     updates = payload.model_dump(exclude_unset=True)
-    updated = main.update_notification_center_config(updates)
-    main.record_audit_event(
+    updated = await asyncio.to_thread(main.update_notification_center_config, updates)
+    await asyncio.to_thread(
+        main.record_audit_event,
         "notifications.update",
         "Notification center settings updated",
         actor=_user,
         severity="info",
     )
     await _broadcast_module("notifications")
-    return main.get_masked_notification_center_config(updated)
+    return await asyncio.to_thread(main.get_masked_notification_center_config, updated)
 
 
 @app.post("/api/notifications/test")
@@ -2517,10 +2779,58 @@ async def set_stream_subscribe_endpoint(
         entry["container_id"] = payload.container_id.strip()
 
     target_mod = _map_view_to_module(entry["view"])
+    unmapped_queues = _get_unmapped_sse_queues()
     if target_mod and sse_manager.subscriber_count > 0:
-        mod_payload = await _build_module_update(target_mod)
-        _last_sse_module_hashes[target_mod] = _compute_module_payload_hash(mod_payload)
-        await sse_manager.broadcast("module_update", mod_payload)
+        if target_mod == "processes":
+            p_sort = str(entry.get("proc_sort") or "cpu").strip().lower() or "cpu"
+            try:
+                p_limit = max(1, min(int(entry.get("proc_limit") or 50), 200))
+            except (TypeError, ValueError):
+                p_limit = 50
+            p_q_raw = entry.get("proc_q")
+            p_q = (str(p_q_raw).strip() or None) if p_q_raw is not None else None
+            mod_payload = await _build_module_update(
+                "processes", proc_sort=p_sort, proc_limit=p_limit, proc_q=p_q
+            )
+            dedup_key = f"processes:{p_sort}:{p_limit}:{p_q or ''}"
+        elif target_mod == "logs":
+            try:
+                l_limit = max(1, min(int(entry.get("log_limit") or 200), 1000))
+            except (TypeError, ValueError):
+                l_limit = 200
+            c_log_params = {
+                "source": str(entry.get("log_source") or "all").strip().lower() or "all",
+                "unit": str(entry.get("log_unit") or "").strip(),
+                "file_name": str(entry.get("log_file") or "").strip(),
+                "severity": str(entry.get("log_severity") or "all").strip().lower() or "all",
+                "since": str(entry.get("log_since") or "1h").strip() or "1h",
+                "q": str(entry.get("log_q") or "").strip(),
+                "limit": l_limit,
+            }
+            mod_payload = await _build_module_update("logs", log_params=c_log_params)
+            sig = (
+                f"{c_log_params['source']}:{c_log_params['unit']}:"
+                f"{c_log_params['file_name']}:{c_log_params['severity']}:"
+                f"{c_log_params['since']}:{c_log_params['q']}:{c_log_params['limit']}"
+            )
+            dedup_key = f"logs:{sig}"
+        else:
+            mod_payload = await _build_module_update(target_mod)
+            dedup_key = target_mod
+
+        _last_sse_module_hashes[dedup_key] = _compute_module_payload_hash(mod_payload)
+        if cid in _sse_client_queues:
+            await sse_manager.send_to_queues(
+                [_sse_client_queues[cid], *unmapped_queues],
+                "module_update",
+                mod_payload,
+            )
+        elif unmapped_queues:
+            await sse_manager.send_to_queues(
+                unmapped_queues, "module_update", mod_payload
+            )
+        elif not _sse_client_queues:
+            await sse_manager.broadcast("module_update", mod_payload)
 
     if entry["container_id"] and sse_manager.subscriber_count > 0:
         try:
@@ -2530,14 +2840,23 @@ async def set_stream_subscribe_endpoint(
                 200,
             )
             _last_sse_container_logs[entry["container_id"]] = logs_text
-            await sse_manager.broadcast(
-                "container_logs",
-                {
-                    "type": "container_logs",
-                    "container_id": entry["container_id"],
-                    "logs": logs_text,
-                },
-            )
+            logs_payload = {
+                "type": "container_logs",
+                "container_id": entry["container_id"],
+                "logs": logs_text,
+            }
+            if cid in _sse_client_queues:
+                await sse_manager.send_to_queues(
+                    [_sse_client_queues[cid], *unmapped_queues],
+                    "container_logs",
+                    logs_payload,
+                )
+            elif unmapped_queues:
+                await sse_manager.send_to_queues(
+                    unmapped_queues, "container_logs", logs_payload
+                )
+            elif not _sse_client_queues:
+                await sse_manager.broadcast("container_logs", logs_payload)
         except Exception as exc:
             logging.debug(f"Error fetching subscribed SSE container logs: {exc}")
 
@@ -3624,7 +3943,7 @@ async def api_docker_test_registry_ad_hoc(
     target_label = url
 
     if registry_id:
-        existing = main.get_container_registry(registry_id)
+        existing = await asyncio.to_thread(main.get_container_registry, registry_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Container registry not found")
         target_label = url or existing["url"]
@@ -3647,7 +3966,8 @@ async def api_docker_test_registry_ad_hoc(
         token=payload.token or "",
         test_image=payload.test_image or "",
     )
-    main.record_audit_event(
+    await asyncio.to_thread(
+        main.record_audit_event,
         "docker.registry.test",
         f"Tested container registry '{target_label}': {result.get('status')} ({result.get('message')})",
         actor=_user,
@@ -3663,7 +3983,7 @@ async def api_docker_test_registry_ad_hoc(
     )
     response = dict(result)
     if registry_id:
-        updated = main.get_container_registry(registry_id)
+        updated = await asyncio.to_thread(main.get_container_registry, registry_id)
         if updated:
             response["registry"] = updated
     return response
@@ -3745,7 +4065,7 @@ async def api_docker_test_registry_by_id(
     payload: Optional[ContainerRegistryTestRequest] = None,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
-    existing = main.get_container_registry(registry_id)
+    existing = await asyncio.to_thread(main.get_container_registry, registry_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Container registry not found")
 
@@ -3756,7 +4076,8 @@ async def api_docker_test_registry_by_id(
         token=(payload.token or "") if payload else "",
         test_image=(payload.test_image or "") if payload else "",
     )
-    main.record_audit_event(
+    await asyncio.to_thread(
+        main.record_audit_event,
         "docker.registry.test",
         f"Tested container registry '{existing['name']}': {result.get('status')} ({result.get('message')})",
         actor=_user,
@@ -3771,7 +4092,7 @@ async def api_docker_test_registry_by_id(
             "status_code": result.get("status_code"),
         },
     )
-    updated = main.get_container_registry(registry_id)
+    updated = await asyncio.to_thread(main.get_container_registry, registry_id)
     response = dict(result)
     if updated:
         response["registry"] = updated
@@ -3803,8 +4124,11 @@ async def api_service_action(
     session_key, _, _ = _extract_session_context(request, _user)
     try:
         kwargs = {"session_key": session_key} if _accepts_kwarg(main.execute_service_action, "session_key") else {}
-        res = main.execute_service_action(service_name, payload.action, **kwargs)
-        main.record_audit_event(
+        res = await asyncio.to_thread(
+            main.execute_service_action, service_name, payload.action, **kwargs
+        )
+        await asyncio.to_thread(
+            main.record_audit_event,
             "service.action",
             f"Service '{res['service']}' action '{res['action']}' executed",
             actor=_user,
@@ -4607,7 +4931,8 @@ async def api_create_probe(
     ssl_check = True if payload.ssl_check is None else bool(payload.ssl_check)
     enabled = True if payload.enabled is None else bool(payload.enabled)
 
-    probe = main.create_sentinel_probe(
+    probe = await asyncio.to_thread(
+        main.create_sentinel_probe,
         name=name,
         type=probe_type,
         target=target,
@@ -4623,18 +4948,19 @@ async def api_create_probe(
 
     try:
         initial_result = await main.execute_probe(probe)
-        main.record_probe_check(probe["id"], initial_result)
+        await asyncio.to_thread(main.record_probe_check, probe["id"], initial_result)
     except Exception as exc:
         logging.warning(f"Initial probe execution encountered error: {exc}")
 
-    main.record_audit_event(
+    await asyncio.to_thread(
+        main.record_audit_event,
         "sentinel.probe.create",
         f"Created sentinel probe '{name}' ({probe_type}: {target})",
         actor=_user,
         metadata={"probe_id": probe["id"], "name": name, "type": probe_type, "target": target},
     )
 
-    enriched = main.get_sentinel_probe_enriched(probe["id"])
+    enriched = await asyncio.to_thread(main.get_sentinel_probe_enriched, probe["id"])
     await _broadcast_module("probes")
     return enriched or probe
 
@@ -4656,7 +4982,7 @@ async def api_update_probe(
     payload: ProbeUpdateRequest,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
-    existing = main.get_sentinel_probe(probe_id)
+    existing = await asyncio.to_thread(main.get_sentinel_probe, probe_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Probe not found")
 
@@ -4683,14 +5009,15 @@ async def api_update_probe(
     if "timeout_seconds" in updates and updates["timeout_seconds"] is not None:
         updates["timeout_seconds"] = max(1, min(60, int(updates["timeout_seconds"])))
 
-    updated = main.update_sentinel_probe(probe_id, updates)
-    main.record_audit_event(
+    updated = await asyncio.to_thread(main.update_sentinel_probe, probe_id, updates)
+    await asyncio.to_thread(
+        main.record_audit_event,
         "sentinel.probe.update",
         f"Updated sentinel probe '{existing['name']}' (ID: {probe_id})",
         actor=_user,
         metadata={"probe_id": probe_id, "updated_fields": list(updates.keys())},
     )
-    enriched = main.get_sentinel_probe_enriched(probe_id)
+    enriched = await asyncio.to_thread(main.get_sentinel_probe_enriched, probe_id)
     await _broadcast_module("probes")
     return enriched or (updated or existing)
 
@@ -4700,12 +5027,13 @@ async def api_delete_probe(
     probe_id: int,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
-    probe = main.get_sentinel_probe(probe_id)
+    probe = await asyncio.to_thread(main.get_sentinel_probe, probe_id)
     if not probe:
         raise HTTPException(status_code=404, detail="Probe not found")
 
-    main.delete_sentinel_probe(probe_id)
-    main.record_audit_event(
+    await asyncio.to_thread(main.delete_sentinel_probe, probe_id)
+    await asyncio.to_thread(
+        main.record_audit_event,
         "sentinel.probe.delete",
         f"Deleted sentinel probe '{probe['name']}' (ID: {probe_id})",
         actor=_user,
@@ -4720,12 +5048,12 @@ async def api_test_probe(
     probe_id: int,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
-    probe = main.get_sentinel_probe(probe_id)
+    probe = await asyncio.to_thread(main.get_sentinel_probe, probe_id)
     if not probe:
         raise HTTPException(status_code=404, detail="Probe not found")
 
     result = await main.execute_probe(probe)
-    main.record_probe_check(probe_id, result)
+    await asyncio.to_thread(main.record_probe_check, probe_id, result)
     await _broadcast_module("probes")
     return {
         "ok": result.get("status") in ("up", "degraded"),
@@ -5016,7 +5344,8 @@ async def api_run_backup(
         else (str(_user) if _user else "admin")
     )
     try:
-        archive = main.create_backup_archive(
+        archive = await asyncio.to_thread(
+            main.create_backup_archive,
             target_type=payload.target_type,
             source_path=payload.source_path,
             stack_name=payload.stack_name,
@@ -5052,7 +5381,8 @@ async def api_save_backup_target(
         else (str(_user) if _user else "admin")
     )
     try:
-        target = main.save_backup_target(
+        target = await asyncio.to_thread(
+            main.save_backup_target,
             payload.model_dump(),
             actor=actor,
         )
@@ -5084,7 +5414,9 @@ async def api_delete_backup_target(
         else (str(_user) if _user else "admin")
     )
     try:
-        res = main.delete_backup_target(target_id=target_id, actor=actor)
+        res = await asyncio.to_thread(
+            main.delete_backup_target, target_id=target_id, actor=actor
+        )
         await _broadcast_module("backups")
         return res
     except ValueError as exc:
@@ -5142,7 +5474,8 @@ async def api_restore_backup_archive(
     )
     try:
         kwargs = {"session_key": session_key} if _accepts_kwarg(main.restore_backup_archive, "session_key") else {}
-        res = main.restore_backup_archive(
+        res = await asyncio.to_thread(
+            main.restore_backup_archive,
             filename=filename,
             destination_path=dest_path,
             actor=actor,
@@ -5184,7 +5517,9 @@ async def api_delete_backup_archive(
         else (str(_user) if _user else "admin")
     )
     try:
-        res = main.delete_backup_archive(filename=filename, actor=actor)
+        res = await asyncio.to_thread(
+            main.delete_backup_archive, filename=filename, actor=actor
+        )
         await _broadcast_module("backups")
         return res
     except FileNotFoundError as exc:
@@ -5225,7 +5560,8 @@ async def api_save_cron_job(
         else (str(_user) if _user else "admin")
     )
     try:
-        job = main.create_or_update_cron_job(
+        job = await asyncio.to_thread(
+            main.create_or_update_cron_job,
             payload.model_dump(),
             actor=actor,
         )
@@ -5260,7 +5596,8 @@ async def api_update_cron_job(
     try:
         data = payload.model_dump()
         data["id"] = int(job_id)
-        job = main.create_or_update_cron_job(
+        job = await asyncio.to_thread(
+            main.create_or_update_cron_job,
             data,
             actor=actor,
         )
@@ -5294,7 +5631,9 @@ async def api_toggle_cron_job(
     )
     enabled = payload.enabled if payload is not None else None
     try:
-        job = main.toggle_cron_job(job_id=job_id, enabled=enabled, actor=actor)
+        job = await asyncio.to_thread(
+            main.toggle_cron_job, job_id=job_id, enabled=enabled, actor=actor
+        )
         await _broadcast_module("backups")
         return {
             "success": True,
@@ -5321,8 +5660,11 @@ async def api_run_cron_job_now(
         else (str(_user) if _user else "admin")
     )
     try:
-        run = main.run_cron_job_now(
-            job_id=job_id, trigger_source="manual", actor=actor
+        run = await asyncio.to_thread(
+            main.run_cron_job_now,
+            job_id=job_id,
+            trigger_source="manual",
+            actor=actor,
         )
         await _broadcast_module("backups")
         return {
@@ -5350,7 +5692,9 @@ async def api_delete_cron_job(
         else (str(_user) if _user else "admin")
     )
     try:
-        res = main.delete_cron_job(job_id=job_id, actor=actor)
+        res = await asyncio.to_thread(
+            main.delete_cron_job, job_id=job_id, actor=actor
+        )
         await _broadcast_module("backups")
         return res
     except ValueError as exc:
@@ -5373,7 +5717,13 @@ class CacheControlStaticFiles(StaticFiles):
         response = super().file_response(
             full_path, stat_result, scope, status_code=status_code
         )
-        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        query_string = scope.get("query_string", b"") if isinstance(scope, dict) else b""
+        if isinstance(query_string, str):
+            query_string = query_string.encode("latin-1", errors="ignore")
+        if b"v=" in query_string:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
 
 
