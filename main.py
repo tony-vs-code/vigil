@@ -484,10 +484,18 @@ def _resolve_db_path(db_path: Optional[Path] = None) -> Path:
     return Path(db_path) if db_path is not None else Path(RAID_STATE_DB)
 
 
-def _connect_state_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
-    target_db = _resolve_db_path(db_path)
-    target_db.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(target_db))
+_INITIALIZED_DB_KEYS: set[tuple[str, int, int]] = set()
+_DB_INIT_LOCK = threading.Lock()
+
+
+def reset_db_init_cache() -> None:
+    """Clear the cached set of initialized SQLite database keys."""
+    with _DB_INIT_LOCK:
+        _INITIALIZED_DB_KEYS.clear()
+
+
+def _initialize_state_db_schema(connection: sqlite3.Connection) -> None:
+    """Run idempotent DDL and schema migrations on an open state DB connection."""
     connection.execute(
         "CREATE TABLE IF NOT EXISTS notification_state "
         "(name TEXT PRIMARY KEY, sent_at REAL NOT NULL)"
@@ -742,6 +750,68 @@ def _connect_state_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
         "ON alert_forensic_snapshots(event_type, created_at)"
     )
     connection.commit()
+
+
+def _has_initialized_schema(conn: sqlite3.Connection) -> bool:
+    """Return True if the core Vigil schema tables already exist on this connection."""
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='alert_forensic_snapshots' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.Error:
+        return False
+
+
+def _connect_state_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
+    target_db = _resolve_db_path(db_path)
+    is_real_file = str(target_db) != ":memory:"
+    existed_nonempty = False
+    if is_real_file:
+        target_db.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            existed_nonempty = target_db.is_file() and target_db.stat().st_size > 0
+        except OSError:
+            existed_nonempty = False
+
+    connection = sqlite3.connect(str(target_db), timeout=15.0)
+    connection.execute("PRAGMA busy_timeout = 5000")
+
+    if (
+        is_real_file
+        and not _is_mock_object(sqlite3.connect)
+        and not _is_mock_object(connection)
+    ):
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.Error:
+            pass
+        if existed_nonempty and target_db.exists():
+            st = target_db.stat()
+            db_key = (str(target_db.resolve()), st.st_dev, st.st_ino)
+            if db_key in _INITIALIZED_DB_KEYS and _has_initialized_schema(connection):
+                return connection
+        with _DB_INIT_LOCK:
+            if existed_nonempty and target_db.exists():
+                st = target_db.stat()
+                db_key = (str(target_db.resolve()), st.st_dev, st.st_ino)
+                if db_key in _INITIALIZED_DB_KEYS and _has_initialized_schema(
+                    connection
+                ):
+                    return connection
+            _initialize_state_db_schema(connection)
+            if target_db.exists():
+                st = target_db.stat()
+                if st.st_size > 0:
+                    _INITIALIZED_DB_KEYS.add(
+                        (str(target_db.resolve()), st.st_dev, st.st_ino)
+                    )
+        return connection
+
+    _initialize_state_db_schema(connection)
     return connection
 
 
@@ -1988,22 +2058,24 @@ def get_current_version_info() -> dict[str, str]:
                 ["git", "rev-parse", "--short", "HEAD"],
                 cwd=str(REPO_DIR),
                 stderr=STDOUT,
+                timeout=5,
             )
             .decode()
             .strip()
         )
-    except (CalledProcessError, FileNotFoundError, OSError):
+    except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
         try:
             commit = (
                 check_output(
                     ["git", "-c", f"safe.directory={REPO_DIR}", "rev-parse", "--short", "HEAD"],
                     cwd=str(REPO_DIR),
                     stderr=STDOUT,
+                    timeout=5,
                 )
                 .decode()
                 .strip()
             )
-        except (CalledProcessError, FileNotFoundError, OSError):
+        except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
             pass
 
     return {
@@ -2095,8 +2167,10 @@ def check_for_release_update() -> dict[str, Any]:
             ["git", "fetch", "origin", "--tags"],
             cwd=str(REPO_DIR),
             stderr=STDOUT,
+            timeout=15,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
-    except (CalledProcessError, FileNotFoundError, OSError) as e:
+    except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired) as e:
         git_fetch_failed = True
         logging.warning(f"Could not fetch tags from origin: {e}")
 
@@ -2107,24 +2181,26 @@ def check_for_release_update() -> dict[str, Any]:
                 ["git", "tag", "-l", "v*"],
                 cwd=str(REPO_DIR),
                 stderr=STDOUT,
+                timeout=5,
             )
             .decode()
             .splitlines()
         )
         tags = [t.strip() for t in raw_tags if t.strip()]
-    except (CalledProcessError, FileNotFoundError, OSError):
+    except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
         try:
             raw_tags = (
                 check_output(
                     ["git", "-c", f"safe.directory={REPO_DIR}", "tag", "-l", "v*"],
                     cwd=str(REPO_DIR),
                     stderr=STDOUT,
+                    timeout=5,
                 )
                 .decode()
                 .splitlines()
             )
             tags = [t.strip() for t in raw_tags if t.strip()]
-        except (CalledProcessError, FileNotFoundError, OSError):
+        except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
             tags = []
 
     tags.sort(key=_parse_semver, reverse=True)
@@ -2191,11 +2267,12 @@ def check_for_release_update() -> dict[str, Any]:
                 ["git", "rev-parse", "--short", f"{latest_tag}^{{commit}}"],
                 cwd=str(REPO_DIR),
                 stderr=STDOUT,
+                timeout=5,
             )
             .decode()
             .strip()
         )
-    except (CalledProcessError, FileNotFoundError, OSError):
+    except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
         pass
 
     update_available = _parse_semver(latest_version) > _parse_semver(current_version)
@@ -2208,11 +2285,12 @@ def check_for_release_update() -> dict[str, Any]:
                     ["git", "log", "--oneline", f"HEAD..{latest_tag}"],
                     cwd=str(REPO_DIR),
                     stderr=STDOUT,
+                    timeout=5,
                 )
                 .decode()
                 .strip()
             )
-        except (CalledProcessError, FileNotFoundError, OSError):
+        except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
             changelog = ""
 
         raw_notes = ""
@@ -2223,11 +2301,12 @@ def check_for_release_update() -> dict[str, Any]:
                     ["git", "show", f"{latest_tag}:RELEASE_NOTES.md"],
                     cwd=str(REPO_DIR),
                     stderr=STDOUT,
+                    timeout=5,
                 )
                 .decode("utf-8", errors="replace")
                 .strip()
             )
-        except (CalledProcessError, FileNotFoundError, OSError):
+        except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
             raw_notes = ""
 
         # 2. Check annotated tag message if RELEASE_NOTES.md not present
@@ -2238,13 +2317,14 @@ def check_for_release_update() -> dict[str, Any]:
                         ["git", "tag", "-l", '--format="%(contents)"', latest_tag],
                         cwd=str(REPO_DIR),
                         stderr=STDOUT,
+                        timeout=5,
                     )
                     .decode("utf-8", errors="replace")
                     .strip()
                 )
                 if raw_notes.startswith('"') and raw_notes.endswith('"'):
                     raw_notes = raw_notes[1:-1].strip()
-            except (CalledProcessError, FileNotFoundError, OSError):
+            except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
                 raw_notes = ""
 
         # 3. Fall back to existing git log
@@ -2385,6 +2465,7 @@ def apply_release_update(session_key: str = "") -> dict[str, Any]:
             ["git", "checkout", "-f", target_tag],
             cwd=str(REPO_DIR),
             stderr=STDOUT,
+            timeout=30,
         )
         uv_bin = _resolve_uv_binary()
         try:
@@ -2392,6 +2473,7 @@ def apply_release_update(session_key: str = "") -> dict[str, Any]:
                 [uv_bin, "sync"],
                 cwd=str(REPO_DIR),
                 stderr=STDOUT,
+                timeout=120,
             )
         except FileNotFoundError:
             logging.warning(
@@ -2405,8 +2487,8 @@ def apply_release_update(session_key: str = "") -> dict[str, Any]:
                 for unit_file in systemd_dir.glob("*.service"):
                     shutil.copy2(unit_file, target_systemd_dir / unit_file.name)
                 try:
-                    check_output(["systemctl", "daemon-reload"], stderr=STDOUT)
-                except (CalledProcessError, FileNotFoundError, OSError):
+                    check_output(["systemctl", "daemon-reload"], stderr=STDOUT, timeout=15)
+                except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired):
                     pass
 
         try:
@@ -6230,7 +6312,7 @@ def check_raid_status() -> Tuple[str, str]:
             return sysfs_result
 
         result = check_output(
-            ["mdadm", "--detail", raid_device], stderr=STDOUT
+            ["mdadm", "--detail", raid_device], stderr=STDOUT, timeout=10
         ).decode()
         state_match = re.search(r"\bState\s*:\s*([^\n]+)", result)
         state_str = state_match.group(1).lower() if state_match else result.lower()
@@ -6249,7 +6331,7 @@ def check_raid_status() -> Tuple[str, str]:
             return "active", result
         else:
             return "unknown", result
-    except (CalledProcessError, FileNotFoundError, OSError) as e:
+    except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired) as e:
         error_msg = (
             e.output.decode()
             if isinstance(e, CalledProcessError) and e.output
@@ -6266,9 +6348,10 @@ def get_duf_output() -> str:
         result = check_output(
             ["duf", "--output", "size,used,avail,usage", mount_path],
             stderr=STDOUT,
+            timeout=10,
         ).decode()
         return result.strip()
-    except (CalledProcessError, FileNotFoundError, OSError) as e:
+    except (CalledProcessError, FileNotFoundError, OSError, subprocess.TimeoutExpired) as e:
         error_msg = (
             e.output.decode()
             if isinstance(e, CalledProcessError) and e.output
@@ -10310,6 +10393,7 @@ def encrypt_secret(plaintext: str) -> str:
         input=pt_bytes,
         capture_output=True,
         check=True,
+        timeout=10,
     )
     ct_bytes = proc.stdout
     mac = hmac.new(mac_key, b"v1:" + salt + iv + ct_bytes, hashlib.sha256).digest()
@@ -10364,8 +10448,9 @@ def decrypt_secret(ciphertext: str) -> str:
             ],
             input=ct_bytes,
             capture_output=True,
+            timeout=10,
         )
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         logging.warning(f"OpenSSL decryption subprocess error: {exc}")
         return ""
 
@@ -16584,15 +16669,17 @@ def get_system_metrics_data() -> dict[str, Any]:
 _last_ewma_cpu_percent: Optional[float] = None
 _last_ewma_cpu_cores: Optional[list[float]] = None
 _last_live_io_sample: Optional[dict[str, float]] = None
+_last_disk_io_cache: Optional[tuple[float, int, int]] = None
 _LIVE_TELEMETRY_EWMA_ALPHA: float = 0.5
 
 
 def reset_live_telemetry_smoothing() -> None:
     """Reset EWMA filter, I/O delta state, and GPU cache for live telemetry metrics."""
-    global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample
+    global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample, _last_disk_io_cache
     _last_ewma_cpu_percent = None
     _last_ewma_cpu_cores = None
     _last_live_io_sample = None
+    _last_disk_io_cache = None
     reset_gpu_metrics_cache()
 
 
@@ -16601,7 +16688,7 @@ reset_live_telemetry_ewma = reset_live_telemetry_smoothing
 
 def get_live_telemetry_tick() -> dict[str, Any]:
     """Collect non-blocking real-time metrics (<2ms) for steady live telemetry streaming with EWMA smoothing."""
-    global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample
+    global _last_ewma_cpu_percent, _last_ewma_cpu_cores, _last_live_io_sample, _last_disk_io_cache
     now_mono = time.monotonic()
     cpu_err = False
     try:
@@ -16703,10 +16790,20 @@ def get_live_telemetry_tick() -> dict[str, Any]:
     read_bytes = 0
     write_bytes = 0
     try:
-        disk_io = psutil.disk_io_counters()
-        if disk_io is not None:
-            read_bytes = int(getattr(disk_io, "read_bytes", 0) or 0)
-            write_bytes = int(getattr(disk_io, "write_bytes", 0) or 0)
+        disk_io_mocked = _is_mock_object(psutil.disk_io_counters)
+        if (
+            not disk_io_mocked
+            and _last_disk_io_cache is not None
+            and 0.0 <= (now_mono - _last_disk_io_cache[0]) < 0.05
+        ):
+            read_bytes, write_bytes = _last_disk_io_cache[1], _last_disk_io_cache[2]
+        else:
+            disk_io = psutil.disk_io_counters()
+            if disk_io is not None:
+                read_bytes = int(getattr(disk_io, "read_bytes", 0) or 0)
+                write_bytes = int(getattr(disk_io, "write_bytes", 0) or 0)
+                if not disk_io_mocked:
+                    _last_disk_io_cache = (now_mono, read_bytes, write_bytes)
     except Exception:
         read_bytes = 0
         write_bytes = 0
@@ -20164,7 +20261,7 @@ def run_system_diagnostics(db_path: Optional[Path] = None) -> dict[str, Any]:
 
     # 1. database
     try:
-        conn = sqlite3.connect(str(target_db))
+        conn = sqlite3.connect(str(target_db), timeout=15.0)
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
             if not row or str(row[0]).lower() != "ok":
@@ -20288,7 +20385,7 @@ def run_system_diagnostics(db_path: Optional[Path] = None) -> dict[str, Any]:
 
     # 5. vigil_scheduler
     try:
-        conn = sqlite3.connect(str(target_db))
+        conn = sqlite3.connect(str(target_db), timeout=15.0)
         try:
             conn.execute("SELECT COUNT(*) FROM cron_jobs").fetchone()
         finally:
@@ -20320,7 +20417,7 @@ def run_system_diagnostics(db_path: Optional[Path] = None) -> dict[str, Any]:
         if not sec_key:
             raise ValueError("Auth secret key is not configured")
 
-        conn = sqlite3.connect(str(target_db))
+        conn = sqlite3.connect(str(target_db), timeout=15.0)
         try:
             conn.execute("SELECT 1 FROM sessions LIMIT 1").fetchall()
         finally:

@@ -24,6 +24,11 @@ let sseReconnectTimerId = null;
 const sseClientId = "vigil_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
 let lastSentSseSubscriptionKey = "";
 let backgroundWarmupTimerId = null;
+let backgroundWarmupRunId = 0;
+let hostLogsRequestSeq = 0;
+let processesRequestSeq = 0;
+let installedPackagesRequestSeq = 0;
+let auditLogsRequestSeq = 0;
 const SSE_ADAPTIVE_POLL_INTERVAL_MS = 60000;
 let localTickerTimerId = null;
 let currentBootTime = null;
@@ -6191,8 +6196,15 @@ function initSSEStream() {
   } catch (err) {
     console.warn("Failed to instantiate EventSource:", err);
     sseConnected = false;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("connection", "reconnecting");
+    }
     updateConnectionIndicator("reconnecting");
-    adjustAdaptivePolling(false);
+    if (currentTaskMgrSpeed !== "paused") {
+      startPolling({ immediate: false });
+    } else {
+      stopPolling();
+    }
     return;
   }
 
@@ -6222,7 +6234,11 @@ function initSSEStream() {
       VigilLiveStore.dispatch("connection", "reconnecting");
     }
     updateConnectionIndicator("reconnecting");
-    adjustAdaptivePolling(false);
+    if (currentTaskMgrSpeed !== "paused") {
+      startPolling({ immediate: false });
+    } else {
+      stopPolling();
+    }
     stopOscilloscopeGlideLoop();
     syncFluidStreamStyling();
   };
@@ -7181,7 +7197,7 @@ function openAuthOverlay({ setupRequired = false, googleClientId = "" } = {}) {
     if (titleEl) titleEl.textContent = "Sign In";
     if (subtitleEl) {
       subtitleEl.textContent =
-        "Authenticate to access SystemAlerts Server Manager";
+        "Authenticate to access Vigil";
     }
     if (setupForm) setupForm.classList.add("hidden");
     if (loginForm) loginForm.classList.remove("hidden");
@@ -7189,28 +7205,136 @@ function openAuthOverlay({ setupRequired = false, googleClientId = "" } = {}) {
   }
 }
 
-function scheduleBackgroundWarmup() {
+function cancelBackgroundWarmup() {
+  backgroundWarmupRunId += 1;
   if (backgroundWarmupTimerId) {
     window.clearTimeout(backgroundWarmupTimerId);
     backgroundWarmupTimerId = null;
   }
-  backgroundWarmupTimerId = window.setTimeout(() => {
-    backgroundWarmupTimerId = null;
-    if (!isAuthenticated) return;
-    fetchDiscordSettings();
-    fetchNotificationCenterConfig();
-    fetchDockerUpdatesConfig();
-    fetchDockerUpdates({ background: true });
-    fetchContainerRegistries();
-    fetchPackageUpdates();
-    fetchInstalledPackages("", 1);
-    fetchSmartDisks();
-    fetchHardwareThermals();
-    if (currentViewTab !== "users" && !cachedUsersData) fetchSystemUsers();
-    if (currentViewTab !== "users" && !cachedGroupsData) fetchSystemGroups();
-    if (currentViewTab !== "probes" && !cachedProbesData) fetchProbes();
-    if (currentViewTab !== "security" && !cachedSecurityPortsData) fetchNetworkSecurity();
-  }, 1500);
+}
+
+function scheduleBackgroundWarmup() {
+  cancelBackgroundWarmup();
+  const runId = backgroundWarmupRunId;
+
+  const scheduleStep = (delayMs, fn) => {
+    backgroundWarmupTimerId = window.setTimeout(() => {
+      backgroundWarmupTimerId = null;
+      if (runId !== backgroundWarmupRunId || !isAuthenticated) return;
+      if (typeof window !== "undefined" && typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(
+          () => {
+            if (runId !== backgroundWarmupRunId || !isAuthenticated) return;
+            fn();
+          },
+          { timeout: 1000 }
+        );
+      } else {
+        fn();
+      }
+    }, delayMs);
+  };
+
+  // Ordered lightweight config reads first, then view caches, then subprocess-heavy checks
+  const warmupTasks = [
+    () => {
+      if (currentViewTab !== "notifications" && !cachedNotificationCenterConfig) {
+        return fetchNotificationCenterConfig();
+      }
+    },
+    () => {
+      if (!(currentViewTab === "containers" && currentDockerSubtab === "updates")) {
+        return fetchDockerUpdatesConfig();
+      }
+    },
+    () => {
+      if (
+        !(currentViewTab === "containers" && (currentDockerSubtab === "registries" || currentDockerSubtab === "images")) &&
+        (!Array.isArray(containerRegistries) || containerRegistries.length === 0)
+      ) {
+        return fetchContainerRegistries();
+      }
+    },
+    () => fetchHardwareThermals(),
+    () => {
+      if (currentViewTab !== "users" && !cachedUsersData) {
+        return fetchSystemUsers();
+      }
+    },
+    () => {
+      if (currentViewTab !== "users" && !cachedGroupsData) {
+        return fetchSystemGroups();
+      }
+    },
+    () => {
+      if (currentViewTab !== "probes" && !cachedProbesData) {
+        return fetchProbes();
+      }
+    },
+    () => {
+      if (currentViewTab !== "security" && !cachedSecurityPortsData) {
+        return fetchNetworkSecurity();
+      }
+    },
+    () => {
+      if (currentViewTab !== "backups" && currentViewTab !== "cron" && (!cachedBackupsData || !cachedCronData)) {
+        return refreshBackupsAndCron();
+      }
+    },
+    () => {
+      if (!smartDisksCache || Object.keys(smartDisksCache).length === 0) {
+        return fetchSmartDisks();
+      }
+    },
+    () => {
+      if (currentViewTab !== "packages" && !cachedPackageUpdates) {
+        return fetchPackageUpdates();
+      }
+    },
+    () => {
+      if (currentViewTab !== "packages" && !cachedInstalledPackages) {
+        return fetchInstalledPackages("", 1);
+      }
+    },
+    () => {
+      if (!(currentViewTab === "containers" && currentDockerSubtab === "updates") && !cachedDockerUpdates) {
+        return fetchDockerUpdates({ background: true });
+      }
+    },
+  ];
+
+  const BATCH_SIZE = 2;
+  const BATCH_DELAY_MS = 400;
+  let taskIndex = 0;
+
+  const runNextBatch = async () => {
+    if (runId !== backgroundWarmupRunId || !isAuthenticated) return;
+    if (taskIndex >= warmupTasks.length) return;
+
+    const batchPromises = [];
+    while (batchPromises.length < BATCH_SIZE && taskIndex < warmupTasks.length) {
+      const taskFn = warmupTasks[taskIndex++];
+      try {
+        const res = taskFn();
+        if (res && typeof res.then === "function") {
+          batchPromises.push(res.catch(() => {}));
+        }
+      } catch (err) {
+        console.debug("Background warmup task error:", err);
+      }
+    }
+
+    if (batchPromises.length > 0) {
+      await Promise.allSettled(batchPromises);
+    }
+
+    if (runId !== backgroundWarmupRunId || !isAuthenticated) return;
+    if (taskIndex < warmupTasks.length) {
+      scheduleStep(BATCH_DELAY_MS, runNextBatch);
+    }
+  };
+
+  scheduleStep(400, runNextBatch);
 }
 
 function onAuthenticatedSuccess(username, authData = null) {
@@ -7232,11 +7356,12 @@ function onAuthenticatedSuccess(username, authData = null) {
 
   if (typeof window !== "undefined" && typeof window.EventSource === "function") {
     closeWebSocket();
+    stopPolling();
     initSSEStream();
   } else {
     connectWebSocket();
+    startPolling();
   }
-  startPolling();
   fetchPrivilegeStatus();
   fetchSystemDependencies({ silent: true });
   checkForUpdates({ silent: true });
@@ -7248,7 +7373,6 @@ function onAuthenticatedSuccess(username, authData = null) {
       fetchEligibleLinuxUsers();
     }
   }
-  refreshBackupsAndCron();
   updateBackupsNavBadge();
   if (currentViewTab === "backups" || currentViewTab === "cron") {
     refreshBackupsAndCron();
@@ -7299,10 +7423,7 @@ async function refreshAuthStatusMetadata() {
 }
 
 async function handleUnauthorized() {
-  if (backgroundWarmupTimerId) {
-    window.clearTimeout(backgroundWarmupTimerId);
-    backgroundWarmupTimerId = null;
-  }
+  cancelBackgroundWarmup();
   stopOscilloscopeGlideLoop();
   isProcessesTableHovered = false;
   isProcessesOrderPinned = false;
@@ -7421,10 +7542,7 @@ async function handleLoginSubmit(event) {
 }
 
 async function handleLogout() {
-  if (backgroundWarmupTimerId) {
-    window.clearTimeout(backgroundWarmupTimerId);
-    backgroundWarmupTimerId = null;
-  }
+  cancelBackgroundWarmup();
   stopOscilloscopeGlideLoop();
   isProcessesTableHovered = false;
   isProcessesOrderPinned = false;
@@ -11335,6 +11453,7 @@ async function fetchHostLogSources() {
 
 async function fetchHostLogs() {
   if (typeof apiFetch !== "function") return null;
+  const reqSeq = ++hostLogsRequestSeq;
   const refreshBtn = document.getElementById("refresh-host-logs-btn");
   if (refreshBtn) refreshBtn.classList.add("loading");
   try {
@@ -11358,6 +11477,7 @@ async function fetchHostLogs() {
     if ((hostLogFilters.q || "").trim()) params.set("q", hostLogFilters.q.trim());
 
     const resp = await apiFetch("/api/logs?" + params.toString());
+    if (reqSeq !== hostLogsRequestSeq) return null;
     if (!resp.ok) {
       let detail = `Failed to query host logs (HTTP ${resp.status})`;
       try {
@@ -11369,6 +11489,7 @@ async function fetchHostLogs() {
       throw new Error(detail);
     }
     const data = await resp.json();
+    if (reqSeq !== hostLogsRequestSeq) return null;
     cachedHostLogsData = data;
     if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("logs", data);
@@ -11377,6 +11498,7 @@ async function fetchHostLogs() {
     setModuleLastUpdated("logs");
     return data;
   } catch (err) {
+    if (reqSeq !== hostLogsRequestSeq) return null;
     console.error("fetchHostLogs error:", err);
     if (typeof showToast === "function") {
       showToast({
@@ -11387,7 +11509,7 @@ async function fetchHostLogs() {
     }
     return null;
   } finally {
-    if (refreshBtn) refreshBtn.classList.remove("loading");
+    if (refreshBtn && reqSeq === hostLogsRequestSeq) refreshBtn.classList.remove("loading");
   }
 }
 
@@ -11649,11 +11771,13 @@ function updateProcessesLivePill() {
 }
 
 async function fetchProcesses() {
+  const reqSeq = ++processesRequestSeq;
   const refreshBtn = document.getElementById("refresh-processes-btn");
   if (refreshBtn) refreshBtn.classList.add("loading");
   try {
     const query = "?sort=" + encodeURIComponent(processesSort) + "&limit=" + encodeURIComponent(processesLimit) + (processesSearchTerm ? "&q=" + encodeURIComponent(processesSearchTerm) : "");
     const resp = await apiFetch("/api/processes" + query);
+    if (reqSeq !== processesRequestSeq) return null;
     if (!resp.ok) {
       if (resp.status === 404) {
         throw new Error(
@@ -11663,20 +11787,24 @@ async function fetchProcesses() {
       throw new Error(`Failed to fetch processes (HTTP ${resp.status})`);
     }
     const data = await resp.json();
+    if (reqSeq !== processesRequestSeq) return null;
     cachedProcessesData = data;
     if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("processes", data);
     }
     renderProcesses(data);
+    return data;
   } catch (err) {
+    if (reqSeq !== processesRequestSeq) return null;
     console.error("fetchProcesses error:", err);
     showToast({
       title: "Process Explorer Error",
       message: err instanceof Error ? err.message : String(err),
       type: "danger",
     });
+    return null;
   } finally {
-    if (refreshBtn) refreshBtn.classList.remove("loading");
+    if (refreshBtn && reqSeq === processesRequestSeq) refreshBtn.classList.remove("loading");
   }
 }
 
@@ -12701,11 +12829,13 @@ function switchAuditSubtab(subtab, options = {}) {
 }
 
 async function fetchAuditLogs() {
+  const reqSeq = ++auditLogsRequestSeq;
   const refreshBtn = document.getElementById("refresh-audit-btn");
   if (refreshBtn) refreshBtn.classList.add("loading");
   try {
     const query = "?limit=" + encodeURIComponent(auditLimit) + "&offset=" + encodeURIComponent(auditOffset) + (auditSeverityFilter ? "&severity=" + encodeURIComponent(auditSeverityFilter) : "") + (auditSearchTerm ? "&q=" + encodeURIComponent(auditSearchTerm) : "");
     const resp = await apiFetch("/api/audit/logs" + query);
+    if (reqSeq !== auditLogsRequestSeq) return null;
     if (!resp.ok) {
       if (resp.status === 404) {
         throw new Error(
@@ -12715,20 +12845,24 @@ async function fetchAuditLogs() {
       throw new Error(`Failed to fetch audit logs (HTTP ${resp.status})`);
     }
     const data = await resp.json();
+    if (reqSeq !== auditLogsRequestSeq) return null;
     cachedAuditData = data;
     if (typeof VigilLiveStore !== "undefined") {
       VigilLiveStore.dispatch("audit", data);
     }
     renderAuditLogs(data);
+    return data;
   } catch (err) {
+    if (reqSeq !== auditLogsRequestSeq) return null;
     console.error("fetchAuditLogs error:", err);
     showToast({
       title: "Audit Logs Error",
       message: err instanceof Error ? err.message : String(err),
       type: "danger",
     });
+    return null;
   } finally {
-    if (refreshBtn) refreshBtn.classList.remove("loading");
+    if (refreshBtn && reqSeq === auditLogsRequestSeq) refreshBtn.classList.remove("loading");
   }
 }
 
@@ -13441,7 +13575,7 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
 
       const redeployBtnHtml = isManaged
         ? `<button type="button" class="btn-action btn-stack-redeploy${hasUpdates ? " has-updates" : ""}" data-stack-redeploy="${safeName}" ${isRedeploying ? "disabled" : ""} title="Pull latest images and recreate stack containers">${isRedeploying ? '<span class="spinner-inline"></span> Redeploying...' : "⚡ Pull &amp; Redeploy"}</button>`
-        : `<button type="button" class="btn-action btn-stack-redeploy" data-stack-redeploy="${safeName}" disabled title="External stacks are managed outside SystemAlerts and cannot be redeployed here">⚡ Pull &amp; Redeploy</button>`;
+        : `<button type="button" class="btn-action btn-stack-redeploy" data-stack-redeploy="${safeName}" disabled title="External stacks are managed outside Vigil and cannot be redeployed here">⚡ Pull &amp; Redeploy</button>`;
 
       let actionsContent = "";
       if (isManaged) {
@@ -13490,7 +13624,7 @@ function renderDockerStacks(stacks = cachedDockerStacks) {
         actionsContent = `
         <div class="btn-action-group">
           ${redeployBtnHtml}
-          <span class="kind-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;" title="Managed outside SystemAlerts. Manage individual containers in Containers tab.">Read-Only (External)</span>
+          <span class="kind-badge" style="background: rgba(148, 163, 184, 0.15); color: #94a3b8;" title="Managed outside Vigil. Manage individual containers in Containers tab.">Read-Only (External)</span>
         </div>
       `;
       }
@@ -19316,6 +19450,7 @@ function renderPackageUpdatesTable(updates) {
 }
 
 async function fetchInstalledPackages(query = "", page = 1) {
+  const reqSeq = ++installedPackagesRequestSeq;
   currentPkgSearchQuery = query || "";
   currentPkgPage = page < 1 ? 1 : page;
   const tbody = document.getElementById("pkg-installed-tbody");
@@ -19326,10 +19461,12 @@ async function fetchInstalledPackages(query = "", page = 1) {
   try {
     const url = `/api/packages/installed?q=${encodeURIComponent(currentPkgSearchQuery)}&page=${currentPkgPage}&limit=50`;
     const resp = await apiFetch(url);
+    if (reqSeq !== installedPackagesRequestSeq) return null;
     if (!resp.ok) {
       throw new Error(`Failed to load installed packages (HTTP ${resp.status})`);
     }
     const data = await resp.json();
+    if (reqSeq !== installedPackagesRequestSeq) return null;
     cachedInstalledPackages = data;
 
     const countPill = document.getElementById("pkg-installed-count-pill");
@@ -19360,7 +19497,9 @@ async function fetchInstalledPackages(query = "", page = 1) {
     if (btnNext) btnNext.disabled = pageNum >= totalPages;
 
     renderInstalledPackagesTable(data.packages || []);
+    return data;
   } catch (err) {
+    if (reqSeq !== installedPackagesRequestSeq) return null;
     console.error("fetchInstalledPackages error:", err);
     if (tbody) {
       tbody.innerHTML = `<tr><td colspan="5" class="empty-state error-text">Error loading packages: ${escapeHtml(err.message)}</td></tr>`;
@@ -19370,6 +19509,7 @@ async function fetchInstalledPackages(query = "", page = 1) {
       message: err.message,
       type: "error",
     });
+    return null;
   }
 }
 
@@ -22814,9 +22954,16 @@ function initDashboard() {
   const pkgInstalledSearchInput = document.getElementById("pkg-installed-search");
   pkgInstalledSearchInput?.addEventListener("input", (e) => {
     clearTimeout(pkgInstalledSearchDebounceTimer);
+    const val = e.target.value.trim();
     pkgInstalledSearchDebounceTimer = setTimeout(() => {
+      fetchInstalledPackages(val, 1);
+    }, 200);
+  });
+  pkgInstalledSearchInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      clearTimeout(pkgInstalledSearchDebounceTimer);
       fetchInstalledPackages(e.target.value.trim(), 1);
-    }, 300);
+    }
   });
 
   document
@@ -23486,29 +23633,8 @@ function initDashboard() {
     }
   });
 
-  // Global Escape Key to dismiss modals
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (
-        document.activeElement ===
-        document.getElementById("container-terminal-screen")
-      ) {
-        return;
-      }
-      closeContainerTerminal();
-      closeUpdateModal();
-      closeSettingsModal();
-      closeAppCatalog();
-      closeStackEditor();
-      closeContainerLogs();
-      closeVolumeDetails();
-      closeNotifChannelsModal();
-      closeNotifScheduleModal();
-      closeNotifThresholdsModal();
-      closeSmartModal();
-      closeFirewallModal();
-    }
-  });
+  // Global Keyboard Navigation (Escape & '/')
+  document.addEventListener("keydown", handleGlobalKeydown);
 
   // Timezone Setting Change
   const tzSelect = document.getElementById("setting-timezone");
@@ -23783,20 +23909,28 @@ function initDashboard() {
     ?.addEventListener("click", () => toggleLogsLivePause());
 
   let logsSearchDebounce = null;
-  document
-    .getElementById("logs-search-input")
-    ?.addEventListener("input", (e) => {
-      hostLogFilters.q = e.target.value;
+  const logsSearchInputEl = document.getElementById("logs-search-input");
+  logsSearchInputEl?.addEventListener("input", (e) => {
+    hostLogFilters.q = e.target.value;
+    clearTimeout(logsSearchDebounce);
+    logsSearchDebounce = setTimeout(() => {
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    }, 200);
+  });
+  logsSearchInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
       clearTimeout(logsSearchDebounce);
-      logsSearchDebounce = setTimeout(() => {
-        if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
-        fetchHostLogs();
-      }, 250);
-    });
+      hostLogFilters.q = e.target.value;
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchHostLogs();
+    }
+  });
 
   document
     .getElementById("logs-source-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(logsSearchDebounce);
       const nextSource = e.target.value || "all";
       hostLogFilters.source = nextSource;
       if (nextSource === "unit") {
@@ -23839,6 +23973,7 @@ function initDashboard() {
   document
     .getElementById("logs-unit-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(logsSearchDebounce);
       const nextUnit = (e.target.value || "").trim();
       hostLogFilters.unit = nextUnit;
       if (nextUnit) {
@@ -23855,6 +23990,7 @@ function initDashboard() {
   document
     .getElementById("logs-file-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(logsSearchDebounce);
       const nextFile = (e.target.value || "").trim();
       hostLogFilters.file_name = nextFile;
       if (nextFile) {
@@ -23871,6 +24007,7 @@ function initDashboard() {
   document
     .getElementById("logs-severity-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(logsSearchDebounce);
       hostLogFilters.severity = e.target.value || "all";
       if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchHostLogs();
@@ -23879,6 +24016,7 @@ function initDashboard() {
   document
     .getElementById("logs-since-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(logsSearchDebounce);
       hostLogFilters.since = e.target.value || "1h";
       if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchHostLogs();
@@ -23887,6 +24025,7 @@ function initDashboard() {
   document
     .getElementById("logs-limit-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(logsSearchDebounce);
       hostLogFilters.limit = parseInt(e.target.value, 10) || 200;
       if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchHostLogs();
@@ -24003,20 +24142,28 @@ function initDashboard() {
   });
 
   let procSearchDebounce = null;
-  document
-    .getElementById("processes-search-input")
-    ?.addEventListener("input", (e) => {
-      processesSearchTerm = e.target.value;
+  const processesSearchInputEl = document.getElementById("processes-search-input");
+  processesSearchInputEl?.addEventListener("input", (e) => {
+    processesSearchTerm = e.target.value;
+    clearTimeout(procSearchDebounce);
+    procSearchDebounce = setTimeout(() => {
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchProcesses();
+    }, 200);
+  });
+  processesSearchInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
       clearTimeout(procSearchDebounce);
-      procSearchDebounce = setTimeout(() => {
-        if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
-        fetchProcesses();
-      }, 250);
-    });
+      processesSearchTerm = e.target.value;
+      if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
+      fetchProcesses();
+    }
+  });
 
   document
     .getElementById("processes-sort-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(procSearchDebounce);
       processesSort = e.target.value;
       if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchProcesses();
@@ -24025,6 +24172,7 @@ function initDashboard() {
   document
     .getElementById("processes-limit-select")
     ?.addEventListener("change", (e) => {
+      clearTimeout(procSearchDebounce);
       processesLimit = parseInt(e.target.value, 10) || 50;
       if (typeof syncLiveStreamSubscription === "function") syncLiveStreamSubscription();
       fetchProcesses();
@@ -24149,17 +24297,24 @@ function initDashboard() {
     ?.addEventListener("click", fetchAuditLogs);
 
   let auditSearchDebounce = null;
-  document
-    .getElementById("audit-search-input")
-    ?.addEventListener("input", (e) => {
-      auditSearchTerm = e.target.value;
+  const auditSearchInputEl = document.getElementById("audit-search-input");
+  auditSearchInputEl?.addEventListener("input", (e) => {
+    auditSearchTerm = e.target.value;
+    clearTimeout(auditSearchDebounce);
+    auditSearchDebounce = setTimeout(() => fetchAuditLogs(), 200);
+  });
+  auditSearchInputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
       clearTimeout(auditSearchDebounce);
-      auditSearchDebounce = setTimeout(() => fetchAuditLogs(), 250);
-    });
+      auditSearchTerm = e.target.value;
+      fetchAuditLogs();
+    }
+  });
 
   document
     .getElementById("audit-severity-filter")
     ?.addEventListener("change", (e) => {
+      clearTimeout(auditSearchDebounce);
       auditSeverityFilter = e.target.value;
       fetchAuditLogs();
     });
@@ -24364,30 +24519,6 @@ function initDashboard() {
       const cmdText = document.getElementById(cmdId)?.textContent || "";
       copyDependencyCommand(cmdText, copyBtn);
     });
-  });
-
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      const sudoElevateModal = document.getElementById("modal-sudo-elevate");
-      if (sudoElevateModal && !sudoElevateModal.classList.contains("hidden")) {
-        closeSudoElevateModal();
-        return;
-      }
-      const dependenciesModal = document.getElementById("modal-system-dependencies");
-      if (dependenciesModal && !dependenciesModal.classList.contains("hidden")) {
-        closeSystemDependenciesModal();
-        return;
-      }
-      const snapshotDrawer = document.getElementById("drawer-forensic-snapshot");
-      if (snapshotDrawer && snapshotDrawer.classList.contains("open")) {
-        closeForensicSnapshotDrawer();
-        return;
-      }
-      const drawer = document.getElementById("notification-drawer");
-      if (drawer && drawer.classList.contains("open")) {
-        closeNotificationDrawer();
-      }
-    }
   });
 
   document
@@ -24766,6 +24897,166 @@ function initDashboard() {
   startLiveRenderLoop();
 }
 
+function isModalOrDrawerVisible(el, isDrawer = false) {
+  if (!el || !el.classList) return false;
+  if (isDrawer) {
+    return (
+      el.classList.contains("open") ||
+      (!el.classList.contains("hidden") && el.getAttribute?.("aria-hidden") !== "true")
+    );
+  }
+  return !el.classList.contains("hidden");
+}
+
+function getModalCloseEntries() {
+  return [
+    { id: "modal-sudo-elevate", close: () => typeof closeSudoElevateModal === "function" && closeSudoElevateModal() },
+    { id: "modal-system-dependencies", close: () => typeof closeSystemDependenciesModal === "function" && closeSystemDependenciesModal() },
+    { id: "drawer-forensic-snapshot", isDrawer: true, close: () => typeof closeForensicSnapshotDrawer === "function" && closeForensicSnapshotDrawer() },
+    { id: "notification-drawer", isDrawer: true, close: () => typeof closeNotificationDrawer === "function" && closeNotificationDrawer() },
+    {
+      id: "container-terminal-modal",
+      beforeClose: () => {
+        const termScreen = document.getElementById("container-terminal-screen");
+        return !(termScreen && document.activeElement === termScreen);
+      },
+      close: () => typeof closeContainerTerminal === "function" && closeContainerTerminal(),
+    },
+    { id: "container-logs-modal", close: () => typeof closeContainerLogs === "function" && closeContainerLogs() },
+    { id: "service-logs-modal", close: () => typeof closeServiceLogsModal === "function" && closeServiceLogsModal() },
+    { id: "smart-modal", close: () => typeof closeSmartModal === "function" && closeSmartModal() },
+    { id: "firewall-modal", close: () => typeof closeFirewallModal === "function" && closeFirewallModal() },
+    { id: "volume-details-modal", close: () => typeof closeVolumeDetails === "function" && closeVolumeDetails() },
+    { id: "stack-editor-modal", close: () => typeof closeStackEditor === "function" && closeStackEditor() },
+    { id: "app-catalog-modal", close: () => typeof closeAppCatalog === "function" && closeAppCatalog() },
+    { id: "modal-registry", close: () => typeof closeRegistryModal === "function" && closeRegistryModal() },
+    { id: "update-modal", close: () => typeof closeUpdateModal === "function" && closeUpdateModal() },
+    { id: "settings-modal", close: () => typeof closeSettingsModal === "function" && closeSettingsModal() },
+    { id: "process-kill-modal", close: () => typeof closeProcessKillModal === "function" && closeProcessKillModal() },
+    { id: "modal-add-user", close: () => typeof closeAddUserModal === "function" && closeAddUserModal() },
+    { id: "modal-edit-user", close: () => typeof closeEditUserModal === "function" && closeEditUserModal() },
+    { id: "modal-add-group", close: () => typeof closeAddGroupModal === "function" && closeAddGroupModal() },
+    { id: "modal-group-member", close: () => typeof closeGroupMemberModal === "function" && closeGroupMemberModal() },
+    { id: "pkg-upgrade-modal", close: () => typeof closePackageUpgradeModal === "function" && closePackageUpgradeModal() },
+    { id: "modal-notif-channels", close: () => typeof closeNotifChannelsModal === "function" && closeNotifChannelsModal() },
+    { id: "modal-notif-schedule", close: () => typeof closeNotifScheduleModal === "function" && closeNotifScheduleModal() },
+    { id: "modal-notif-thresholds", close: () => typeof closeNotifThresholdsModal === "function" && closeNotifThresholdsModal() },
+    { id: "probe-modal", close: () => typeof closeProbeModal === "function" && closeProbeModal() },
+  ];
+}
+
+function isAnyModalOrDrawerOpen() {
+  for (const entry of getModalCloseEntries()) {
+    const el = document.getElementById(entry.id);
+    if (isModalOrDrawerVisible(el, Boolean(entry.isDrawer))) {
+      return true;
+    }
+  }
+  const genericOpen = document.querySelectorAll?.(".modal-overlay:not(.hidden), .modal-backdrop:not(.hidden)");
+  if (genericOpen && genericOpen.length > 0) {
+    for (const el of genericOpen) {
+      if (el && el.id !== "auth-overlay") return true;
+    }
+  }
+  return false;
+}
+
+function isEditableKeyboardTarget(target) {
+  const el = target || (typeof document !== "undefined" ? document.activeElement : null);
+  if (!el) return false;
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (el.isContentEditable) return true;
+  const attr = typeof el.getAttribute === "function" ? el.getAttribute("contenteditable") : null;
+  if (attr !== null && attr !== "false") return true;
+  if (typeof el.closest === "function" && el.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) {
+    return true;
+  }
+  return false;
+}
+
+function getActiveViewSearchInput() {
+  switch (currentViewTab) {
+    case "logs":
+      return document.getElementById("logs-search-input");
+    case "processes":
+      return document.getElementById("processes-search-input");
+    case "services":
+      return document.getElementById("services-search-input");
+    case "security":
+      return document.getElementById("sec-ports-filter");
+    case "audit":
+      return currentAuditSubtab === "security" ? document.getElementById("audit-search-input") : null;
+    case "packages":
+      if (currentPackagesSubtab === "installed") return document.getElementById("pkg-installed-search");
+      if (currentPackagesSubtab === "python") return document.getElementById("pkg-python-search");
+      return document.getElementById("pkg-updates-search");
+    case "users":
+      return currentUsersSubtab === "groups"
+        ? document.getElementById("groups-search-input")
+        : document.getElementById("users-search-input");
+    case "containers":
+      return currentDockerSubtab === "containers" ? document.getElementById("containers-search-input") : null;
+    default:
+      return null;
+  }
+}
+
+function handleGlobalKeydown(e) {
+  if (!e) return;
+  if (e.key === "Escape") {
+    const openDropdowns = document.querySelectorAll?.(".actions-dropdown-menu.show");
+    if (openDropdowns && openDropdowns.length > 0 && typeof closeAllActionsDropdowns === "function") {
+      closeAllActionsDropdowns();
+      return;
+    }
+
+    for (const entry of getModalCloseEntries()) {
+      const el = document.getElementById(entry.id);
+      if (isModalOrDrawerVisible(el, Boolean(entry.isDrawer))) {
+        if (typeof entry.beforeClose === "function" && entry.beforeClose() === false) {
+          return;
+        }
+        entry.close();
+        return;
+      }
+    }
+
+    const genericOpen = document.querySelectorAll?.(".modal-overlay:not(.hidden), .modal-backdrop:not(.hidden)");
+    if (genericOpen && genericOpen.length > 0) {
+      let closedAny = false;
+      genericOpen.forEach((el) => {
+        if (el && el.id !== "auth-overlay") {
+          el.classList.add("hidden");
+          closedAny = true;
+        }
+      });
+      if (closedAny) return;
+    }
+
+    const appSidebar = document.getElementById("app-sidebar");
+    if (appSidebar && (appSidebar.classList.contains("mobile-open") || appSidebar.classList.contains("open"))) {
+      appSidebar.classList.remove("mobile-open");
+      appSidebar.classList.remove("open");
+      document.getElementById("mobile-nav-backdrop")?.classList.remove("active");
+      document.getElementById("sidebar-backdrop")?.classList.remove("active");
+    }
+    return;
+  }
+
+  if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (!isAuthenticated) return;
+    if (isEditableKeyboardTarget(e.target)) return;
+    if (isAnyModalOrDrawerOpen()) return;
+    const searchInput = getActiveViewSearchInput();
+    if (searchInput && typeof searchInput.focus === "function") {
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      searchInput.focus();
+      if (typeof searchInput.select === "function") searchInput.select();
+    }
+  }
+}
+
 document.addEventListener("DOMContentLoaded", initDashboard);
 
 if (typeof window !== "undefined") {
@@ -24818,4 +25109,11 @@ if (typeof window !== "undefined") {
   window.switchViewTab = switchViewTab;
   window.syncTabFromHash = syncTabFromHash;
   window.postSseSubscription = postSseSubscription;
+  window.handleGlobalKeydown = handleGlobalKeydown;
+  window.scheduleBackgroundWarmup = scheduleBackgroundWarmup;
+  window.cancelBackgroundWarmup = cancelBackgroundWarmup;
+  window.onAuthenticatedSuccess = onAuthenticatedSuccess;
+  window.fetchProcesses = fetchProcesses;
+  window.fetchInstalledPackages = fetchInstalledPackages;
+  window.fetchAuditLogs = fetchAuditLogs;
 }

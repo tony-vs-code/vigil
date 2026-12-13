@@ -222,7 +222,7 @@ ensure_vigil_user_and_dirs() {
                 --shell /usr/sbin/nologin vigil
     fi
 
-    for g in docker systemd-journal adm disk; do
+    for g in docker systemd-journal adm disk video render; do
         if getent group "$g" >/dev/null 2>&1; then
             usermod -aG "$g" vigil >/dev/null 2>&1 || true
         fi
@@ -386,7 +386,7 @@ case "${1:-}" in
                 || useradd --system --gid vigil --home-dir /var/lib/vigil \
                     --shell /usr/sbin/nologin vigil
         fi
-        for g in docker systemd-journal adm disk; do
+        for g in docker systemd-journal adm disk video render; do
             if getent group "$g" >/dev/null 2>&1; then
                 usermod -aG "$g" vigil >/dev/null 2>&1 || true
             fi
