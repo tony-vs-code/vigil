@@ -4973,6 +4973,73 @@ async def evaluate_threshold_alerts(
         except Exception as exc:
             logging.debug(f"RAID threshold check error: {exc}")
 
+        try:
+            pools_overview = get_storage_pools_overview()
+            for pool in pools_overview.get("pools", []):
+                pool_status = str(pool.get("status") or "").lower()
+                if pool_status not in ("degraded", "failed"):
+                    continue
+                pool_type = str(pool.get("type") or "pool")
+                pool_name = str(pool.get("name") or "unknown")
+                key = f"pool_{pool_type}_{pool_name}"
+                entry = get_notification_state_entry(f"threshold_{key}")
+                in_cooldown = entry is not None and current_time < entry[1]
+                if not in_cooldown:
+                    raw_state = str(pool.get("raw_state") or pool_status.upper())
+                    topology = str(pool.get("topology") or "unknown")
+                    r_err = int(pool.get("read_errors") or 0)
+                    w_err = int(pool.get("write_errors") or 0)
+                    c_err = int(pool.get("cksum_errors") or 0)
+                    title = f"Alert: Storage Pool Degraded ({pool_type.upper()} {pool_name}: {pool_status.upper()})"
+                    msg = (
+                        f"{pool_type.upper()} storage pool '{pool_name}' is {pool_status} "
+                        f"(state={raw_state}, errors R:{r_err}/W:{w_err}/C:{c_err}). Attention is required!"
+                    )
+                    embed = {
+                        "title": f"🚨 [CRITICAL] Storage Pool {pool_status.upper()}: {pool_name} ({pool_type.upper()})",
+                        "description": f"{pool_type.upper()} pool `{pool_name}` condition is **{pool_status.upper()}** ({raw_state}). Immediate attention is required!",
+                        "color": 0xEF4444,
+                        "author": author_info,
+                        "footer": footer_info,
+                        "timestamp": iso_timestamp,
+                        "fields": [
+                            {"name": "Pool", "value": f"`{pool_name}` ({pool_type.upper()})", "inline": True},
+                            {"name": "Status", "value": f"🔴 **{pool_status.upper()}** (`{raw_state}`)", "inline": True},
+                            {"name": "Topology", "value": f"`{topology}`", "inline": True},
+                            {"name": "I/O Errors", "value": f"Read: `{r_err}` | Write: `{w_err}` | Cksum: `{c_err}`", "inline": True},
+                            {"name": "Host", "value": f"`{hostname}`", "inline": True},
+                            {"name": "Timestamp", "value": format_timestamp(current_time), "inline": True},
+                        ],
+                    }
+                    snapshot_id = _attach_forensic_snapshot_to_alert(
+                        embed,
+                        event_type="storage_pool",
+                        severity="CRITICAL",
+                        metric_value=pool_status.upper(),
+                        context={
+                            "metric": key,
+                            "pool_type": pool_type,
+                            "pool_name": pool_name,
+                            "status": pool_status,
+                            "raw_state": raw_state,
+                            "topology": topology,
+                            "read_errors": r_err,
+                            "write_errors": w_err,
+                            "cksum_errors": c_err,
+                        },
+                        created_at=current_time,
+                    )
+                    alerts.append({
+                        "metric": key,
+                        "title": title,
+                        "message": msg,
+                        "embed": embed,
+                        "value": pool_status,
+                        "snapshot_id": snapshot_id,
+                    })
+        except Exception as exc:
+            logging.debug(f"Storage pool threshold check error: {exc}")
+
     # S.M.A.R.T. disk health and thermal early warning
     if thresholds.get("enabled", True):
         try:
@@ -6766,6 +6833,1275 @@ def format_raid_summary(status: str, details: str, duf_output: str) -> str:
     except Exception as e:
         logging.error(f"Error formatting RAID summary: {e}")
         return f"RAID Array {status.capitalize()}\nError parsing details"
+
+
+# ============================================================================
+# ZFS & Btrfs Storage Pool Telemetry & Management Engine
+# ============================================================================
+
+_ZFS_POOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
+_ZFS_DATASET_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:/-]{0,255}$")
+_SNAPSHOT_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_BTRFS_UUID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+_BTRFS_PATH_RE = re.compile(r"^/[A-Za-z0-9_.:/-]{0,255}$")
+
+_STORAGE_POOLS_CACHE_TTL: float = 3.0
+_storage_pools_cache_lock = threading.Lock()
+_storage_pools_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def clear_storage_pools_cache() -> None:
+    """Clear the cached ZFS and Btrfs storage pool telemetry."""
+    with _storage_pools_cache_lock:
+        _storage_pools_cache["ts"] = 0.0
+        _storage_pools_cache["data"] = None
+
+
+def _validate_zfs_pool_name(pool_name: str) -> str:
+    val = str(pool_name or "").strip()
+    if not val or ".." in val or not _ZFS_POOL_NAME_RE.match(val):
+        raise ValueError(f"Invalid ZFS pool name: '{pool_name}'.")
+    return val
+
+
+def _validate_zfs_dataset(dataset: str) -> str:
+    val = str(dataset or "").strip()
+    if (
+        not val
+        or ".." in val
+        or "//" in val
+        or val.startswith("/")
+        or val.endswith("/")
+        or "@" in val
+        or not _ZFS_DATASET_RE.match(val)
+    ):
+        raise ValueError(f"Invalid ZFS dataset name: '{dataset}'.")
+    return val
+
+
+def _validate_snapshot_tag(snapshot_name: str) -> str:
+    val = str(snapshot_name or "").strip()
+    if not val or ".." in val or not _SNAPSHOT_TAG_RE.match(val):
+        raise ValueError(f"Invalid snapshot name: '{snapshot_name}'.")
+    return val
+
+
+def _validate_btrfs_pool_identifier(pool_name: str) -> str:
+    val = str(pool_name or "").strip()
+    if not val or "\x00" in val or ".." in val or "//" in val:
+        raise ValueError(f"Invalid Btrfs pool identifier: '{pool_name}'.")
+    if (
+        _BTRFS_UUID_RE.match(val)
+        or _ZFS_POOL_NAME_RE.match(val)
+        or _BTRFS_PATH_RE.match(val)
+    ):
+        return val
+    raise ValueError(f"Invalid Btrfs pool identifier: '{pool_name}'.")
+
+
+def _parse_pool_int(raw: Any, default: int = 0) -> int:
+    s = str(raw or "").strip()
+    if not s or s == "-":
+        return default
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_pool_percent(raw: Any) -> Optional[float]:
+    s = str(raw or "").strip().rstrip("%").strip()
+    if not s or s == "-":
+        return None
+    try:
+        return round(float(s), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_zpool_status_output(pool_name: str, status_text: str, fallback_health: str = "ONLINE") -> dict[str, Any]:
+    raw_state = fallback_health.upper() if fallback_health else "UNKNOWN"
+    state_match = re.search(r"^\s*state:\s*(\S+)", status_text, re.MULTILINE)
+    if state_match:
+        raw_state = state_match.group(1).strip().upper()
+
+    # Extract scan section
+    scan_lines: list[str] = []
+    in_scan = False
+    for line in status_text.splitlines():
+        if re.match(r"^\s*scan:\s*", line):
+            in_scan = True
+            scan_lines.append(re.sub(r"^\s*scan:\s*", "", line).strip())
+            continue
+        if in_scan:
+            if re.match(r"^\s*[A-Za-z_]+:\s*", line) or not line.strip():
+                in_scan = False
+            else:
+                scan_lines.append(line.strip())
+
+    scan_text = " ".join(s for s in scan_lines if s).strip()
+    scan_lower = scan_text.lower()
+    if "resilver" in scan_lower:
+        scrub_action = "resilver"
+    elif "scrub" in scan_lower:
+        scrub_action = "scrub"
+    else:
+        scrub_action = "none"
+
+    if "in progress" in scan_lower:
+        scrub_state = "running"
+    elif "canceled" in scan_lower or "cancelled" in scan_lower:
+        scrub_state = "canceled"
+    elif "repaired" in scan_lower or "completed" in scan_lower:
+        scrub_state = "completed"
+    else:
+        scrub_state = "idle"
+
+    pct_match = re.search(r"(\d+(?:\.\d+)?)\s*%\s*done", scan_text)
+    if pct_match:
+        scrub_percent: Optional[float] = round(float(pct_match.group(1)), 2)
+    elif scrub_state == "completed":
+        scrub_percent = 100.0
+    else:
+        scrub_percent = None
+
+    err_match = re.search(r"with\s+(\d+)\s+errors?", scan_lower)
+    scrub_errors = int(err_match.group(1)) if err_match else 0
+
+    scrub = {
+        "state": scrub_state,
+        "action": scrub_action,
+        "percent": scrub_percent,
+        "errors": scrub_errors,
+        "summary": scan_text if scan_text and scan_lower != "none requested" else "No scrub history",
+        "can_start": scrub_state != "running",
+        "can_stop": scrub_state == "running" and scrub_action == "scrub",
+    }
+
+    # Parse config device tree
+    devices: list[dict[str, Any]] = []
+    in_config = False
+    seen_header = False
+    indent_stack: list[int] = []
+    section_role = "data"
+    section_indent: Optional[int] = None
+    section_names = {
+        "logs": "log",
+        "cache": "cache",
+        "spares": "spare",
+        "special": "special",
+        "dedup": "dedup",
+    }
+
+    for raw_line in status_text.splitlines():
+        if re.match(r"^\s*config:\s*$", raw_line):
+            in_config = True
+            seen_header = False
+            continue
+        if not in_config:
+            continue
+        if re.match(r"^\s*errors:\s*", raw_line):
+            break
+        if not raw_line.strip():
+            if seen_header and devices:
+                break
+            continue
+
+        expanded = raw_line.replace("\t", "    ")
+        stripped = expanded.strip()
+        parts = stripped.split()
+        if not seen_header:
+            if parts[0] == "NAME" and "STATE" in parts:
+                seen_header = True
+            continue
+
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if section_indent is not None and indent <= section_indent:
+            section_role = "data"
+            section_indent = None
+
+        if len(parts) == 1 and parts[0].lower() in section_names:
+            section_role = section_names[parts[0].lower()]
+            section_indent = indent
+            continue
+
+        while indent_stack and indent_stack[-1] >= indent:
+            indent_stack.pop()
+        depth = len(indent_stack)
+        indent_stack.append(indent)
+
+        dev_name = parts[0]
+        dev_state = parts[1] if len(parts) > 1 else "UNKNOWN"
+        r_err = _parse_pool_int(parts[2], 0) if len(parts) > 2 else 0
+        w_err = _parse_pool_int(parts[3], 0) if len(parts) > 3 else 0
+        c_err = _parse_pool_int(parts[4], 0) if len(parts) > 4 else 0
+
+        if depth == 0 and dev_name == pool_name:
+            role = "pool"
+        elif dev_name.startswith(("raidz", "mirror", "draid", "replacing", "spare")):
+            role = "vdev"
+        elif section_role != "data":
+            role = section_role
+        else:
+            role = "disk"
+
+        devices.append(
+            {
+                "name": dev_name,
+                "role": role,
+                "depth": depth,
+                "state": dev_state,
+                "read_errors": r_err,
+                "write_errors": w_err,
+                "cksum_errors": c_err,
+            }
+        )
+
+    # Infer topology from primary data vdevs
+    data_vdevs: list[str] = []
+    in_aux = False
+    aux_depth = 0
+    for d in devices:
+        if d["role"] in ("log", "cache", "spare", "special", "dedup"):
+            in_aux = True
+            aux_depth = d["depth"]
+            continue
+        if in_aux and d["depth"] > aux_depth:
+            continue
+        in_aux = False
+        if d["role"] == "vdev":
+            nm = d["name"].lower()
+            if nm.startswith("raidz3"):
+                data_vdevs.append("raidz3")
+            elif nm.startswith("raidz2"):
+                data_vdevs.append("raidz2")
+            elif nm.startswith("raidz1") or nm.startswith("raidz"):
+                data_vdevs.append("raidz1")
+            elif nm.startswith("mirror"):
+                data_vdevs.append("mirror")
+            elif nm.startswith("draid"):
+                data_vdevs.append("draid")
+
+    if data_vdevs:
+        unique_topos = list(dict.fromkeys(data_vdevs))
+        topology = "+".join(unique_topos)
+    elif any(d["role"] == "disk" for d in devices):
+        topology = "stripe"
+    else:
+        topology = "unknown"
+
+    root_dev = next((d for d in devices if d["role"] == "pool"), None)
+    if root_dev is not None:
+        pool_read_err = root_dev["read_errors"]
+        pool_write_err = root_dev["write_errors"]
+        pool_cksum_err = root_dev["cksum_errors"]
+    else:
+        leaf_devs = [d for d in devices if d["role"] != "vdev"]
+        pool_read_err = sum(d["read_errors"] for d in leaf_devs)
+        pool_write_err = sum(d["write_errors"] for d in leaf_devs)
+        pool_cksum_err = sum(d["cksum_errors"] for d in leaf_devs)
+
+    has_vdev_errors = any(
+        (d["read_errors"] + d["write_errors"] + d["cksum_errors"]) > 0
+        for d in devices
+    )
+    errors_line_m = re.search(r"^\s*errors:\s*(.+)$", status_text, re.MULTILINE)
+    if errors_line_m:
+        err_line_lower = errors_line_m.group(1).strip().lower()
+        if "no known data errors" not in err_line_lower and (
+            "data errors" in err_line_lower or "permanent errors" in err_line_lower
+        ):
+            has_vdev_errors = True
+
+    if raw_state in ("FAULTED", "UNAVAIL", "REMOVED"):
+        norm_status = "failed"
+    elif raw_state in ("DEGRADED", "OFFLINE") or has_vdev_errors:
+        norm_status = "degraded"
+    elif raw_state == "ONLINE" and scrub_state == "running":
+        norm_status = "resyncing"
+    elif raw_state == "ONLINE":
+        norm_status = "clean"
+    else:
+        norm_status = "degraded"
+
+    return {
+        "raw_state": raw_state,
+        "status": norm_status,
+        "topology": topology,
+        "scrub": scrub,
+        "devices": devices,
+        "read_errors": pool_read_err,
+        "write_errors": pool_write_err,
+        "cksum_errors": pool_cksum_err,
+    }
+
+
+def _discover_zfs_pools() -> list[dict[str, Any]]:
+    if not shutil.which("zpool"):
+        return []
+    try:
+        list_proc = subprocess.run(
+            ["zpool", "list", "-H", "-p", "-o", "name,size,alloc,free,frag,cap,dedup,health,altroot"],
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.debug(f"zpool list error: {exc}")
+        return []
+
+    if list_proc.returncode != 0 or not (list_proc.stdout or "").strip():
+        return []
+
+    has_zfs = bool(shutil.which("zfs"))
+    pools: list[dict[str, Any]] = []
+    for raw_line in list_proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        cols = raw_line.split("\t")
+        if len(cols) < 8:
+            cols = line.split()
+        if len(cols) < 8:
+            continue
+        pool_name = cols[0].strip()
+        size_bytes = _parse_pool_int(cols[1], 0)
+        used_bytes = _parse_pool_int(cols[2], 0)
+        free_bytes = _parse_pool_int(cols[3], 0)
+        frag_percent = _parse_pool_percent(cols[4])
+        cap_percent = _parse_pool_percent(cols[5])
+        if cap_percent is None:
+            cap_percent = round((used_bytes / size_bytes) * 100.0, 1) if size_bytes > 0 else 0.0
+        dedup_raw = cols[6].strip()
+        dedup_ratio = None if dedup_raw in ("", "-") else dedup_raw
+        health = cols[7].strip().upper() or "UNKNOWN"
+        altroot_raw = cols[8].strip() if len(cols) > 8 else "-"
+        altroot = None if altroot_raw in ("", "-") else altroot_raw
+
+        status_info: dict[str, Any] = {
+            "raw_state": health,
+            "status": "clean" if health == "ONLINE" else ("failed" if health in ("FAULTED", "UNAVAIL", "REMOVED") else "degraded"),
+            "topology": "unknown",
+            "scrub": {
+                "state": "idle",
+                "action": "none",
+                "percent": None,
+                "errors": 0,
+                "summary": "No scrub history",
+                "can_start": True,
+                "can_stop": False,
+            },
+            "devices": [],
+            "read_errors": 0,
+            "write_errors": 0,
+            "cksum_errors": 0,
+        }
+        try:
+            st_proc = subprocess.run(
+                ["zpool", "status", "-p", pool_name],
+                capture_output=True,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=8,
+            )
+            if st_proc.returncode == 0 and st_proc.stdout:
+                status_info = _parse_zpool_status_output(pool_name, st_proc.stdout, fallback_health=health)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.debug(f"zpool status error for {pool_name}: {exc}")
+
+        datasets: list[dict[str, Any]] = []
+        snapshots: list[dict[str, Any]] = []
+        if has_zfs:
+            try:
+                ds_proc = subprocess.run(
+                    ["zfs", "list", "-H", "-p", "-t", "filesystem,volume", "-o", "name,used,avail,refer,mountpoint,compression,type", "-r", pool_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=8,
+                )
+                if ds_proc.returncode == 0 and ds_proc.stdout:
+                    for ds_line in ds_proc.stdout.splitlines():
+                        if not ds_line.strip():
+                            continue
+                        d_cols = ds_line.split("\t")
+                        if len(d_cols) < 7:
+                            d_cols = ds_line.strip().split()
+                        if len(d_cols) < 7:
+                            continue
+                        ds_kind = "volume" if d_cols[6].strip().lower() == "volume" else "filesystem"
+                        datasets.append(
+                            {
+                                "name": d_cols[0].strip(),
+                                "kind": ds_kind,
+                                "used_bytes": _parse_pool_int(d_cols[1], 0),
+                                "avail_bytes": _parse_pool_int(d_cols[2], 0),
+                                "refer_bytes": _parse_pool_int(d_cols[3], 0),
+                                "mountpoint": d_cols[4].strip(),
+                                "compression": d_cols[5].strip(),
+                            }
+                        )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"zfs list datasets error for {pool_name}: {exc}")
+
+            try:
+                snap_proc = subprocess.run(
+                    ["zfs", "list", "-H", "-p", "-t", "snapshot", "-o", "name,used,refer,creation", "-s", "creation", "-r", pool_name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=8,
+                )
+                if snap_proc.returncode == 0 and snap_proc.stdout:
+                    for s_line in snap_proc.stdout.splitlines():
+                        if not s_line.strip():
+                            continue
+                        s_cols = s_line.split("\t")
+                        if len(s_cols) < 4:
+                            s_cols = s_line.strip().split()
+                        if len(s_cols) < 4:
+                            continue
+                        full_snap = s_cols[0].strip()
+                        if "@" in full_snap:
+                            ds_part, snap_part = full_snap.split("@", 1)
+                        else:
+                            ds_part, snap_part = pool_name, full_snap
+                        created_raw = s_cols[3].strip()
+                        try:
+                            created_at: Optional[int] = int(float(created_raw)) if created_raw and created_raw != "-" else None
+                        except (TypeError, ValueError):
+                            created_at = None
+                        created_fmt = format_timestamp(created_at) if created_at is not None else "--"
+                        snapshots.append(
+                            {
+                                "id": full_snap,
+                                "name": full_snap,
+                                "dataset": ds_part,
+                                "snapshot_name": snap_part,
+                                "used_bytes": _parse_pool_int(s_cols[1], 0),
+                                "refer_bytes": _parse_pool_int(s_cols[2], 0),
+                                "created_at": created_at,
+                                "created_formatted": created_fmt,
+                                "read_only": True,
+                            }
+                        )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"zfs list snapshots error for {pool_name}: {exc}")
+
+        root_ds = next((d for d in datasets if d["name"] == pool_name), None)
+        mountpoint = root_ds["mountpoint"] if root_ds and root_ds.get("mountpoint") not in ("-", "none", "legacy", "") else altroot
+
+        pools.append(
+            {
+                "type": "zfs",
+                "name": pool_name,
+                "uuid": None,
+                "mountpoint": mountpoint,
+                "raw_state": status_info["raw_state"],
+                "status": status_info["status"],
+                "topology": status_info["topology"],
+                "size_bytes": size_bytes,
+                "used_bytes": used_bytes,
+                "free_bytes": free_bytes,
+                "capacity_percent": cap_percent,
+                "frag_percent": frag_percent,
+                "dedup_ratio": dedup_ratio,
+                "read_errors": status_info["read_errors"],
+                "write_errors": status_info["write_errors"],
+                "cksum_errors": status_info["cksum_errors"],
+                "scrub": status_info["scrub"],
+                "devices": status_info["devices"],
+                "datasets": datasets,
+                "snapshots": snapshots,
+                "requires_elevation": False,
+            }
+        )
+
+    return pools
+
+
+def _parse_btrfs_show_output(output: str) -> dict[str, Any]:
+    label = ""
+    fs_uuid: Optional[str] = None
+    devices: list[dict[str, Any]] = []
+    any_missing = "some devices missing" in output.lower()
+
+    lbl_m = re.search(r"Label:\s*(?:'([^']*)'|(\S+))", output)
+    if lbl_m:
+        raw_lbl = lbl_m.group(1) if lbl_m.group(1) is not None else (lbl_m.group(2) or "")
+        if raw_lbl.lower() != "none":
+            label = raw_lbl.strip()
+
+    uuid_m = re.search(r"\buuid:\s*([0-9a-fA-F-]{8,64})", output)
+    if uuid_m and _BTRFS_UUID_RE.match(uuid_m.group(1).strip()):
+        fs_uuid = uuid_m.group(1).strip()
+
+    for line in output.splitlines():
+        dev_m = re.match(
+            r"^\s*devid\s+(\d+)\s+size\s+(\d+)\s+used\s+(\d+)\s+path\s+(.+?)\s*$",
+            line,
+        )
+        if dev_m:
+            devid = int(dev_m.group(1))
+            size_b = int(dev_m.group(2))
+            used_b = int(dev_m.group(3))
+            path_str = dev_m.group(4).strip()
+            is_missing = path_str.lower() == "missing" or "missing" in path_str.lower().split()
+            if is_missing:
+                any_missing = True
+            devices.append(
+                {
+                    "devid": devid,
+                    "name": path_str,
+                    "path": path_str,
+                    "role": "disk",
+                    "depth": 1,
+                    "state": "MISSING" if is_missing else "ONLINE",
+                    "missing": is_missing,
+                    "size_bytes": size_b,
+                    "used_bytes": used_b,
+                    "read_errors": 0,
+                    "write_errors": 0,
+                    "cksum_errors": 0,
+                }
+            )
+
+    return {
+        "label": label,
+        "uuid": fs_uuid,
+        "devices": devices,
+        "any_missing": any_missing,
+    }
+
+
+def _parse_btrfs_df_topology(output: str) -> str:
+    data_profile = ""
+    meta_profile = ""
+    for line in output.splitlines():
+        m = re.match(r"^\s*(Data|Metadata),\s*([^:]+):", line, re.IGNORECASE)
+        if m:
+            kind = m.group(1).strip().lower()
+            prof = m.group(2).strip().upper()
+            if kind == "data" and not data_profile:
+                data_profile = prof
+            elif kind == "metadata" and not meta_profile:
+                meta_profile = prof
+    if data_profile and meta_profile:
+        if data_profile == meta_profile == "SINGLE":
+            return "SINGLE"
+        return f"Data: {data_profile} / Metadata: {meta_profile}"
+    if data_profile:
+        return data_profile
+    if meta_profile:
+        return meta_profile
+    return "SINGLE"
+
+
+def _parse_btrfs_device_stats(output: str) -> dict[str, dict[str, int]]:
+    per_dev: dict[str, dict[str, int]] = {}
+    for line in output.splitlines():
+        m = re.match(r"^\s*\[([^\]]+)\]\.(\S+)\s+(\d+)\s*$", line)
+        if not m:
+            continue
+        dev_path = m.group(1).strip()
+        metric = m.group(2).strip().lower()
+        val = int(m.group(3))
+        entry = per_dev.setdefault(
+            dev_path, {"read_errors": 0, "write_errors": 0, "cksum_errors": 0}
+        )
+        if metric == "read_io_errs":
+            entry["read_errors"] += val
+        elif metric in ("write_io_errs", "flush_io_errs"):
+            entry["write_errors"] += val
+        elif metric in ("corruption_errs", "generation_errs"):
+            entry["cksum_errors"] += val
+    return per_dev
+
+
+def _parse_btrfs_scrub_status(output: str) -> dict[str, Any]:
+    lower = output.lower()
+    status_m = re.search(r"^\s*Status:\s*(\S+)", output, re.MULTILINE | re.IGNORECASE)
+    raw_status = status_m.group(1).strip().lower() if status_m else ""
+
+    if raw_status == "running":
+        state = "running"
+    elif raw_status in ("finished", "completed"):
+        state = "completed"
+    elif raw_status in ("aborted", "canceled", "cancelled"):
+        state = "aborted"
+    elif "no stats available" in lower or not raw_status:
+        state = "idle"
+    else:
+        state = "idle"
+
+    pct_m = re.search(r"\((\d+(?:\.\d+)?)%\)", output)
+    if pct_m:
+        percent: Optional[float] = round(float(pct_m.group(1)), 2)
+    elif state == "completed":
+        percent = 100.0
+    else:
+        percent = None
+
+    err_m = re.search(r"^\s*Error summary:\s*(.+)$", output, re.MULTILINE | re.IGNORECASE)
+    errors = 0
+    err_summary = ""
+    if err_m:
+        err_summary = err_m.group(1).strip()
+        if "no errors found" not in err_summary.lower():
+            nums = [int(n) for n in re.findall(r"\b(\d+)\b", err_summary)]
+            errors = sum(nums) if nums else 1
+
+    rate_m = re.search(r"^\s*Rate:\s*(.+)$", output, re.MULTILINE | re.IGNORECASE)
+    summary_parts = []
+    if state != "idle":
+        summary_parts.append(f"Status: {state}")
+    if percent is not None:
+        summary_parts.append(f"{percent:.1f}%")
+    if rate_m and state == "running":
+        summary_parts.append(rate_m.group(1).strip())
+    if err_summary:
+        summary_parts.append(err_summary)
+
+    return {
+        "state": state,
+        "action": "scrub" if state != "idle" else "none",
+        "percent": percent,
+        "errors": errors,
+        "summary": " • ".join(summary_parts) if summary_parts else "No scrub history",
+        "can_start": state != "running",
+        "can_stop": state == "running",
+    }
+
+
+def _discover_btrfs_pools() -> list[dict[str, Any]]:
+    try:
+        partitions = psutil.disk_partitions(all=True)
+    except Exception as exc:
+        logging.debug(f"Error listing disk partitions for Btrfs: {exc}")
+        return []
+
+    btrfs_parts = [
+        p
+        for p in partitions
+        if str(getattr(p, "fstype", "") or "").strip().lower() == "btrfs"
+        and getattr(p, "mountpoint", "")
+    ]
+    if not btrfs_parts:
+        return []
+
+    # Sort shallowest mountpoint first so root/top-level mount represents the pool
+    btrfs_parts.sort(key=lambda p: (len(p.mountpoint), p.mountpoint))
+    has_btrfs = bool(shutil.which("btrfs"))
+    seen_keys: set[str] = set()
+    pools: list[dict[str, Any]] = []
+
+    for part in btrfs_parts:
+        mountpoint = part.mountpoint
+        show_info: dict[str, Any] = {
+            "label": "",
+            "uuid": None,
+            "devices": [],
+            "any_missing": False,
+        }
+        if has_btrfs:
+            try:
+                show_proc = subprocess.run(
+                    ["btrfs", "filesystem", "show", "--raw", mountpoint],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=8,
+                )
+                if show_proc.returncode == 0 and show_proc.stdout:
+                    show_info = _parse_btrfs_show_output(show_proc.stdout)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"btrfs filesystem show error for {mountpoint}: {exc}")
+
+        dedup_key = (
+            show_info["uuid"].lower()
+            if show_info.get("uuid")
+            else (str(getattr(part, "device", "") or "").strip() or mountpoint)
+        )
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        size_bytes = 0
+        used_bytes = 0
+        free_bytes = 0
+        cap_percent = 0.0
+        try:
+            st = os.statvfs(mountpoint)
+            frsize = st.f_frsize if getattr(st, "f_frsize", 0) else st.f_bsize
+            size_bytes = int(st.f_blocks) * int(frsize)
+            free_bytes = int(st.f_bavail) * int(frsize)
+            used_bytes = size_bytes - (int(st.f_bfree) * int(frsize))
+            if used_bytes < 0:
+                used_bytes = max(0, size_bytes - free_bytes)
+            cap_percent = round((used_bytes / size_bytes) * 100.0, 1) if size_bytes > 0 else 0.0
+        except OSError as exc:
+            logging.debug(f"statvfs error for btrfs {mountpoint}: {exc}")
+
+        topology = "SINGLE"
+        devices: list[dict[str, Any]] = list(show_info.get("devices") or [])
+        if not devices and getattr(part, "device", ""):
+            devices.append(
+                {
+                    "devid": 1,
+                    "name": part.device,
+                    "path": part.device,
+                    "role": "disk",
+                    "depth": 1,
+                    "state": "ONLINE",
+                    "missing": False,
+                    "size_bytes": size_bytes,
+                    "used_bytes": used_bytes,
+                    "read_errors": 0,
+                    "write_errors": 0,
+                    "cksum_errors": 0,
+                }
+            )
+
+        scrub: dict[str, Any] = {
+            "state": "idle",
+            "action": "none",
+            "percent": None,
+            "errors": 0,
+            "summary": "No scrub history",
+            "can_start": True,
+            "can_stop": False,
+        }
+        datasets: list[dict[str, Any]] = []
+        snapshots: list[dict[str, Any]] = []
+        requires_elevation = False
+        total_read_err = 0
+        total_write_err = 0
+        total_cksum_err = 0
+
+        if has_btrfs:
+            try:
+                df_proc = subprocess.run(
+                    ["btrfs", "filesystem", "df", "-b", mountpoint],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=5,
+                )
+                if df_proc.returncode == 0 and df_proc.stdout:
+                    topology = _parse_btrfs_df_topology(df_proc.stdout)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"btrfs filesystem df error for {mountpoint}: {exc}")
+
+            try:
+                stats_proc = subprocess.run(
+                    ["btrfs", "device", "stats", mountpoint],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=5,
+                )
+                if stats_proc.returncode == 0 and stats_proc.stdout:
+                    dev_stats = _parse_btrfs_device_stats(stats_proc.stdout)
+                    dev_map = {d.get("path") or d.get("name"): d for d in devices}
+                    for dev_path, errs in dev_stats.items():
+                        total_read_err += errs["read_errors"]
+                        total_write_err += errs["write_errors"]
+                        total_cksum_err += errs["cksum_errors"]
+                        if dev_path in dev_map:
+                            dev_map[dev_path]["read_errors"] = errs["read_errors"]
+                            dev_map[dev_path]["write_errors"] = errs["write_errors"]
+                            dev_map[dev_path]["cksum_errors"] = errs["cksum_errors"]
+                        else:
+                            devices.append(
+                                {
+                                    "devid": len(devices) + 1,
+                                    "name": dev_path,
+                                    "path": dev_path,
+                                    "role": "disk",
+                                    "depth": 1,
+                                    "state": "ONLINE",
+                                    "missing": False,
+                                    "size_bytes": 0,
+                                    "used_bytes": 0,
+                                    "read_errors": errs["read_errors"],
+                                    "write_errors": errs["write_errors"],
+                                    "cksum_errors": errs["cksum_errors"],
+                                }
+                            )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"btrfs device stats error for {mountpoint}: {exc}")
+
+            try:
+                scrub_proc = subprocess.run(
+                    ["btrfs", "scrub", "status", mountpoint],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=5,
+                )
+                if scrub_proc.returncode == 0 and scrub_proc.stdout:
+                    scrub = _parse_btrfs_scrub_status(scrub_proc.stdout)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"btrfs scrub status error for {mountpoint}: {exc}")
+
+            try:
+                sub_proc = subprocess.run(
+                    ["btrfs", "subvolume", "list", "-p", "-u", "-q", mountpoint],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=8,
+                )
+                combined_err = f"{sub_proc.stderr or ''}\n{sub_proc.stdout or ''}".lower()
+                if sub_proc.returncode != 0 and (
+                    "operation not permitted" in combined_err
+                    or "permission denied" in combined_err
+                ):
+                    requires_elevation = True
+                elif sub_proc.returncode != 0:
+                    sub_proc = subprocess.run(
+                        ["btrfs", "subvolume", "list", mountpoint],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        shell=False,
+                        timeout=8,
+                    )
+                    combined_err2 = f"{sub_proc.stderr or ''}\n{sub_proc.stdout or ''}".lower()
+                    if sub_proc.returncode != 0 and (
+                        "operation not permitted" in combined_err2
+                        or "permission denied" in combined_err2
+                    ):
+                        requires_elevation = True
+
+                if sub_proc.returncode == 0 and sub_proc.stdout:
+                    for sub_line in sub_proc.stdout.splitlines():
+                        path_m = re.search(r"\bpath\s+(.+)$", sub_line.strip())
+                        if not path_m:
+                            continue
+                        sub_path = path_m.group(1).strip()
+                        parent_uuid_m = re.search(r"\bparent_uuid\s+(\S+)", sub_line)
+                        parent_uuid = parent_uuid_m.group(1).strip() if parent_uuid_m else ""
+                        is_snap = bool(
+                            (parent_uuid and parent_uuid != "-")
+                            or sub_path.startswith(".snapshots/")
+                            or sub_path.startswith("snapshots/")
+                            or "/.snapshots/" in sub_path
+                            or "/snapshots/" in sub_path
+                        )
+                        if is_snap:
+                            snap_base = os.path.basename(sub_path.rstrip("/")) or sub_path
+                            ds_parent = os.path.dirname(sub_path.rstrip("/")) or mountpoint
+                            snapshots.append(
+                                {
+                                    "id": sub_path,
+                                    "name": sub_path,
+                                    "dataset": ds_parent,
+                                    "snapshot_name": snap_base,
+                                    "used_bytes": None,
+                                    "refer_bytes": None,
+                                    "created_at": None,
+                                    "created_formatted": "--",
+                                    "read_only": True,
+                                }
+                            )
+                        else:
+                            sub_mp = (
+                                mountpoint
+                                if sub_path == "/"
+                                else os.path.join(mountpoint, sub_path.lstrip("/"))
+                            )
+                            datasets.append(
+                                {
+                                    "name": sub_path,
+                                    "kind": "subvolume",
+                                    "used_bytes": None,
+                                    "avail_bytes": None,
+                                    "refer_bytes": None,
+                                    "mountpoint": sub_mp,
+                                    "compression": None,
+                                }
+                            )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.debug(f"btrfs subvolume list error for {mountpoint}: {exc}")
+
+        total_dev_errors = total_read_err + total_write_err + total_cksum_err
+        is_degraded = bool(show_info.get("any_missing")) or total_dev_errors > 0
+        if is_degraded:
+            norm_status = "degraded"
+            raw_state = "DEGRADED"
+        elif scrub["state"] == "running":
+            norm_status = "resyncing"
+            raw_state = "ONLINE"
+        else:
+            norm_status = "clean"
+            raw_state = "ONLINE"
+
+        label = str(show_info.get("label") or "").strip()
+        fs_uuid = show_info.get("uuid")
+        if label:
+            pool_name = label
+        elif mountpoint != "/":
+            pool_name = os.path.basename(mountpoint.rstrip("/")) or (
+                f"btrfs-{fs_uuid[:8]}" if fs_uuid else "btrfs-root"
+            )
+        else:
+            pool_name = f"btrfs-{fs_uuid[:8]}" if fs_uuid else "btrfs-root"
+
+        pools.append(
+            {
+                "type": "btrfs",
+                "name": pool_name,
+                "label": label,
+                "uuid": fs_uuid,
+                "mountpoint": mountpoint,
+                "raw_state": raw_state,
+                "status": norm_status,
+                "topology": topology,
+                "size_bytes": size_bytes,
+                "used_bytes": used_bytes,
+                "free_bytes": free_bytes,
+                "capacity_percent": cap_percent,
+                "frag_percent": None,
+                "dedup_ratio": None,
+                "read_errors": total_read_err,
+                "write_errors": total_write_err,
+                "cksum_errors": total_cksum_err,
+                "scrub": scrub,
+                "devices": devices,
+                "datasets": datasets,
+                "snapshots": snapshots,
+                "requires_elevation": requires_elevation,
+            }
+        )
+
+    return pools
+
+
+def get_storage_pools_overview(force_refresh: bool = False) -> dict[str, Any]:
+    """Discover and summarize ZFS and Btrfs storage pools with a 3.0s TTL cache."""
+    is_mocked = (
+        _is_mock_object(subprocess.run)
+        or _is_mock_object(shutil.which)
+        or _is_mock_object(psutil.disk_partitions)
+    )
+    now = time.time()
+    if not force_refresh and not is_mocked:
+        with _storage_pools_cache_lock:
+            cached_data = _storage_pools_cache.get("data")
+            cached_ts = float(_storage_pools_cache.get("ts") or 0.0)
+            if cached_data is not None and (now - cached_ts) < _STORAGE_POOLS_CACHE_TTL:
+                return copy.deepcopy(cached_data)
+
+    zfs_pools = _discover_zfs_pools()
+    btrfs_pools = _discover_btrfs_pools()
+    pools = zfs_pools + btrfs_pools
+
+    healthy_count = sum(1 for p in pools if p.get("status") == "clean")
+    degraded_count = sum(1 for p in pools if p.get("status") in ("degraded", "failed"))
+    scrubbing_count = sum(
+        1
+        for p in pools
+        if p.get("status") == "resyncing"
+        or (p.get("scrub") or {}).get("state") == "running"
+    )
+
+    if not pools:
+        overall_status = "none"
+    elif any(p.get("status") == "failed" for p in pools):
+        overall_status = "failed"
+    elif degraded_count > 0:
+        overall_status = "degraded"
+    elif scrubbing_count > 0:
+        overall_status = "resyncing"
+    else:
+        overall_status = "clean"
+
+    result = {
+        "zfs_installed": bool(shutil.which("zpool")),
+        "btrfs_installed": bool(shutil.which("btrfs")),
+        "pool_count": len(pools),
+        "healthy_count": healthy_count,
+        "degraded_count": degraded_count,
+        "scrubbing_count": scrubbing_count,
+        "overall_status": overall_status,
+        "pools": pools,
+        "timestamp": now,
+    }
+    if not is_mocked:
+        with _storage_pools_cache_lock:
+            _storage_pools_cache["ts"] = now
+            _storage_pools_cache["data"] = copy.deepcopy(result)
+    return result
+
+
+def _resolve_btrfs_pool(pool_name: str) -> dict[str, Any]:
+    clean = _validate_btrfs_pool_identifier(pool_name)
+    overview = get_storage_pools_overview(force_refresh=True)
+    for pool in overview.get("pools", []):
+        if pool.get("type") != "btrfs":
+            continue
+        if clean in (
+            pool.get("name"),
+            pool.get("uuid"),
+            pool.get("mountpoint"),
+            pool.get("label") or None,
+        ):
+            if not pool.get("mountpoint"):
+                raise ValueError(f"Btrfs pool '{pool_name}' has no active mountpoint.")
+            return pool
+    raise ValueError(f"Unknown or unmounted Btrfs pool: '{pool_name}'.")
+
+
+def execute_storage_pool_scrub(
+    pool_type: str,
+    pool_name: str,
+    action: str = "start",
+    session_key: str = "",
+) -> dict[str, Any]:
+    """Start or stop a data integrity scrub on a ZFS or Btrfs storage pool."""
+    ptype = str(pool_type or "").strip().lower()
+    if ptype not in ("zfs", "btrfs"):
+        raise ValueError(f"Unsupported pool type '{pool_type}'. Must be 'zfs' or 'btrfs'.")
+    act = str(action or "start").strip().lower()
+    if act not in ("start", "stop"):
+        raise ValueError(f"Invalid scrub action '{action}'. Must be 'start' or 'stop'.")
+
+    if ptype == "zfs":
+        clean_name = _validate_zfs_pool_name(pool_name)
+        if not shutil.which("zpool"):
+            raise RuntimeError("zpool utility is not installed on this host.")
+        cmd = (
+            ["zpool", "scrub", clean_name]
+            if act == "start"
+            else ["zpool", "scrub", "-s", clean_name]
+        )
+        resolved_name = clean_name
+    else:
+        pool_info = _resolve_btrfs_pool(pool_name)
+        if not shutil.which("btrfs"):
+            raise RuntimeError("btrfs utility is not installed on this host.")
+        mountpoint = str(pool_info["mountpoint"])
+        cmd = (
+            ["btrfs", "scrub", "start", mountpoint]
+            if act == "start"
+            else ["btrfs", "scrub", "cancel", mountpoint]
+        )
+        resolved_name = str(pool_info["name"])
+
+    proc = privilege_manager.run_privileged(
+        cmd,
+        session_key=session_key,
+        timeout=30,
+        action="storage.pool.scrub",
+    )
+    clear_storage_pools_cache()
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or (
+            f"Storage pool scrub '{act}' failed with exit code {proc.returncode}"
+        )
+        raise RuntimeError(err)
+
+    return {
+        "status": "ok",
+        "pool_type": ptype,
+        "pool_name": resolved_name,
+        "action": act,
+        "output": (proc.stdout or "").strip(),
+    }
+
+
+def create_storage_pool_snapshot(
+    pool_type: str,
+    pool_name: str,
+    dataset: str = "",
+    snapshot_name: str = "",
+    read_only: bool = True,
+    session_key: str = "",
+) -> dict[str, Any]:
+    """Create a ZFS dataset snapshot or Btrfs subvolume snapshot."""
+    ptype = str(pool_type or "").strip().lower()
+    if ptype not in ("zfs", "btrfs"):
+        raise ValueError(f"Unsupported pool type '{pool_type}'. Must be 'zfs' or 'btrfs'.")
+
+    if snapshot_name == "" or snapshot_name is None:
+        snap_tag = f"vigil-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    else:
+        snap_tag = _validate_snapshot_tag(snapshot_name)
+
+    if ptype == "zfs":
+        clean_pool = _validate_zfs_pool_name(pool_name)
+        ds_raw = str(dataset or "").strip()
+        target_ds = _validate_zfs_dataset(ds_raw) if ds_raw else clean_pool
+        if target_ds != clean_pool and not target_ds.startswith(f"{clean_pool}/"):
+            raise ValueError(
+                f"ZFS dataset '{target_ds}' does not belong to pool '{clean_pool}'."
+            )
+        if not shutil.which("zfs"):
+            raise RuntimeError("zfs utility is not installed on this host.")
+        snap_id = f"{target_ds}@{snap_tag}"
+        cmd = ["zfs", "snapshot", snap_id]
+        resolved_name = clean_pool
+    else:
+        pool_info = _resolve_btrfs_pool(pool_name)
+        if not shutil.which("btrfs"):
+            raise RuntimeError("btrfs utility is not installed on this host.")
+        mount_root = Path(str(pool_info["mountpoint"])).resolve()
+        ds_raw = str(dataset or "").strip()
+        if ds_raw:
+            if "\x00" in ds_raw or ".." in ds_raw or "@" in ds_raw or ds_raw.startswith("/"):
+                raise ValueError(f"Invalid Btrfs subvolume path: '{dataset}'.")
+            source_path = (mount_root / ds_raw).resolve()
+            if source_path != mount_root and mount_root not in source_path.parents:
+                raise ValueError(
+                    f"Btrfs source '{dataset}' resolves outside mountpoint '{mount_root}'."
+                )
+        else:
+            source_path = mount_root
+
+        snap_dir = (mount_root / ".snapshots").resolve()
+        dest_path = (snap_dir / snap_tag).resolve()
+        if mount_root not in dest_path.parents or dest_path.parent != snap_dir:
+            raise ValueError(
+                f"Btrfs snapshot destination '{dest_path}' must reside inside '{mount_root}'."
+            )
+
+        if not snap_dir.exists():
+            try:
+                if mount_root.exists():
+                    snap_dir.mkdir(parents=True, exist_ok=True)
+                else:
+                    raise PermissionError("Mountpoint not directly accessible")
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS) and not isinstance(
+                    exc, PermissionError
+                ):
+                    raise
+                mkdir_proc = privilege_manager.run_privileged(
+                    ["mkdir", "-p", str(snap_dir)],
+                    session_key=session_key,
+                    timeout=30,
+                    action="storage.snapshot.create",
+                )
+                if mkdir_proc.returncode != 0:
+                    err = (mkdir_proc.stderr or mkdir_proc.stdout or "").strip()
+                    raise RuntimeError(
+                        err or f"Failed to create snapshot directory '{snap_dir}'."
+                    )
+
+        cmd = ["btrfs", "subvolume", "snapshot"]
+        if read_only:
+            cmd.append("-r")
+        cmd.extend([str(source_path), str(dest_path)])
+        snap_id = f".snapshots/{snap_tag}"
+        target_ds = ds_raw or str(mount_root)
+        resolved_name = str(pool_info["name"])
+
+    proc = privilege_manager.run_privileged(
+        cmd,
+        session_key=session_key,
+        timeout=30,
+        action="storage.snapshot.create",
+    )
+    clear_storage_pools_cache()
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or (
+            f"Snapshot creation failed with exit code {proc.returncode}"
+        )
+        raise RuntimeError(err)
+
+    return {
+        "status": "ok",
+        "pool_type": ptype,
+        "pool_name": resolved_name,
+        "dataset": target_ds,
+        "snapshot_name": snap_tag,
+        "snapshot_id": snap_id,
+        "read_only": bool(read_only),
+        "output": (proc.stdout or "").strip(),
+    }
+
+
+def delete_storage_pool_snapshot(
+    pool_type: str,
+    pool_name: str,
+    snapshot_id: str,
+    session_key: str = "",
+) -> dict[str, Any]:
+    """Delete an existing ZFS or Btrfs storage snapshot with strict safety guards."""
+    ptype = str(pool_type or "").strip().lower()
+    if ptype not in ("zfs", "btrfs"):
+        raise ValueError(f"Unsupported pool type '{pool_type}'. Must be 'zfs' or 'btrfs'.")
+
+    snap_raw = str(snapshot_id or "").strip()
+    if not snap_raw or "\x00" in snap_raw:
+        raise ValueError("Snapshot identifier is required.")
+
+    if ptype == "zfs":
+        clean_pool = _validate_zfs_pool_name(pool_name)
+        if snap_raw.startswith("-") or " -r" in snap_raw or " -R" in snap_raw or snap_raw.count("@") != 1:
+            raise ValueError(
+                f"Invalid ZFS snapshot identifier '{snapshot_id}'. Must be '<dataset>@<snapshot>'."
+            )
+        ds_part, tag_part = snap_raw.split("@", 1)
+        clean_ds = _validate_zfs_dataset(ds_part)
+        clean_tag = _validate_snapshot_tag(tag_part)
+        if clean_ds != clean_pool and not clean_ds.startswith(f"{clean_pool}/"):
+            raise ValueError(
+                f"ZFS snapshot '{snap_raw}' does not belong to pool '{clean_pool}'."
+            )
+        if not shutil.which("zfs"):
+            raise RuntimeError("zfs utility is not installed on this host.")
+        clean_snap_id = f"{clean_ds}@{clean_tag}"
+        cmd = ["zfs", "destroy", clean_snap_id]
+        resolved_name = clean_pool
+    else:
+        pool_info = _resolve_btrfs_pool(pool_name)
+        if not shutil.which("btrfs"):
+            raise RuntimeError("btrfs utility is not installed on this host.")
+        if snap_raw.startswith("-") or ".." in Path(snap_raw).parts:
+            raise ValueError(f"Invalid Btrfs snapshot identifier: '{snapshot_id}'.")
+        mount_root = Path(str(pool_info["mountpoint"])).resolve()
+        candidate = Path(snap_raw) if snap_raw.startswith("/") else (mount_root / snap_raw)
+        target_path = candidate.resolve()
+        if target_path == mount_root or mount_root not in target_path.parents:
+            raise ValueError(
+                f"Btrfs snapshot path '{snap_raw}' resolves outside active mountpoint '{mount_root}'."
+            )
+        clean_snap_id = snap_raw
+        cmd = ["btrfs", "subvolume", "delete", str(target_path)]
+        resolved_name = str(pool_info["name"])
+
+    proc = privilege_manager.run_privileged(
+        cmd,
+        session_key=session_key,
+        timeout=30,
+        action="storage.snapshot.delete",
+    )
+    clear_storage_pools_cache()
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or (
+            f"Snapshot deletion failed with exit code {proc.returncode}"
+        )
+        raise RuntimeError(err)
+
+    return {
+        "status": "ok",
+        "pool_type": ptype,
+        "pool_name": resolved_name,
+        "snapshot_id": clean_snap_id,
+        "output": (proc.stdout or "").strip(),
+    }
 
 
 async def run_raid_check(force: bool = False) -> None:
@@ -20923,6 +22259,27 @@ SUDO_ACTION_POLICY: dict[str, dict[str, Any]] = {
         "label": "Restore Backup Archive",
         "binaries": ["tar", "mkdir"],
         "description": "Restore a backup archive into a root-owned or protected directory.",
+    },
+    "storage.pool.scrub": {
+        "requires_sudo": True,
+        "category": "storage",
+        "label": "Start or Stop Storage Pool Scrub",
+        "binaries": ["zpool", "btrfs"],
+        "description": "Start or cancel a data integrity scrub on a ZFS or Btrfs storage pool.",
+    },
+    "storage.snapshot.create": {
+        "requires_sudo": True,
+        "category": "storage",
+        "label": "Create Storage Pool Snapshot",
+        "binaries": ["zfs", "btrfs", "mkdir"],
+        "description": "Create a ZFS dataset snapshot or Btrfs subvolume snapshot.",
+    },
+    "storage.snapshot.delete": {
+        "requires_sudo": True,
+        "category": "storage",
+        "label": "Delete Storage Pool Snapshot",
+        "binaries": ["zfs", "btrfs"],
+        "description": "Delete an existing ZFS or Btrfs storage snapshot.",
     },
 }
 

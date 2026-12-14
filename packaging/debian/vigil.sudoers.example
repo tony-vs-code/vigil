@@ -18,7 +18,7 @@ Cmnd_Alias VIGIL_SERVICES = /bin/systemctl, /usr/bin/systemctl
 Cmnd_Alias VIGIL_PACKAGES = /usr/bin/apt-get, /usr/bin/env
 Cmnd_Alias VIGIL_FIREWALL = /usr/sbin/ufw, /usr/bin/ufw, /usr/bin/fail2ban-client
 Cmnd_Alias VIGIL_ACCOUNTS = /usr/sbin/useradd, /usr/sbin/usermod, /usr/sbin/userdel, /usr/sbin/chpasswd, /usr/sbin/groupadd, /usr/sbin/groupdel, /usr/bin/gpasswd
-Cmnd_Alias VIGIL_STORAGE_HW = /usr/sbin/smartctl, /sbin/mdadm, /usr/sbin/mdadm
+Cmnd_Alias VIGIL_STORAGE_HW = /usr/sbin/smartctl, /sbin/mdadm, /usr/sbin/mdadm, /sbin/zpool, /usr/sbin/zpool, /sbin/zfs, /usr/sbin/zfs, /bin/btrfs, /usr/bin/btrfs, /sbin/btrfs, /usr/sbin/btrfs
 Cmnd_Alias VIGIL_HOST_OPS = /bin/kill, /usr/bin/kill, /bin/tar, /usr/bin/tar, /bin/mkdir, /usr/bin/mkdir
 
 # vigil ALL=(root) NOPASSWD: VIGIL_SERVICES, VIGIL_PACKAGES, VIGIL_FIREWALL, VIGIL_ACCOUNTS, VIGIL_STORAGE_HW, VIGIL_HOST_OPS

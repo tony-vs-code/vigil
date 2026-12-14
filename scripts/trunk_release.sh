@@ -388,10 +388,10 @@ if [ "$MODE" = "zero_touch" ]; then
         RESOLVED_VER="$("$PYTHON_BIN" -c 'import re; t=open("pyproject.toml", encoding="utf-8").read(); m=re.search(r"^version\s*=\s*\"([^\"]+)\"", t, re.M); print(m.group(1) if m else "0.1.0")')"
     fi
     echo "==> Verifying GitHub Release v${RESOLVED_VER}..."
-    gh release view "v${RESOLVED_VER}" --json tagName,url,assets
+    gh release view "v${RESOLVED_VER}" --json tagName,url,assets | cat
 else
     echo "==> Pulling release tag and verifying GitHub Release v${VERSION}..."
     git pull origin main --tags
-    gh release view "v${VERSION}" --json tagName,url,assets
+    gh release view "v${VERSION}" --json tagName,url,assets | cat
 fi
 git branch -a

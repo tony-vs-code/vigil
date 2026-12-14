@@ -12,7 +12,8 @@
 * **Rolling Memory & Thermal Tracking**: Real-time memory trend graph with Used, Available, Cached, and Free breakdowns alongside hardware sensor and CPU package thermal badges.
 * **Multi-Vendor GPU Usage Graphing**: Automatic GPU telemetry for NVIDIA (`nvidia-smi`, including WSL2), AMD (`amdgpu` sysfs / `rocm-smi`), and Intel DRM sysfs with a 60-second rolling oscilloscope, VRAM/thermal/power/clock badges, and 7-day Time-Machine GPU history (automatically hidden on GPU-less hosts).
 
-### 2. Storage, `mdadm` RAID & Hardware Health Cockpit
+### 2. Storage, ZFS/Btrfs Pools, `mdadm` RAID & Hardware Health Cockpit
+* **ZFS & Btrfs Storage Pool Support**: Native monitoring and management for ZFS (`zpool`/`zfs`) and Btrfs (`btrfs`) storage pools, including capacity and fragmentation metrics, vdev/device trees with read/write/checksum error counters, dataset and subvolume breakdowns, interactive scrub start/stop with progress tracking, and point-in-time snapshot creation and deletion.
 * **RAID Array Health & Sync Tracking**: Live status for `mdadm` arrays (`clean`, `active`, `degraded`, `resyncing`, `recovering`) with adaptive fast-polling, rebuild progress bars, and estimated completion times (ETA).
 * **SMART & Thermal Diagnostics**: Deep `smartctl` disk health inspection, power-on hours, reallocated/pending sector counts, and NVMe/SATA temperature monitoring with threshold alerting.
 * **Storage Volumes & Filesystems**: Comprehensive filesystem table detailing mounted block devices, filesystem types (`ext4`, `zfs`, `btrfs`, `xfs`), capacity bars, and free/used space.
@@ -150,7 +151,6 @@ Vigil uses an automated trunk-based GitHub Actions release pipeline on merges in
 
 We are actively expanding Vigil with the following upcoming capabilities:
 
-* **ZFS & Btrfs Storage Pool Support**: Native pool health, scrub status, snapshot management, and vdev/subvolume telemetry alongside existing `mdadm` RAID support.
 * **Maintenance Windows & Alert Silencing**: Scheduled mute rules and one-click snooze controls to suppress expected alerts during planned host reboots or upgrades.
 * **Two-Factor Authentication (TOTP / Passkeys) & OIDC Federation**: Hardware passkey/WebAuthn support, TOTP authenticator apps, and OpenID Connect SSO integration.
 * **Multi-Host Fleet Switcher**: Connect and monitor multiple Vigil nodes from a unified fleet overview and instant host switcher.
