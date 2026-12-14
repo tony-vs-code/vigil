@@ -1038,6 +1038,22 @@ def _get_raid_summary() -> dict[str, Any]:
     return raid_summary
 
 
+def _is_storage_pools_adaptive(storage_pools: Optional[dict[str, Any]]) -> bool:
+    if not isinstance(storage_pools, dict):
+        return False
+    overall = str(storage_pools.get("overall_status") or "").lower()
+    if overall in ("recovering", "resyncing", "degraded", "failed"):
+        return True
+    if int(storage_pools.get("scrubbing_count") or 0) > 0 or int(storage_pools.get("degraded_count") or 0) > 0:
+        return True
+    for pool in storage_pools.get("pools", []):
+        if str(pool.get("status") or "").lower() in ("recovering", "resyncing", "degraded", "failed"):
+            return True
+        if str((pool.get("scrub") or {}).get("state") or "").lower() == "running":
+            return True
+    return False
+
+
 def _build_full_snapshot() -> dict[str, Any]:
     settings = main.get_app_settings()
     tz = settings.get("timezone", "UTC")
@@ -1045,6 +1061,7 @@ def _build_full_snapshot() -> dict[str, Any]:
         "type": "snapshot",
         "boot_id": SERVER_BOOT_ID,
         "raid": _get_raid_summary(),
+        "storage_pools": main.get_storage_pools_overview(),
         "system": get_system_metrics(),
         "notification_state": _get_formatted_notification_state(),
         "history": _get_formatted_history(20),
@@ -1099,7 +1116,11 @@ async def _build_module_update(
         }
     if mod in ("raid", "disks"):
         raid = await asyncio.to_thread(_get_raid_summary)
-        adaptive_fast = raid.get("status") in ("recovering", "resyncing", "degraded")
+        storage_pools = await asyncio.to_thread(main.get_storage_pools_overview)
+        adaptive_fast = (
+            raid.get("status") in ("recovering", "resyncing", "degraded")
+            or _is_storage_pools_adaptive(storage_pools)
+        )
         intervals = await asyncio.to_thread(main.get_refresh_intervals)
         effective_interval = (
             min(intervals["raid"], 5)
@@ -1110,6 +1131,7 @@ async def _build_module_update(
             "type": "module_update",
             "module": "raid",
             "raid": raid,
+            "storage_pools": storage_pools,
             "adaptive_fast": adaptive_fast,
             "effective_interval": effective_interval,
         }
@@ -1391,6 +1413,7 @@ async def live_sse_views_worker() -> None:
         "logs": 0.0,
     }
     last_raid_status = "unknown"
+    last_raid_adaptive = False
     other_view_modules = (
         "services",
         "security",
@@ -1593,7 +1616,10 @@ async def live_sse_views_worker() -> None:
                 elapsed["system"] = 0.0
                 await _emit_sse_module_if_changed("system")
 
-            adaptive_fast = last_raid_status in ("recovering", "resyncing", "degraded")
+            adaptive_fast = (
+                last_raid_status in ("recovering", "resyncing", "degraded")
+                or last_raid_adaptive
+            )
             base_raid_interval = intervals.get("raid", 0)
             raid_interval = (
                 min(base_raid_interval, 5)
@@ -1607,6 +1633,7 @@ async def live_sse_views_worker() -> None:
                     last_raid_status = raid_payload.get("raid", {}).get(
                         "status", last_raid_status
                     )
+                    last_raid_adaptive = bool(raid_payload.get("adaptive_fast", False))
 
             docker_interval = intervals.get("docker", 5)
             if docker_interval > 0 and elapsed["docker"] >= docker_interval:
@@ -1982,6 +2009,177 @@ def api_system_storage(_user: str = Depends(require_auth)) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(
             status_code=500, detail=f"Error fetching storage metrics: {exc}"
+        )
+
+
+class StoragePoolScrubRequest(BaseModel):
+    pool_type: str
+    pool_name: str
+    action: str = "start"
+
+
+class StoragePoolSnapshotCreateRequest(BaseModel):
+    pool_type: str
+    pool_name: str
+    dataset: str = ""
+    snapshot_name: str = ""
+    read_only: bool = True
+
+
+@app.get("/api/storage/pools")
+async def api_storage_pools(
+    force: bool = Query(default=False),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(main.get_storage_pools_overview, force_refresh=force)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Error fetching storage pools: {exc}"
+        )
+
+
+@app.post("/api/storage/pools/scrub")
+async def api_storage_pool_scrub(
+    payload: StoragePoolScrubRequest,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
+    try:
+        kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.execute_storage_pool_scrub, "session_key")
+            else {}
+        )
+        res = await asyncio.to_thread(
+            main.execute_storage_pool_scrub,
+            payload.pool_type,
+            payload.pool_name,
+            payload.action,
+            **kwargs,
+        )
+        await asyncio.to_thread(
+            main.record_audit_event,
+            "storage.pool.scrub",
+            f"Storage pool '{res['pool_name']}' ({res['pool_type']}) scrub {res['action']} executed",
+            actor=_user,
+            severity="info",
+            metadata={
+                "pool_type": res["pool_type"],
+                "pool_name": res["pool_name"],
+                "action": res["action"],
+            },
+        )
+        await _broadcast_module("raid")
+        return res
+    except main.PrivilegeRequiredError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Error executing storage pool scrub: {exc}"
+        )
+
+
+@app.post("/api/storage/pools/snapshots")
+async def api_create_storage_pool_snapshot(
+    payload: StoragePoolSnapshotCreateRequest,
+    request: Request,
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
+    try:
+        kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.create_storage_pool_snapshot, "session_key")
+            else {}
+        )
+        res = await asyncio.to_thread(
+            main.create_storage_pool_snapshot,
+            payload.pool_type,
+            payload.pool_name,
+            payload.dataset,
+            payload.snapshot_name,
+            payload.read_only,
+            **kwargs,
+        )
+        await asyncio.to_thread(
+            main.record_audit_event,
+            "storage.snapshot.create",
+            f"Created snapshot '{res['snapshot_id']}' on {res['pool_type']} pool '{res['pool_name']}'",
+            actor=_user,
+            severity="info",
+            metadata={
+                "pool_type": res["pool_type"],
+                "pool_name": res["pool_name"],
+                "dataset": res.get("dataset", ""),
+                "snapshot_id": res["snapshot_id"],
+                "read_only": res.get("read_only", True),
+            },
+        )
+        await _broadcast_module("raid")
+        return res
+    except main.PrivilegeRequiredError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Error creating storage snapshot: {exc}"
+        )
+
+
+@app.delete("/api/storage/pools/snapshots")
+async def api_delete_storage_pool_snapshot(
+    request: Request,
+    pool_type: str = Query(...),
+    pool_name: str = Query(...),
+    snapshot_id: str = Query(...),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    session_key, _, _ = _extract_session_context(request, _user)
+    try:
+        kwargs = (
+            {"session_key": session_key}
+            if _accepts_kwarg(main.delete_storage_pool_snapshot, "session_key")
+            else {}
+        )
+        res = await asyncio.to_thread(
+            main.delete_storage_pool_snapshot,
+            pool_type,
+            pool_name,
+            snapshot_id,
+            **kwargs,
+        )
+        await asyncio.to_thread(
+            main.record_audit_event,
+            "storage.snapshot.delete",
+            f"Deleted snapshot '{res['snapshot_id']}' on {res['pool_type']} pool '{res['pool_name']}'",
+            actor=_user,
+            severity="warning",
+            metadata={
+                "pool_type": res["pool_type"],
+                "pool_name": res["pool_name"],
+                "snapshot_id": res["snapshot_id"],
+            },
+        )
+        await _broadcast_module("raid")
+        return res
+    except main.PrivilegeRequiredError:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Error deleting storage snapshot: {exc}"
         )
 
 
@@ -2937,6 +3135,9 @@ async def api_websocket(websocket: WebSocket) -> None:
     try:
         initial_snapshot = await asyncio.to_thread(_build_full_snapshot)
         last_raid_status = initial_snapshot.get("raid", {}).get("status", "unknown")
+        last_raid_adaptive = _is_storage_pools_adaptive(
+            initial_snapshot.get("storage_pools")
+        )
         await websocket.send_json(initial_snapshot)
         elapsed = {"system": 0.0, "raid": 0.0, "notifications": 0.0, "docker": 0.0}
         tick_count = 0
@@ -2960,6 +3161,9 @@ async def api_websocket(websocket: WebSocket) -> None:
                         last_raid_status = snap.get("raid", {}).get(
                             "status", last_raid_status
                         )
+                        last_raid_adaptive = _is_storage_pools_adaptive(
+                            snap.get("storage_pools")
+                        )
                         elapsed = {"system": 0.0, "raid": 0.0, "notifications": 0.0, "docker": 0.0}
                         await websocket.send_json(snap)
                     elif action == "refresh_module":
@@ -2972,6 +3176,9 @@ async def api_websocket(websocket: WebSocket) -> None:
                         ):
                             last_raid_status = mod_payload["raid"].get(
                                 "status", last_raid_status
+                            )
+                            last_raid_adaptive = bool(
+                                mod_payload.get("adaptive_fast", False)
                             )
                         await websocket.send_json(mod_payload)
                     elif action == "subscribe":
@@ -3089,10 +3296,14 @@ async def api_websocket(websocket: WebSocket) -> None:
                         except Exception as exc:
                             logging.debug(f"Error streaming container logs: {exc}")
 
-                adaptive_fast = last_raid_status in (
-                    "recovering",
-                    "resyncing",
-                    "degraded",
+                adaptive_fast = (
+                    last_raid_status
+                    in (
+                        "recovering",
+                        "resyncing",
+                        "degraded",
+                    )
+                    or last_raid_adaptive
                 )
                 raid_interval = (
                     min(intervals["raid"], 5)
@@ -3105,6 +3316,7 @@ async def api_websocket(websocket: WebSocket) -> None:
                     last_raid_status = raid_msg.get("raid", {}).get(
                         "status", last_raid_status
                     )
+                    last_raid_adaptive = bool(raid_msg.get("adaptive_fast", False))
                     await websocket.send_json(raid_msg)
 
                 if (

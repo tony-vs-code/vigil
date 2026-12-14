@@ -11234,6 +11234,292 @@ mark.log-highlight,
   }
 }
 
+/* ==========================================================================
+ * ZFS & Btrfs Storage Pools (#storage-pools-card)
+ * ========================================================================== */
+
+.storage-pools-card {
+  margin-top: 0;
+  margin-bottom: 20px;
+}
+
+.storage-pools-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.storage-pools-empty-state {
+  padding: 18px 16px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: rgba(15, 23, 42, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.storage-pools-empty-text {
+  color: var(--text-secondary);
+  font-size: 0.86rem;
+}
+
+.storage-pools-tool-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pool-tool-badge.tool-available {
+  color: var(--state-clean);
+  border-color: rgba(16, 185, 129, 0.35);
+  background: var(--state-clean-bg);
+}
+
+.pool-tool-badge.tool-missing {
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+}
+
+.storage-pools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.storage-pool-item {
+  background: var(--bg-card-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.storage-pool-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.storage-pool-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pool-name {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.pool-type-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-family: var(--font-mono);
+}
+
+.pool-type-zfs {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+.pool-type-btrfs {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
+.storage-pool-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.storage-pool-capacity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.storage-pool-capacity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.storage-pool-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.storage-pool-metric-box {
+  background: rgba(11, 15, 25, 0.45);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.storage-pool-metric-label {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.storage-pool-metric-value {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.storage-pool-metric-value.has-errors {
+  color: var(--state-failed);
+}
+
+.pool-scrub-banner {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(56, 189, 248, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pool-scrub-banner.scrub-running {
+  border-color: rgba(249, 115, 22, 0.4);
+  background: rgba(249, 115, 22, 0.09);
+}
+
+.pool-scrub-banner-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+}
+
+.pool-scrub-summary {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+
+.pool-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.pool-subtab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.pool-subtab-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.pool-subtab-btn.active {
+  color: var(--accent-primary);
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.pool-vdev-indent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pool-vdev-indent::before {
+  content: "└─";
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.snapshot-pool-display {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(11, 15, 25, 0.5);
+  color: var(--text-primary);
+  font-size: 0.86rem;
+}
+
+@media (max-width: 768px) {
+  .storage-pools-empty-state {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .storage-pool-item-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .storage-pool-actions {
+    width: 100%;
+  }
+
+  .storage-pool-actions button {
+    flex: 1 1 auto;
+  }
+
+  .storage-pool-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pool-subtabs {
+    gap: 4px;
+  }
+
+  .pool-subtab-btn {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+}
+
 
 
 

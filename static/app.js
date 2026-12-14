@@ -410,6 +410,7 @@ const VigilLiveStore = (function () {
     gpu: null,
     docker: null,
     raid: null,
+    storagePools: null,
     notifications: null,
     probes: null,
     logs: null,
@@ -3225,6 +3226,9 @@ function initTelemetryTimeMachine() {
 
 let smartDisksCache = {};
 let cachedRaidData = null;
+let cachedStoragePoolsData = null;
+let storagePoolsRequestSeq = 0;
+const storagePoolActiveSubtabs = new Map();
 
 /**
  * Fetch physical disk SMART metrics and cache them.
@@ -3691,6 +3695,7 @@ function renderRaidDetails(raid) {
       tr.appendChild(td);
       tbody.appendChild(tr);
     }
+    updateOverviewStorageSummary(raid, cachedStoragePoolsData);
     return;
   }
 
@@ -3892,26 +3897,764 @@ function renderRaidDetails(raid) {
     }
   });
 
-  // Overview summary card
+  // Overview summary card (preserves RAID precedence; uses ZFS/Btrfs pools when no mdadm RAID)
+  updateOverviewStorageSummary(raid, cachedStoragePoolsData);
+}
+
+/**
+ * Update the Overview Storage summary badge and description from mdadm RAID + ZFS/Btrfs pools.
+ */
+function updateOverviewStorageSummary(raid = cachedRaidData, poolsData = cachedStoragePoolsData) {
   const overviewRaidBadge = document.getElementById("overview-raid-status-badge");
+  const overviewRaidSummary = document.getElementById("overview-raid-summary");
+  const status = raid?.status || "unknown";
+  const isNoRaid = normalizeRaidState(status) === "none";
+  const poolCount = Number(poolsData?.pool_count || 0);
+
+  if (isNoRaid && poolsData && poolCount > 0) {
+    const overallStatus = poolsData.overall_status || "clean";
+    if (overviewRaidBadge) {
+      applyStatusBadge(overviewRaidBadge, null, overallStatus);
+    }
+    if (overviewRaidSummary) {
+      const pools = Array.isArray(poolsData.pools) ? poolsData.pools : [];
+      const types = [...new Set(pools.map((p) => String(p?.type || "").toUpperCase()).filter(Boolean))];
+      const typeLabel = types.length > 0 ? types.join("/") : "ZFS/Btrfs";
+      const poolWord = poolCount === 1 ? "pool" : "pools";
+      const scrubbingCount = Number(poolsData.scrubbing_count || 0);
+      const degradedCount = Number(poolsData.degraded_count || 0);
+      const healthyCount = Number(poolsData.healthy_count ?? poolCount);
+      const healthDetail =
+        scrubbingCount > 0
+          ? `${scrubbingCount} scrubbing`
+          : degradedCount > 0
+            ? `${degradedCount} degraded`
+            : `${healthyCount} healthy`;
+      setTextIfChanged(overviewRaidSummary, `${typeLabel} • ${poolCount} ${poolWord} • ${healthDetail}`);
+    }
+    return;
+  }
+
   if (overviewRaidBadge) {
     applyStatusBadge(overviewRaidBadge, null, status);
   }
-  const overviewRaidSummary = document.getElementById("overview-raid-summary");
   if (overviewRaidSummary) {
     if (isNoRaid) {
       setTextIfChanged(overviewRaidSummary, "No RAID array configured or detected");
-    } else if (syncInfo && ["resyncing", "recovering"].includes(status)) {
-      const level = (raid.raid_level || "RAID").toUpperCase();
-      const speedText = syncInfo.speed ? ` • ${syncInfo.speed}` : "";
-      const etaText = syncInfo.eta ? ` (ETA: ${syncInfo.eta})` : "";
-      setTextIfChanged(overviewRaidSummary, `${level} • ${syncInfo.action} ${syncInfo.percent.toFixed(1)}%${speedText}${etaText}`);
     } else {
-      const level = (raid.raid_level || "RAID").toUpperCase();
-      const size = raid.array_size || "--";
-      const act = raid.active_devices ?? 0;
-      const tot = raid.working_devices ?? act;
-      setTextIfChanged(overviewRaidSummary, `${level} • ${size} • ${act}/${tot} disks active`);
+      const syncInfo = getRaidSyncInfo(raid);
+      if (syncInfo && ["resyncing", "recovering"].includes(status)) {
+        const level = (raid.raid_level || "RAID").toUpperCase();
+        const speedText = syncInfo.speed ? ` • ${syncInfo.speed}` : "";
+        const etaText = syncInfo.eta ? ` (ETA: ${syncInfo.eta})` : "";
+        setTextIfChanged(
+          overviewRaidSummary,
+          `${level} • ${syncInfo.action} ${syncInfo.percent.toFixed(1)}%${speedText}${etaText}`
+        );
+      } else {
+        const level = (raid.raid_level || "RAID").toUpperCase();
+        const size = raid.array_size || "--";
+        const act = raid.active_devices ?? 0;
+        const tot = raid.working_devices ?? act;
+        setTextIfChanged(overviewRaidSummary, `${level} • ${size} • ${act}/${tot} disks active`);
+      }
+    }
+  }
+}
+
+/**
+ * Render ZFS & Btrfs Storage Pools card (#storage-pools-card).
+ */
+function renderStoragePools(data) {
+  if (!data || typeof data !== "object") return;
+  cachedStoragePoolsData = data;
+
+  const pools = Array.isArray(data.pools) ? data.pools : [];
+  const poolCount = Number.isFinite(Number(data.pool_count)) ? Number(data.pool_count) : pools.length;
+  const overallStatus = String(data.overall_status || (poolCount > 0 ? "clean" : "none")).toLowerCase();
+
+  const countBadge = document.getElementById("storage-pools-count-badge");
+  if (countBadge) {
+    setTextIfChanged(countBadge, `${poolCount} ${poolCount === 1 ? "pool" : "pools"}`);
+  }
+
+  const statusBadge = document.getElementById("storage-pools-status-badge");
+  if (statusBadge) {
+    if (overallStatus === "none") {
+      setBadgeIfChanged(statusBadge, null, "status-badge status-none", "NONE");
+      if (statusBadge.getAttribute && statusBadge.getAttribute("data-state") !== "none") {
+        statusBadge.setAttribute("data-state", "none");
+      }
+    } else {
+      applyStatusBadge(statusBadge, null, overallStatus);
+    }
+  }
+
+  const zfsBadge = document.getElementById("zfs-tool-badge");
+  if (zfsBadge) {
+    const zfsInstalled = Boolean(data.zfs_installed);
+    setTextIfChanged(zfsBadge, zfsInstalled ? "ZFS CLI: Available" : "ZFS CLI: Not Installed");
+    zfsBadge.classList?.toggle("tool-available", zfsInstalled);
+    zfsBadge.classList?.toggle("tool-missing", !zfsInstalled);
+  }
+
+  const btrfsBadge = document.getElementById("btrfs-tool-badge");
+  if (btrfsBadge) {
+    const btrfsInstalled = Boolean(data.btrfs_installed);
+    setTextIfChanged(btrfsBadge, btrfsInstalled ? "Btrfs CLI: Available" : "Btrfs CLI: Not Installed");
+    btrfsBadge.classList?.toggle("tool-available", btrfsInstalled);
+    btrfsBadge.classList?.toggle("tool-missing", !btrfsInstalled);
+  }
+
+  const emptyEl = document.getElementById("storage-pools-empty-state");
+  const listEl = document.getElementById("storage-pools-list");
+
+  if (listEl && !listEl._vigilClickBound && typeof listEl.addEventListener === "function") {
+    listEl._vigilClickBound = true;
+    listEl.addEventListener("click", (e) => {
+      const subtabBtn = e.target?.closest?.("[data-pool-subtab]");
+      if (subtabBtn) {
+        const poolKey = subtabBtn.getAttribute("data-pool-key");
+        const tabName = subtabBtn.getAttribute("data-pool-subtab");
+        if (poolKey && tabName) {
+          storagePoolActiveSubtabs.set(poolKey, tabName);
+          if (cachedStoragePoolsData) {
+            renderStoragePools(cachedStoragePoolsData);
+          }
+        }
+        return;
+      }
+
+      const scrubBtn = e.target?.closest?.("[data-pool-scrub-action]");
+      if (scrubBtn) {
+        const pType = scrubBtn.getAttribute("data-pool-type") || "";
+        const pName = scrubBtn.getAttribute("data-pool-name") || "";
+        const action = scrubBtn.getAttribute("data-pool-scrub-action") || "start";
+        if (pType && pName) {
+          handleStoragePoolScrub(pType, pName, action, scrubBtn);
+        }
+        return;
+      }
+
+      const openSnapBtn = e.target?.closest?.("[data-pool-open-snapshot]");
+      if (openSnapBtn) {
+        const pType = openSnapBtn.getAttribute("data-pool-type") || "";
+        const pName = openSnapBtn.getAttribute("data-pool-name") || "";
+        const dataset = openSnapBtn.getAttribute("data-pool-dataset") || "";
+        if (pType && pName) {
+          openStorageSnapshotModal(pType, pName, dataset);
+        }
+        return;
+      }
+
+      const deleteSnapBtn = e.target?.closest?.("[data-pool-delete-snapshot]");
+      if (deleteSnapBtn) {
+        const pType = deleteSnapBtn.getAttribute("data-pool-type") || "";
+        const pName = deleteSnapBtn.getAttribute("data-pool-name") || "";
+        const snapId = deleteSnapBtn.getAttribute("data-snapshot-id") || "";
+        if (pType && pName && snapId) {
+          handleDeleteStorageSnapshot(pType, pName, snapId, deleteSnapBtn);
+        }
+      }
+    });
+  }
+
+  if (poolCount === 0 || pools.length === 0) {
+    emptyEl?.classList?.remove("hidden");
+    listEl?.classList?.add("hidden");
+    if (listEl) listEl.innerHTML = "";
+    updateOverviewStorageSummary(cachedRaidData, data);
+    return;
+  }
+
+  emptyEl?.classList?.add("hidden");
+  listEl?.classList?.remove("hidden");
+
+  if (listEl) {
+    listEl.innerHTML = pools
+      .map((pool) => {
+        const pType = String(pool?.type || "zfs").toLowerCase() === "btrfs" ? "btrfs" : "zfs";
+        const pName = String(pool?.name || "pool");
+        const poolKey = `${pType}:${pName}`;
+        const activeSubtab = storagePoolActiveSubtabs.get(poolKey) || "devices";
+        const normStatus = normalizeRaidState(pool?.status || "unknown");
+        const rawStateLabel = String(pool?.raw_state || normStatus).toUpperCase();
+        const topology = String(pool?.topology || "unknown");
+        const capPct = Math.max(0, Math.min(100, Number(pool?.capacity_percent) || 0));
+        const capBarClass = capPct >= 90 ? "danger" : capPct >= 75 ? "warn" : "";
+
+        const readErr = Number(pool?.read_errors || 0);
+        const writeErr = Number(pool?.write_errors || 0);
+        const cksumErr = Number(pool?.cksum_errors || 0);
+        const totalErr = readErr + writeErr + cksumErr;
+
+        const fragStr =
+          pool?.frag_percent !== null && pool?.frag_percent !== undefined
+            ? `${Number(pool.frag_percent).toFixed(1)}%`
+            : "--";
+        const dedupStr = pool?.dedup_ratio ? escapeHtml(String(pool.dedup_ratio)) : "--";
+        const mountStr = pool?.mountpoint ? escapeHtml(String(pool.mountpoint)) : "--";
+
+        const scrub = pool?.scrub && typeof pool.scrub === "object" ? pool.scrub : null;
+        const scrubState = String(scrub?.state || "idle").toLowerCase();
+        const canStopScrub = Boolean(scrub?.can_stop);
+        const canStartScrub = scrub ? scrub.can_start !== false : true;
+        const scrubBtnHtml = canStopScrub
+          ? `<button type="button" class="btn-secondary btn-sm" data-pool-scrub-action="stop" data-pool-type="${escapeHtml(pType)}" data-pool-name="${escapeHtml(pName)}">Stop Scrub</button>`
+          : canStartScrub
+            ? `<button type="button" class="btn-secondary btn-sm" data-pool-scrub-action="start" data-pool-type="${escapeHtml(pType)}" data-pool-name="${escapeHtml(pName)}">Scrub</button>`
+            : "";
+
+        let scrubBannerHtml = "";
+        if (scrub && (scrubState !== "idle" || (scrub.summary && String(scrub.summary).trim().length > 0 && scrubState !== "idle"))) {
+          const isRunning = scrubState === "running";
+          const scrubPct =
+            scrub.percent !== null && scrub.percent !== undefined
+              ? Math.max(0, Math.min(100, Number(scrub.percent) || 0))
+              : null;
+          const scrubActionLabel = String(scrub.action || "scrub").toUpperCase();
+          const scrubSummary = scrub.summary ? escapeHtml(String(scrub.summary)) : escapeHtml(`Scrub ${scrubState}`);
+          scrubBannerHtml = `
+            <div class="pool-scrub-banner ${isRunning ? "scrub-running" : ""}">
+              <div class="pool-scrub-banner-header">
+                <strong>${escapeHtml(scrubActionLabel)} (${escapeHtml(scrubState.toUpperCase())})${scrubPct !== null ? ` • ${scrubPct.toFixed(1)}%` : ""}</strong>
+                <span class="pool-scrub-summary">${scrubSummary}</span>
+              </div>
+              ${
+                scrubPct !== null
+                  ? `<div class="progress-track"><div class="progress-fill" style="width: ${scrubPct.toFixed(1)}%"></div></div>`
+                  : ""
+              }
+            </div>
+          `;
+        }
+
+        const devices = Array.isArray(pool?.devices) ? pool.devices : [];
+        const datasets = Array.isArray(pool?.datasets) ? pool.datasets : [];
+        const snapshots = Array.isArray(pool?.snapshots) ? pool.snapshots : [];
+
+        const devicesRowsHtml =
+          devices.length > 0
+            ? devices
+                .map((dev) => {
+                  const depth = Math.max(0, Math.min(6, Number(dev?.depth) || 0));
+                  const devState = String(dev?.state || "unknown");
+                  const devStateNorm = devState.toLowerCase();
+                  const devBadgeClass =
+                    devStateNorm.includes("fault") || devStateNorm.includes("fail") || devStateNorm.includes("unavail") || devStateNorm.includes("removed")
+                      ? "status-failed"
+                      : devStateNorm.includes("degrad") || devStateNorm.includes("offline")
+                        ? "status-degraded"
+                        : "status-clean";
+                  const rErr = Number(dev?.read_errors || 0);
+                  const wErr = Number(dev?.write_errors || 0);
+                  const cErr = Number(dev?.cksum_errors || 0);
+                  const errSum = rErr + wErr + cErr;
+                  const indentStyle = depth > 0 ? `padding-left: ${depth * 18}px;` : "";
+                  const nameContent =
+                    depth > 0
+                      ? `<span class="pool-vdev-indent mono-text" style="${indentStyle}">${escapeHtml(String(dev?.name || "--"))}</span>`
+                      : `<span class="mono-text">${escapeHtml(String(dev?.name || "--"))}</span>`;
+                  return `
+                    <tr>
+                      <td>${nameContent}</td>
+                      <td>${escapeHtml(String(dev?.role || "--"))}</td>
+                      <td><span class="status-badge ${devBadgeClass}">${escapeHtml(devState.toUpperCase())}</span></td>
+                      <td class="mono-text ${errSum > 0 ? "has-errors" : ""}">${rErr} / ${wErr} / ${cErr}</td>
+                    </tr>
+                  `;
+                })
+                .join("")
+            : `<tr><td colspan="4" class="empty-state">No vdevs or member devices reported</td></tr>`;
+
+        const datasetsRowsHtml =
+          datasets.length > 0
+            ? datasets
+                .map((ds) => {
+                  const dsName = String(ds?.name || "");
+                  return `
+                    <tr>
+                      <td class="mono-text">${escapeHtml(dsName || "--")}</td>
+                      <td>${escapeHtml(String(ds?.kind || "--"))}</td>
+                      <td>${escapeHtml(formatBytes(ds?.used_bytes))}</td>
+                      <td>${escapeHtml(formatBytes(ds?.avail_bytes))}</td>
+                      <td class="mono-text">${escapeHtml(String(ds?.mountpoint || "--"))}</td>
+                      <td>${escapeHtml(String(ds?.compression || "--"))}</td>
+                      <td>
+                        <button type="button" class="btn-secondary btn-sm" data-pool-open-snapshot="1" data-pool-type="${escapeHtml(pType)}" data-pool-name="${escapeHtml(pName)}" data-pool-dataset="${escapeHtml(dsName)}">+ Snapshot</button>
+                      </td>
+                    </tr>
+                  `;
+                })
+                .join("")
+            : `<tr><td colspan="7" class="empty-state">No datasets or subvolumes reported</td></tr>`;
+
+        const snapshotsRowsHtml =
+          snapshots.length > 0
+            ? snapshots
+                .map((snap) => {
+                  const snapId = String(snap?.id || snap?.name || "");
+                  const snapDisplay = String(snap?.snapshot_name || snap?.name || snapId || "--");
+                  const createdStr = snap?.created_formatted || (snap?.created_at ? formatDateTime(snap.created_at) : "--");
+                  return `
+                    <tr>
+                      <td class="mono-text">${escapeHtml(snapDisplay)}</td>
+                      <td class="mono-text">${escapeHtml(String(snap?.dataset || "--"))}</td>
+                      <td>${escapeHtml(formatBytes(snap?.used_bytes))} / ${escapeHtml(formatBytes(snap?.refer_bytes))}</td>
+                      <td>${escapeHtml(String(createdStr || "--"))}</td>
+                      <td>${snap?.read_only ? "RO" : "RW"}</td>
+                      <td>
+                        <button type="button" class="btn-danger-outline btn-sm" data-pool-delete-snapshot="1" data-pool-type="${escapeHtml(pType)}" data-pool-name="${escapeHtml(pName)}" data-snapshot-id="${escapeHtml(snapId)}">Delete</button>
+                      </td>
+                    </tr>
+                  `;
+                })
+                .join("")
+            : `<tr><td colspan="6" class="empty-state">No snapshots present on this pool</td></tr>`;
+
+        const subtabContentHtml =
+          activeSubtab === "datasets"
+            ? `
+              <div class="table-container">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Name</th>
+                      <th>Kind</th>
+                      <th>Used</th>
+                      <th>Available</th>
+                      <th>Mountpoint</th>
+                      <th>Compression</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>${datasetsRowsHtml}</tbody>
+                </table>
+              </div>
+            `
+            : activeSubtab === "snapshots"
+              ? `
+                <div class="table-container">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Snapshot</th>
+                        <th>Dataset / Source</th>
+                        <th>Used / Refer</th>
+                        <th>Created</th>
+                        <th>Mode</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>${snapshotsRowsHtml}</tbody>
+                  </table>
+                </div>
+              `
+              : `
+                <div class="table-container">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Vdev / Device</th>
+                        <th>Role</th>
+                        <th>State</th>
+                        <th>Errors (R / W / C)</th>
+                      </tr>
+                    </thead>
+                    <tbody>${devicesRowsHtml}</tbody>
+                  </table>
+                </div>
+              `;
+
+        return `
+          <div class="storage-pool-item" data-pool-key="${escapeHtml(poolKey)}">
+            <div class="storage-pool-item-header">
+              <div class="storage-pool-identity">
+                <span class="pool-type-badge pool-type-${pType}">${pType.toUpperCase()}</span>
+                <strong class="pool-name">${escapeHtml(pName)}</strong>
+                <span class="pill-counter">${escapeHtml(topology)}</span>
+                <span class="status-badge status-${normStatus}">${escapeHtml(rawStateLabel)}</span>
+              </div>
+              <div class="storage-pool-actions">
+                ${scrubBtnHtml}
+                <button type="button" class="btn-primary btn-sm" data-pool-open-snapshot="1" data-pool-type="${escapeHtml(pType)}" data-pool-name="${escapeHtml(pName)}">+ Snapshot</button>
+              </div>
+            </div>
+
+            <div class="storage-pool-capacity-row">
+              <div class="storage-pool-capacity-header">
+                <span>Capacity: <strong>${capPct.toFixed(1)}%</strong></span>
+                <span class="mono-text">${escapeHtml(formatBytes(pool?.used_bytes))} / ${escapeHtml(formatBytes(pool?.size_bytes))} (${escapeHtml(formatBytes(pool?.free_bytes))} free)</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill ${capBarClass}" style="width: ${capPct.toFixed(1)}%"></div>
+              </div>
+            </div>
+
+            <div class="storage-pool-metrics-grid">
+              <div class="storage-pool-metric-box">
+                <span class="storage-pool-metric-label">Used / Total</span>
+                <span class="storage-pool-metric-value">${escapeHtml(formatBytes(pool?.used_bytes))} / ${escapeHtml(formatBytes(pool?.size_bytes))}</span>
+              </div>
+              <div class="storage-pool-metric-box">
+                <span class="storage-pool-metric-label">Frag / Dedup</span>
+                <span class="storage-pool-metric-value">${escapeHtml(fragStr)} / ${dedupStr}</span>
+              </div>
+              <div class="storage-pool-metric-box">
+                <span class="storage-pool-metric-label">Pool Errors (R/W/C)</span>
+                <span class="storage-pool-metric-value mono-text ${totalErr > 0 ? "has-errors" : ""}">${readErr} / ${writeErr} / ${cksumErr}</span>
+              </div>
+              <div class="storage-pool-metric-box">
+                <span class="storage-pool-metric-label">Mountpoint</span>
+                <span class="storage-pool-metric-value mono-text">${mountStr}</span>
+              </div>
+            </div>
+
+            ${scrubBannerHtml}
+
+            <div class="pool-subtabs" role="tablist" aria-label="Storage Pool Details">
+              <button type="button" class="pool-subtab-btn ${activeSubtab === "devices" ? "active" : ""}" data-pool-subtab="devices" data-pool-key="${escapeHtml(poolKey)}">Vdevs &amp; Devices (${devices.length})</button>
+              <button type="button" class="pool-subtab-btn ${activeSubtab === "datasets" ? "active" : ""}" data-pool-subtab="datasets" data-pool-key="${escapeHtml(poolKey)}">${pType === "btrfs" ? "Subvolumes" : "Datasets"} (${datasets.length})</button>
+              <button type="button" class="pool-subtab-btn ${activeSubtab === "snapshots" ? "active" : ""}" data-pool-subtab="snapshots" data-pool-key="${escapeHtml(poolKey)}">Snapshots (${snapshots.length})</button>
+            </div>
+
+            <div class="pool-subtab-panel">
+              ${subtabContentHtml}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  updateOverviewStorageSummary(cachedRaidData, data);
+}
+
+/**
+ * Fetch ZFS & Btrfs storage pools overview via GET /api/storage/pools.
+ */
+async function fetchStoragePools(force = false) {
+  const seq = ++storagePoolsRequestSeq;
+  const refreshBtn = document.getElementById("btn-refresh-storage-pools");
+  if (refreshBtn) refreshBtn.classList?.add("loading");
+
+  try {
+    const resp = await apiFetch("/api/storage/pools?force=" + (force ? "true" : "false"), {
+      cache: "no-store",
+    });
+    if (seq !== storagePoolsRequestSeq) return null;
+    if (!resp.ok) {
+      if (force && typeof showToast === "function") {
+        const errData = await resp.json().catch(() => ({}));
+        showToast({
+          title: "Storage Pools Error",
+          message: errData.detail || `Failed to load storage pools (HTTP ${resp.status})`,
+          type: "danger",
+        });
+      }
+      return null;
+    }
+    const data = await resp.json();
+    if (seq !== storagePoolsRequestSeq) return null;
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("storagePools", data);
+    }
+    renderStoragePools(data);
+    return data;
+  } catch (err) {
+    console.debug("Failed to fetch storage pools:", err);
+    return null;
+  } finally {
+    if (seq === storagePoolsRequestSeq && refreshBtn) {
+      refreshBtn.classList?.remove("loading");
+    }
+  }
+}
+
+/**
+ * Start or stop a ZFS/Btrfs pool scrub via POST /api/storage/pools/scrub.
+ */
+async function handleStoragePoolScrub(poolType, poolName, action, btnEl = null) {
+  const origText = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = action === "stop" ? "Stopping..." : "Starting...";
+  }
+
+  try {
+    const resp = await apiFetch("/api/storage/pools/scrub", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pool_type: poolType,
+        pool_name: poolName,
+        action: action,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (
+      typeof handlePrivilegeRequiredResponse === "function" &&
+      handlePrivilegeRequiredResponse(resp, data, () => handleStoragePoolScrub(poolType, poolName, action, btnEl))
+    ) {
+      return;
+    }
+    if (resp.status === 403 && resp._privilegePromptHandled) {
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(data.detail || data.message || `Scrub request failed (HTTP ${resp.status})`);
+    }
+
+    if (typeof showToast === "function") {
+      showToast({
+        title: action === "stop" ? "Scrub Stopped" : "Scrub Started",
+        message: data.message || `${poolType.toUpperCase()} pool '${poolName}' scrub ${action} executed.`,
+        type: "success",
+      });
+    }
+    await fetchStoragePools(true);
+  } catch (err) {
+    console.error("handleStoragePoolScrub error:", err);
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Pool Scrub Failed",
+        message: err instanceof Error ? err.message : String(err),
+        type: "danger",
+      });
+    }
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = origText;
+    }
+  }
+}
+
+/**
+ * Open the Create Storage Snapshot modal (#storage-snapshot-modal).
+ */
+function openStorageSnapshotModal(poolType, poolName, preselectedDataset = "") {
+  const modal = document.getElementById("storage-snapshot-modal");
+  if (!modal) return;
+
+  const pType = String(poolType || "zfs").toLowerCase() === "btrfs" ? "btrfs" : "zfs";
+  const pName = String(poolName || "");
+
+  const titleEl = document.getElementById("storage-snapshot-modal-title");
+  const typeInput = document.getElementById("snapshot-pool-type-input");
+  const nameInput = document.getElementById("snapshot-pool-name-input");
+  const displayEl = document.getElementById("snapshot-pool-display");
+  const datasetSelect = document.getElementById("snapshot-dataset-select");
+  const snapNameInput = document.getElementById("snapshot-name-input");
+  const roGroup = document.getElementById("snapshot-readonly-group");
+  const roCheckbox = document.getElementById("snapshot-readonly-checkbox");
+  const feedbackEl = document.getElementById("storage-snapshot-feedback");
+
+  if (titleEl) {
+    titleEl.textContent = `Create ${pType.toUpperCase()} Snapshot`;
+  }
+  if (typeInput) typeInput.value = pType;
+  if (nameInput) nameInput.value = pName;
+  if (displayEl) displayEl.textContent = `${pName} (${pType.toUpperCase()})`;
+  if (snapNameInput) snapNameInput.value = "";
+  if (feedbackEl) {
+    feedbackEl.textContent = "";
+    feedbackEl.classList?.add("hidden");
+  }
+  if (roGroup) {
+    roGroup.classList?.toggle("hidden", pType !== "btrfs");
+  }
+  if (roCheckbox) {
+    roCheckbox.checked = true;
+  }
+
+  if (datasetSelect) {
+    datasetSelect.innerHTML = "";
+    const pools = Array.isArray(cachedStoragePoolsData?.pools) ? cachedStoragePoolsData.pools : [];
+    const pool = pools.find(
+      (p) => String(p?.type || "").toLowerCase() === pType && String(p?.name || "") === pName
+    );
+    const datasets = Array.isArray(pool?.datasets) ? pool.datasets : [];
+
+    if (datasets.length > 0) {
+      datasets.forEach((ds) => {
+        const dsName = String(ds?.name || "");
+        if (!dsName) return;
+        const opt = document.createElement("option");
+        opt.value = dsName;
+        opt.textContent = ds?.mountpoint ? `${dsName} (${ds.mountpoint})` : dsName;
+        datasetSelect.appendChild(opt);
+      });
+    } else {
+      const opt = document.createElement("option");
+      opt.value = pType === "zfs" ? pName : "";
+      opt.textContent = pType === "zfs" ? pName : `${pName} (Pool Root)`;
+      datasetSelect.appendChild(opt);
+    }
+
+    if (preselectedDataset) {
+      const hasMatch = Array.from(datasetSelect.options || []).some((o) => o.value === preselectedDataset);
+      if (!hasMatch) {
+        const opt = document.createElement("option");
+        opt.value = preselectedDataset;
+        opt.textContent = preselectedDataset;
+        datasetSelect.appendChild(opt);
+      }
+      datasetSelect.value = preselectedDataset;
+    }
+  }
+
+  modal.classList?.remove("hidden");
+  if (snapNameInput && typeof snapNameInput.focus === "function") {
+    window.setTimeout(() => snapNameInput.focus(), 30);
+  }
+}
+
+/**
+ * Close the Create Storage Snapshot modal (#storage-snapshot-modal).
+ */
+function closeStorageSnapshotModal() {
+  const modal = document.getElementById("storage-snapshot-modal");
+  if (modal) modal.classList?.add("hidden");
+}
+
+/**
+ * Submit Create Storage Snapshot form via POST /api/storage/pools/snapshots.
+ */
+async function handleCreateStorageSnapshotSubmit(e) {
+  if (e) e.preventDefault();
+
+  const typeInput = document.getElementById("snapshot-pool-type-input");
+  const nameInput = document.getElementById("snapshot-pool-name-input");
+  const datasetSelect = document.getElementById("snapshot-dataset-select");
+  const snapNameInput = document.getElementById("snapshot-name-input");
+  const roCheckbox = document.getElementById("snapshot-readonly-checkbox");
+  const feedbackEl = document.getElementById("storage-snapshot-feedback");
+  const submitBtn = document.getElementById("btn-submit-storage-snapshot");
+
+  const pool_type = (typeInput?.value || "zfs").trim().toLowerCase();
+  const pool_name = (nameInput?.value || "").trim();
+  const dataset = (datasetSelect?.value || "").trim();
+  const snapshot_name = (snapNameInput?.value || "").trim();
+  const read_only = pool_type === "btrfs" ? Boolean(roCheckbox?.checked ?? true) : true;
+
+  if (feedbackEl) {
+    feedbackEl.textContent = "";
+    feedbackEl.classList?.add("hidden");
+  }
+
+  const origText = submitBtn ? submitBtn.textContent : "Create Snapshot";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Creating...";
+  }
+
+  try {
+    const resp = await apiFetch("/api/storage/pools/snapshots", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pool_type,
+        pool_name,
+        dataset,
+        snapshot_name,
+        read_only,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (
+      typeof handlePrivilegeRequiredResponse === "function" &&
+      handlePrivilegeRequiredResponse(resp, data, () => handleCreateStorageSnapshotSubmit(e))
+    ) {
+      return;
+    }
+    if (resp.status === 403 && resp._privilegePromptHandled) {
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(data.detail || data.message || `Failed to create snapshot (HTTP ${resp.status})`);
+    }
+
+    closeStorageSnapshotModal();
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Snapshot Created",
+        message: data.message || `Created snapshot '${data.snapshot_id || snapshot_name}' on ${pool_name}.`,
+        type: "success",
+      });
+    }
+    await fetchStoragePools(true);
+  } catch (err) {
+    console.error("handleCreateStorageSnapshotSubmit error:", err);
+    if (feedbackEl) {
+      feedbackEl.textContent = err instanceof Error ? err.message : String(err);
+      feedbackEl.classList?.remove("hidden");
+    }
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
+    }
+  }
+}
+
+/**
+ * Delete a storage pool snapshot via DELETE /api/storage/pools/snapshots.
+ */
+async function handleDeleteStorageSnapshot(poolType, poolName, snapshotId, btnEl = null) {
+  if (!window.confirm(`Delete snapshot "${snapshotId}" from ${poolType.toUpperCase()} pool "${poolName}"?`)) {
+    return;
+  }
+
+  const origText = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Deleting...";
+  }
+
+  try {
+    const query =
+      `pool_type=${encodeURIComponent(poolType)}` +
+      `&pool_name=${encodeURIComponent(poolName)}` +
+      `&snapshot_id=${encodeURIComponent(snapshotId)}`;
+    const resp = await apiFetch("/api/storage/pools/snapshots?" + query, {
+      method: "DELETE",
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (
+      typeof handlePrivilegeRequiredResponse === "function" &&
+      handlePrivilegeRequiredResponse(resp, data, () => handleDeleteStorageSnapshot(poolType, poolName, snapshotId, btnEl))
+    ) {
+      return;
+    }
+    if (resp.status === 403 && resp._privilegePromptHandled) {
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(data.detail || data.message || `Failed to delete snapshot (HTTP ${resp.status})`);
+    }
+
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Snapshot Deleted",
+        message: data.message || `Deleted snapshot '${snapshotId}'.`,
+        type: "success",
+      });
+    }
+    await fetchStoragePools(true);
+  } catch (err) {
+    console.error("handleDeleteStorageSnapshot error:", err);
+    if (typeof showToast === "function") {
+      showToast({
+        title: "Snapshot Delete Failed",
+        message: err instanceof Error ? err.message : String(err),
+        type: "danger",
+      });
+    }
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = origText;
     }
   }
 }
@@ -5738,6 +6481,12 @@ function handleSSESnapshot(data) {
       );
     updateRaidAdaptiveBadge(isAdaptive);
   }
+  if (data.storage_pools) {
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("storagePools", data.storage_pools);
+    }
+    renderStoragePools(data.storage_pools);
+  }
   if (data.docker) {
     renderDockerStatus(data.docker);
     setModuleLastUpdated("docker");
@@ -5838,6 +6587,12 @@ function handleSSEModuleUpdate(data) {
     if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("raid", raidPayload);
     if (data.raid || mod === "raid") {
       renderRaidDetails(data.raid || data);
+    }
+    if (data.storage_pools) {
+      if (typeof VigilLiveStore !== "undefined") {
+        VigilLiveStore.dispatch("storagePools", data.storage_pools);
+      }
+      renderStoragePools(data.storage_pools);
     }
     setModuleLastUpdated("raid");
     const isAdaptive =
@@ -6492,6 +7247,9 @@ function requestModuleRefresh(moduleName) {
     if (currentViewTab === "containers") {
       refreshDockerSubtab(currentDockerSubtab);
     }
+  } else if (moduleName === "raid") {
+    fetchStoragePools(true);
+    refreshDashboard();
   } else {
     refreshDashboard();
   }
@@ -6854,6 +7612,7 @@ function handleWebSocketMessage(rawData) {
       VigilLiveStore.dispatch("snapshot", msg);
       if (msg.system) VigilLiveStore.dispatch("system", msg.system);
       if (msg.raid) VigilLiveStore.dispatch("raid", msg.raid);
+      if (msg.storage_pools) VigilLiveStore.dispatch("storagePools", msg.storage_pools);
       if (msg.docker) VigilLiveStore.dispatch("docker", msg.docker);
       if (msg.notifications || msg.history) VigilLiveStore.dispatch("notifications", msg.notifications || msg.history);
       if (msg.telemetry) VigilLiveStore.dispatch("telemetry", msg.telemetry);
@@ -6870,6 +7629,9 @@ function handleWebSocketMessage(rawData) {
           String(msg.raid.status || "").toLowerCase()
         );
       updateRaidAdaptiveBadge(isAdaptive);
+    }
+    if (msg.storage_pools) {
+      renderStoragePools(msg.storage_pools);
     }
     if (msg.system) {
       renderSystemMetrics(msg.system);
@@ -7376,6 +8138,10 @@ function onAuthenticatedSuccess(username, authData = null) {
   updateBackupsNavBadge();
   if (currentViewTab === "backups" || currentViewTab === "cron") {
     refreshBackupsAndCron();
+  } else if (currentViewTab === "raid") {
+    if (!cachedStoragePoolsData) {
+      fetchStoragePools(false);
+    }
   } else if (currentViewTab === "containers") {
     fetchDockerStatus();
     refreshDockerSubtab(currentDockerSubtab);
@@ -10570,11 +11336,19 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       renderRaidDetails(cachedRaid);
     }
 
+    const cachedPools = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("storagePools") : null) || cachedStoragePoolsData;
+    if (cachedPools && typeof renderStoragePools === "function") {
+      renderStoragePools(cachedPools);
+    }
+
     const cachedSys = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("system") : null;
     if (typeof renderStorageMounts === "function") {
       renderStorageMounts((typeof cachedStorageDisks !== "undefined" ? cachedStorageDisks : null) || cachedSys?.disks);
     }
     if (isAuthenticated) {
+      if (!(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("storagePools")) && typeof fetchStoragePools === "function") {
+        fetchStoragePools(false);
+      }
       if (!(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("raid")) && typeof fetchSmartDisks === "function") {
         fetchSmartDisks();
       }
@@ -10856,6 +11630,10 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     const cachedRaid = typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("raid") : null;
     if (cachedRaid && typeof renderRaidDetails === "function") {
       renderRaidDetails(cachedRaid);
+    }
+    const cachedPools = (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("storagePools") : null) || cachedStoragePoolsData;
+    if (cachedPools && typeof updateOverviewStorageSummary === "function") {
+      updateOverviewStorageSummary(cachedRaid, cachedPools);
     }
   }
 
@@ -23810,6 +24588,27 @@ function initDashboard() {
     ?.addEventListener("click", () => requestModuleRefresh("raid"));
 
   document
+    .getElementById("btn-refresh-storage-pools")
+    ?.addEventListener("click", () => fetchStoragePools(true));
+
+  document
+    .getElementById("btn-close-storage-snapshot-modal")
+    ?.addEventListener("click", closeStorageSnapshotModal);
+
+  document
+    .getElementById("btn-cancel-storage-snapshot-modal")
+    ?.addEventListener("click", closeStorageSnapshotModal);
+
+  document
+    .getElementById("storage-snapshot-form")
+    ?.addEventListener("submit", handleCreateStorageSnapshotSubmit);
+
+  const storageSnapshotModal = document.getElementById("storage-snapshot-modal");
+  storageSnapshotModal?.addEventListener("click", (e) => {
+    if (e.target === storageSnapshotModal) closeStorageSnapshotModal();
+  });
+
+  document
     .getElementById("refresh-notifications-btn")
     ?.addEventListener("click", () => requestModuleRefresh("notifications"));
 
@@ -24925,6 +25724,7 @@ function getModalCloseEntries() {
     { id: "container-logs-modal", close: () => typeof closeContainerLogs === "function" && closeContainerLogs() },
     { id: "service-logs-modal", close: () => typeof closeServiceLogsModal === "function" && closeServiceLogsModal() },
     { id: "smart-modal", close: () => typeof closeSmartModal === "function" && closeSmartModal() },
+    { id: "storage-snapshot-modal", close: () => typeof closeStorageSnapshotModal === "function" && closeStorageSnapshotModal() },
     { id: "firewall-modal", close: () => typeof closeFirewallModal === "function" && closeFirewallModal() },
     { id: "volume-details-modal", close: () => typeof closeVolumeDetails === "function" && closeVolumeDetails() },
     { id: "stack-editor-modal", close: () => typeof closeStackEditor === "function" && closeStackEditor() },
@@ -25116,4 +25916,11 @@ if (typeof window !== "undefined") {
   window.fetchProcesses = fetchProcesses;
   window.fetchInstalledPackages = fetchInstalledPackages;
   window.fetchAuditLogs = fetchAuditLogs;
+  window.fetchStoragePools = fetchStoragePools;
+  window.renderStoragePools = renderStoragePools;
+  window.handleStoragePoolScrub = handleStoragePoolScrub;
+  window.openStorageSnapshotModal = openStorageSnapshotModal;
+  window.closeStorageSnapshotModal = closeStorageSnapshotModal;
+  window.handleCreateStorageSnapshotSubmit = handleCreateStorageSnapshotSubmit;
+  window.handleDeleteStorageSnapshot = handleDeleteStorageSnapshot;
 }

@@ -17273,5 +17273,464 @@ class TestStep1SqliteCacheAndSubprocessTimeouts(unittest.TestCase):
             self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 10)
 
 
+class StoragePoolsBackendAndApiTests(unittest.TestCase):
+    """Tests for ZFS & Btrfs discovery, validation, sudo policy, alerting, API & SSE/WS."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_pools.sqlite3"
+        self.db_patcher = patch.object(main, "RAID_STATE_DB", self.db_path)
+        self.db_patcher.start()
+        main.init_db()
+        main.clear_storage_pools_cache()
+        main.create_user("pooladmin", "SecretPass123!")
+        self.session_token = main.create_session("pooladmin")
+        self.auth_cookies = {"session_token": self.session_token}
+
+    def tearDown(self):
+        main.clear_storage_pools_cache()
+        with main.privilege_manager._lock:
+            main.privilege_manager._sessions.clear()
+            main.privilege_manager._expired_sessions.clear()
+        self.db_patcher.stop()
+        self.temp_dir.cleanup()
+
+    def test_zfs_discovery_parsing_statuses_datasets_and_snapshots(self):
+        zpool_list_out = (
+            "tank\t4000000000000\t1200000000000\t2800000000000\t12%\t30%\t1.00x\tONLINE\t-\n"
+            "fast\t1000000000000\t500000000000\t500000000000\t5%\t50%\t1.00x\tDEGRADED\t/mnt/fast\n"
+        )
+        zpool_status_tank = (
+            "  pool: tank\n"
+            " state: ONLINE\n"
+            "  scan: scrub in progress since Sun Dec 14 01:00:00 2026\n"
+            "        1.20T / 4.00T scanned at 400M/s, 800G / 4.00T issued at 260M/s\n"
+            "        0B repaired, 20.00% done, 01:30:00 to go\n"
+            "config:\n\n"
+            "        NAME        STATE     READ WRITE CKSUM\n"
+            "        tank        ONLINE       0     0     0\n"
+            "          raidz1-0  ONLINE       0     0     0\n"
+            "            sda     ONLINE       0     0     0\n"
+            "            sdb     ONLINE       0     0     0\n"
+            "            sdc     ONLINE       0     0     0\n"
+            "        cache\n"
+            "          nvme0n1   ONLINE       0     0     0\n\n"
+            "errors: No known data errors\n"
+        )
+        zpool_status_fast = (
+            "  pool: fast\n"
+            " state: DEGRADED\n"
+            "  scan: scrub repaired 0B in 00:05:00 with 2 errors on Sun Dec 14 00:05:00 2026\n"
+            "config:\n\n"
+            "        NAME        STATE     READ WRITE CKSUM\n"
+            "        fast        DEGRADED     1     0     2\n"
+            "          mirror-0  DEGRADED     1     0     2\n"
+            "            nvme1n1 ONLINE       0     0     0\n"
+            "            nvme2n1 FAULTED      1     0     2\n\n"
+            "errors: 2 data errors\n"
+        )
+        zfs_ds_tank = (
+            "tank\t1200000000000\t2800000000000\t98304\t/tank\tlz4\tfilesystem\n"
+            "tank/vm0\t107374182400\t2800000000000\t53687091200\t-\toff\tvolume\n"
+        )
+        zfs_snap_tank = "tank/vm0@daily-1\t1048576\t53687091200\t1700000000\n"
+
+        def fake_run(cmd, **kwargs):
+            self.assertEqual(kwargs.get("shell"), False)
+            self.assertIsNotNone(kwargs.get("timeout"))
+            if cmd[:2] == ["zpool", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=zpool_list_out, stderr="")
+            if cmd[:3] == ["zpool", "status", "-p"]:
+                out = zpool_status_tank if cmd[3] == "tank" else zpool_status_fast
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            if cmd[:5] == ["zfs", "list", "-H", "-p", "-t"] and cmd[5] == "filesystem,volume":
+                out = zfs_ds_tank if cmd[-1] == "tank" else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            if cmd[:5] == ["zfs", "list", "-H", "-p", "-t"] and cmd[5] == "snapshot":
+                out = zfs_snap_tank if cmd[-1] == "tank" else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+        with (
+            patch("main.shutil.which", side_effect=lambda b: f"/sbin/{b}" if b in ("zpool", "zfs") else None),
+            patch("main.subprocess.run", side_effect=fake_run),
+            patch("main.psutil.disk_partitions", return_value=[]),
+        ):
+            overview = main.get_storage_pools_overview()
+
+        self.assertTrue(overview["zfs_installed"])
+        self.assertFalse(overview["btrfs_installed"])
+        self.assertEqual(overview["pool_count"], 2)
+        self.assertEqual(overview["degraded_count"], 1)
+        self.assertEqual(overview["scrubbing_count"], 1)
+        self.assertEqual(overview["overall_status"], "degraded")
+
+        tank = next(p for p in overview["pools"] if p["name"] == "tank")
+        self.assertEqual(tank["status"], "resyncing")
+        self.assertEqual(tank["topology"], "raidz1")
+        self.assertEqual(tank["scrub"]["state"], "running")
+        self.assertEqual(tank["scrub"]["action"], "scrub")
+        self.assertEqual(tank["scrub"]["percent"], 20.0)
+        self.assertFalse(tank["scrub"]["can_start"])
+        self.assertTrue(tank["scrub"]["can_stop"])
+        self.assertEqual(len(tank["datasets"]), 2)
+        self.assertEqual(tank["datasets"][1]["kind"], "volume")
+        self.assertEqual(len(tank["snapshots"]), 1)
+        self.assertEqual(tank["snapshots"][0]["id"], "tank/vm0@daily-1")
+        self.assertTrue(tank["snapshots"][0]["read_only"])
+
+        fast = next(p for p in overview["pools"] if p["name"] == "fast")
+        self.assertEqual(fast["status"], "degraded")
+        self.assertEqual(fast["topology"], "mirror")
+        self.assertEqual(fast["cksum_errors"], 2)
+
+    def test_btrfs_discovery_dedup_permission_denied_and_degraded_stats(self):
+        btrfs_root = Path(self.temp_dir.name) / "btrfs_pool"
+        btrfs_root.mkdir(parents=True, exist_ok=True)
+        sub_mount = btrfs_root / "home"
+        sub_mount.mkdir(parents=True, exist_ok=True)
+
+        Part = type("Part", (), {})
+        p1 = Part()
+        p1.device = "/dev/sda1"
+        p1.mountpoint = str(btrfs_root)
+        p1.fstype = "btrfs"
+        p2 = Part()
+        p2.device = "/dev/sda1"
+        p2.mountpoint = str(sub_mount)
+        p2.fstype = "btrfs"
+
+        show_out = (
+            "Label: 'data_btrfs'  uuid: 11112222-3333-4444-5555-666677778888\n"
+            "        Total devices 2 FS bytes used 10737418240\n"
+            "        devid    1 size 100000000000 used 10737418240 path /dev/sda1\n"
+            "        devid    2 size 100000000000 used 10737418240 path /dev/sdb1\n"
+        )
+        df_out = (
+            "Data, RAID1: total=20000000000, used=10000000000\n"
+            "Metadata, RAID1: total=2000000000, used=500000000\n"
+        )
+        stats_out = (
+            "[/dev/sda1].write_io_errs    0\n"
+            "[/dev/sda1].read_io_errs     0\n"
+            "[/dev/sda1].corruption_errs  3\n"
+        )
+        scrub_out = "UUID: 11112222-3333-4444-5555-666677778888\nno stats available\n"
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["btrfs", "filesystem", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=show_out, stderr="")
+            if cmd[:3] == ["btrfs", "filesystem", "df"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=df_out, stderr="")
+            if cmd[:3] == ["btrfs", "device", "stats"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=stats_out, stderr="")
+            if cmd[:3] == ["btrfs", "scrub", "status"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=scrub_out, stderr="")
+            if cmd[:3] == ["btrfs", "subvolume", "list"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ERROR: Operation not permitted")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        with (
+            patch("main.shutil.which", side_effect=lambda b: "/usr/bin/btrfs" if b == "btrfs" else None),
+            patch("main.subprocess.run", side_effect=fake_run),
+            patch("main.psutil.disk_partitions", return_value=[p2, p1]),
+        ):
+            overview = main.get_storage_pools_overview()
+
+        self.assertEqual(overview["pool_count"], 1)
+        pool = overview["pools"][0]
+        self.assertEqual(pool["type"], "btrfs")
+        self.assertEqual(pool["name"], "data_btrfs")
+        self.assertEqual(pool["mountpoint"], str(btrfs_root))
+        self.assertEqual(pool["topology"], "Data: RAID1 / Metadata: RAID1")
+        self.assertEqual(pool["cksum_errors"], 3)
+        self.assertEqual(pool["status"], "degraded")
+        self.assertTrue(pool["requires_elevation"])
+        self.assertEqual(pool["datasets"], [])
+        self.assertEqual(pool["snapshots"], [])
+
+    def test_storage_pool_validation_and_privileged_operations(self):
+        # ZFS validation guards
+        with self.assertRaises(ValueError):
+            main.execute_storage_pool_scrub("zfs", "../badpool", "start")
+        with self.assertRaises(ValueError):
+            main.create_storage_pool_snapshot("zfs", "tank", dataset="tank/../etc", snapshot_name="s1")
+        with self.assertRaises(ValueError):
+            main.create_storage_pool_snapshot("zfs", "tank", dataset="tank//ds", snapshot_name="s1")
+        with self.assertRaises(ValueError):
+            main.create_storage_pool_snapshot("zfs", "tank", dataset="tank/ds@bad", snapshot_name="s1")
+        with self.assertRaises(ValueError):
+            main.delete_storage_pool_snapshot("zfs", "tank", "tank/ds")  # no @
+        with self.assertRaises(ValueError):
+            main.delete_storage_pool_snapshot("zfs", "tank", "tank/ds@s1 -r")  # -r forbidden
+
+        # ZFS scrub + snapshot create/delete via privilege_manager.run_privileged
+        with (
+            patch("main.shutil.which", side_effect=lambda b: f"/sbin/{b}" if b in ("zpool", "zfs") else None),
+            patch.object(
+                main.privilege_manager,
+                "run_privileged",
+                return_value=subprocess.CompletedProcess(["cmd"], 0, stdout="ok", stderr=""),
+            ) as mock_priv,
+        ):
+            res_scrub = main.execute_storage_pool_scrub("zfs", "tank", "start", session_key="s1")
+            self.assertEqual(res_scrub["status"], "ok")
+            self.assertEqual(mock_priv.call_args.args[0], ["zpool", "scrub", "tank"])
+            self.assertEqual(mock_priv.call_args.kwargs["timeout"], 30)
+            self.assertEqual(mock_priv.call_args.kwargs["action"], "storage.pool.scrub")
+
+            res_snap = main.create_storage_pool_snapshot(
+                "zfs", "tank", dataset="tank/data", snapshot_name="snap01", session_key="s1"
+            )
+            self.assertEqual(res_snap["snapshot_id"], "tank/data@snap01")
+            self.assertEqual(mock_priv.call_args.args[0], ["zfs", "snapshot", "tank/data@snap01"])
+            self.assertEqual(mock_priv.call_args.kwargs["action"], "storage.snapshot.create")
+
+            res_del = main.delete_storage_pool_snapshot("zfs", "tank", "tank/data@snap01", session_key="s1")
+            self.assertEqual(res_del["snapshot_id"], "tank/data@snap01")
+            self.assertEqual(mock_priv.call_args.args[0], ["zfs", "destroy", "tank/data@snap01"])
+            self.assertEqual(mock_priv.call_args.kwargs["action"], "storage.snapshot.delete")
+
+        # Btrfs path containment guard
+        btrfs_root = Path(self.temp_dir.name) / "btrfs_mount"
+        btrfs_root.mkdir(parents=True, exist_ok=True)
+        fake_btrfs_overview = {
+            "pools": [
+                {
+                    "type": "btrfs",
+                    "name": "bpool",
+                    "label": "bpool",
+                    "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "mountpoint": str(btrfs_root),
+                }
+            ]
+        }
+        with (
+            patch.object(main, "get_storage_pools_overview", return_value=fake_btrfs_overview),
+            patch("main.shutil.which", side_effect=lambda b: "/usr/bin/btrfs" if b == "btrfs" else None),
+        ):
+            with self.assertRaises(ValueError):
+                main.delete_storage_pool_snapshot("btrfs", "bpool", "../outside")
+            with self.assertRaises(ValueError):
+                main.delete_storage_pool_snapshot("btrfs", "bpool", "/")
+            with patch.object(
+                main.privilege_manager,
+                "run_privileged",
+                return_value=subprocess.CompletedProcess(["cmd"], 0, stdout="", stderr=""),
+            ) as mock_bpriv:
+                snap_res = main.create_storage_pool_snapshot(
+                    "btrfs", "bpool", snapshot_name="b1", read_only=True, session_key="s1"
+                )
+                self.assertEqual(snap_res["snapshot_id"], ".snapshots/b1")
+                self.assertEqual(
+                    mock_bpriv.call_args.args[0],
+                    ["btrfs", "subvolume", "snapshot", "-r", str(btrfs_root.resolve()), str((btrfs_root / ".snapshots" / "b1").resolve())],
+                )
+
+    def test_degraded_pool_alerting_cooldown_and_forensic_snapshot(self):
+        main.update_notification_center_config(
+            {
+                "thresholds": {
+                    "enabled": True,
+                    "ram_percent": 0,
+                    "cpu_percent": 0,
+                    "disk_percent": 0,
+                    "raid_degraded": True,
+                    "smart_failure": False,
+                    "disk_temp_hdd": 0,
+                    "disk_temp_nvme": 0,
+                    "cooldown_minutes": 60,
+                }
+            }
+        )
+        fake_overview = {
+            "zfs_installed": True,
+            "btrfs_installed": False,
+            "pool_count": 1,
+            "healthy_count": 0,
+            "degraded_count": 1,
+            "scrubbing_count": 0,
+            "overall_status": "degraded",
+            "pools": [
+                {
+                    "type": "zfs",
+                    "name": "tank",
+                    "status": "degraded",
+                    "raw_state": "DEGRADED",
+                    "topology": "raidz1",
+                    "read_errors": 1,
+                    "write_errors": 0,
+                    "cksum_errors": 4,
+                }
+            ],
+            "timestamp": 1700000000.0,
+        }
+        now_ts = time.time()
+        with (
+            patch.object(main, "check_raid_status", return_value=("none", "")),
+            patch.object(main, "get_storage_pools_overview", return_value=fake_overview),
+            patch.object(main.NotificationManager, "send_all", return_value=[]),
+        ):
+            alerts1 = asyncio.run(main.evaluate_threshold_alerts(now=now_ts))
+            self.assertEqual(len(alerts1), 1)
+            self.assertEqual(alerts1[0]["metric"], "pool_zfs_tank")
+            self.assertIsNotNone(alerts1[0]["snapshot_id"])
+            entry = main.get_notification_state_entry("threshold_pool_zfs_tank")
+            self.assertIsNotNone(entry)
+            snaps = main.list_forensic_snapshots(limit=5, event_type="storage_pool")
+            self.assertEqual(len(snaps), 1)
+
+            # Second call within cooldown should not emit duplicate alert
+            alerts2 = asyncio.run(main.evaluate_threshold_alerts(now=now_ts + 100.0))
+            self.assertEqual(alerts2, [])
+
+    def test_storage_pools_cache_ttl_force_refresh_and_clear(self):
+        main.clear_storage_pools_cache()
+        calls = {"zfs": 0}
+
+        def fake_zfs():
+            calls["zfs"] += 1
+            return []
+
+        with (
+            patch.object(main, "_discover_zfs_pools", side_effect=fake_zfs),
+            patch.object(main, "_discover_btrfs_pools", return_value=[]),
+        ):
+            main.get_storage_pools_overview()
+            main.get_storage_pools_overview()
+            self.assertEqual(calls["zfs"], 1)
+
+            main.get_storage_pools_overview(force_refresh=True)
+            self.assertEqual(calls["zfs"], 2)
+
+            main.clear_storage_pools_cache()
+            main.get_storage_pools_overview()
+            self.assertEqual(calls["zfs"], 3)
+
+    def test_storage_pools_api_endpoints_auth_403_and_sse_snapshot(self):
+        # Unauthenticated -> 401
+        self.assertEqual(asgi_get(api.app, "/api/storage/pools").status_code, 401)
+        self.assertEqual(
+            asgi_post(api.app, "/api/storage/pools/scrub", json_body={"pool_type": "zfs", "pool_name": "tank"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            asgi_post(api.app, "/api/storage/pools/snapshots", json_body={"pool_type": "zfs", "pool_name": "tank"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            asgi_request(api.app, "DELETE", "/api/storage/pools/snapshots?pool_type=zfs&pool_name=tank&snapshot_id=tank@s1").status_code,
+            401,
+        )
+
+        # Authenticated GET /api/storage/pools
+        fake_overview = {
+            "zfs_installed": True,
+            "btrfs_installed": False,
+            "pool_count": 1,
+            "healthy_count": 0,
+            "degraded_count": 0,
+            "scrubbing_count": 1,
+            "overall_status": "resyncing",
+            "pools": [
+                {
+                    "type": "zfs",
+                    "name": "tank",
+                    "status": "resyncing",
+                    "scrub": {"state": "running"},
+                }
+            ],
+            "timestamp": 1700000000.0,
+        }
+        with patch.object(main, "get_storage_pools_overview", return_value=fake_overview):
+            resp = asgi_get(api.app, "/api/storage/pools", cookies=self.auth_cookies)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["pool_count"], 1)
+
+            # Snapshot & raid module_update include storage_pools + adaptive_fast
+            with (
+                patch.object(main, "check_raid_status", return_value=("none", "No RAID")),
+                patch.object(main, "get_duf_output", return_value=""),
+            ):
+                snap = api._build_full_snapshot()
+                self.assertIn("storage_pools", snap)
+                self.assertEqual(snap["storage_pools"]["pool_count"], 1)
+                raid_mod = asyncio.run(api._build_module_update("raid"))
+                self.assertIn("storage_pools", raid_mod)
+                self.assertTrue(raid_mod["adaptive_fast"])
+                self.assertEqual(raid_mod["effective_interval"], 5)
+
+        # PrivilegeRequiredError -> 403
+        with patch.object(
+            main,
+            "execute_storage_pool_scrub",
+            side_effect=main.PrivilegeRequiredError("Sudo needed", action="storage.pool.scrub"),
+        ):
+            r403 = asgi_post(
+                api.app,
+                "/api/storage/pools/scrub",
+                json_body={"pool_type": "zfs", "pool_name": "tank", "action": "start"},
+                cookies=self.auth_cookies,
+            )
+            self.assertEqual(r403.status_code, 403)
+            self.assertEqual(r403.json()["code"], "PRIVILEGE_REQUIRED")
+
+        # ValueError -> 400
+        r400 = asgi_post(
+            api.app,
+            "/api/storage/pools/scrub",
+            json_body={"pool_type": "zfs", "pool_name": "../bad", "action": "start"},
+            cookies=self.auth_cookies,
+        )
+        self.assertEqual(r400.status_code, 400)
+
+        # Success scrub, create snapshot, delete snapshot
+        with (
+            patch.object(
+                main,
+                "execute_storage_pool_scrub",
+                return_value={"status": "ok", "pool_type": "zfs", "pool_name": "tank", "action": "start", "output": ""},
+            ),
+            patch.object(
+                main,
+                "create_storage_pool_snapshot",
+                return_value={"status": "ok", "pool_type": "zfs", "pool_name": "tank", "dataset": "tank", "snapshot_name": "s1", "snapshot_id": "tank@s1", "read_only": True, "output": ""},
+            ),
+            patch.object(
+                main,
+                "delete_storage_pool_snapshot",
+                return_value={"status": "ok", "pool_type": "zfs", "pool_name": "tank", "snapshot_id": "tank@s1", "output": ""},
+            ),
+            patch.object(api, "_broadcast_module", return_value=None),
+        ):
+            self.assertEqual(
+                asgi_post(
+                    api.app,
+                    "/api/storage/pools/scrub",
+                    json_body={"pool_type": "zfs", "pool_name": "tank", "action": "start"},
+                    cookies=self.auth_cookies,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                asgi_post(
+                    api.app,
+                    "/api/storage/pools/snapshots",
+                    json_body={"pool_type": "zfs", "pool_name": "tank", "snapshot_name": "s1"},
+                    cookies=self.auth_cookies,
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                asgi_request(
+                    api.app,
+                    "DELETE",
+                    "/api/storage/pools/snapshots?pool_type=zfs&pool_name=tank&snapshot_id=tank@s1",
+                    cookies=self.auth_cookies,
+                ).status_code,
+                200,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

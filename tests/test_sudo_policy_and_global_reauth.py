@@ -110,6 +110,9 @@ class SudoPolicyAndReauthUnitTests(unittest.TestCase):
             "groups.members",
             "processes.kill",
             "backups.restore",
+            "storage.pool.scrub",
+            "storage.snapshot.create",
+            "storage.snapshot.delete",
         }
         self.assertEqual(set(actions.keys()), expected_actions)
         self.assertEqual(set(policy["sudo_action_names"]), expected_actions)
@@ -401,7 +404,7 @@ class SudoPolicyAndEndpointsIntegrationTests(unittest.TestCase):
         resp = asgi_get(api.app, "/api/system/privileges/policy", cookies=self.auth_cookies)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        self.assertEqual(len(body["sudo_action_names"]), 18)
+        self.assertEqual(len(body["sudo_action_names"]), 21)
         self.assertIn("services.action", body["sudo_actions"])
         self.assertIn("docker", body["non_sudo_categories"])
 

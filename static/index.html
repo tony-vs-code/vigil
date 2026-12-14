@@ -1092,7 +1092,7 @@
             <div class="section-header">
               <div>
                 <h2 id="raid-details-heading" class="section-title">Storage</h2>
-                <p class="section-subtitle">RAID Arrays, Block Disks &amp; Filesystems</p>
+                <p class="section-subtitle">ZFS &amp; Btrfs Storage Pools, RAID Arrays, Block Disks &amp; Filesystems</p>
               </div>
               <div class="module-toolbar">
                 <span class="module-status-dot" title="Live stream active"></span>
@@ -1135,6 +1135,37 @@
                   </tbody>
                 </table>
               </div>
+            </article>
+
+            <!-- ZFS & Btrfs Storage Pools Card -->
+            <article class="card storage-pools-card" id="storage-pools-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">ZFS &amp; Btrfs Storage Pools</h3>
+                  <p class="card-subtitle">Native pool health, vdev/device error counters, scrub progress, datasets/subvolumes, and snapshots</p>
+                </div>
+                <div class="storage-pools-header-actions">
+                  <span id="storage-pools-count-badge" class="pill-counter">0 pools</span>
+                  <span id="storage-pools-status-badge" class="status-badge status-none">NONE</span>
+                  <button id="btn-refresh-storage-pools" class="btn-module-refresh" type="button" aria-label="Refresh Storage Pools" title="Refresh Storage Pools">
+                    <svg class="refresh-icon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="23 4 23 10 17 10"></polyline>
+                      <polyline points="1 20 1 14 7 14"></polyline>
+                      <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div id="storage-pools-empty-state" class="storage-pools-empty-state">
+                <p class="storage-pools-empty-text">No ZFS or Btrfs storage pools detected on this host.</p>
+                <div class="storage-pools-tool-badges">
+                  <span id="zfs-tool-badge" class="pill-counter pool-tool-badge">ZFS CLI: Checking...</span>
+                  <span id="btrfs-tool-badge" class="pill-counter pool-tool-badge">Btrfs CLI: Checking...</span>
+                </div>
+              </div>
+
+              <div id="storage-pools-list" class="storage-pools-list hidden"></div>
             </article>
 
             <div class="raid-grid">
@@ -6104,6 +6135,69 @@
           </div>
         </div>
       </details>
+    </div>
+  </div>
+
+  <!-- Create Storage Pool Snapshot Modal (#storage-snapshot-modal) -->
+  <div id="storage-snapshot-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="storage-snapshot-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-with-icon">
+          <div class="modal-icon-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+              <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+              <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+            </svg>
+          </div>
+          <div>
+            <h3 id="storage-snapshot-modal-title" class="modal-title">Create Storage Snapshot</h3>
+            <p class="modal-subtitle">Capture a point-in-time ZFS dataset or Btrfs subvolume snapshot</p>
+          </div>
+        </div>
+        <button id="btn-close-storage-snapshot-modal" type="button" class="btn-icon-close" aria-label="Close snapshot modal">&times;</button>
+      </div>
+
+      <div id="storage-snapshot-feedback" class="auth-alert hidden" role="status"></div>
+
+      <form id="storage-snapshot-form" class="settings-form" onsubmit="return false;">
+        <input type="hidden" id="snapshot-pool-type-input" value="" />
+        <input type="hidden" id="snapshot-pool-name-input" value="" />
+
+        <div class="form-group">
+          <label>Storage Pool</label>
+          <div id="snapshot-pool-display" class="snapshot-pool-display mono-text">--</div>
+        </div>
+
+        <div class="form-group">
+          <label for="snapshot-dataset-select">Dataset / Subvolume</label>
+          <select id="snapshot-dataset-select" class="form-select"></select>
+        </div>
+
+        <div class="form-group">
+          <label for="snapshot-name-input">Snapshot Name (Optional)</label>
+          <input
+            type="text"
+            id="snapshot-name-input"
+            placeholder="Leave blank for auto-timestamp (e.g. vigil-20261214-020000)"
+            autocomplete="off"
+          />
+          <small class="form-hint">Alphanumeric characters, dots, underscores, hyphens, and colons allowed.</small>
+        </div>
+
+        <div id="snapshot-readonly-group" class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" id="snapshot-readonly-checkbox" checked />
+            <span>Create read-only snapshot (recommended)</span>
+          </label>
+          <small class="form-hint">Uncheck only if you need a writable Btrfs subvolume snapshot.</small>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" id="btn-cancel-storage-snapshot-modal" class="btn-secondary">Cancel</button>
+          <button type="submit" id="btn-submit-storage-snapshot" class="btn-primary">Create Snapshot</button>
+        </div>
+      </form>
     </div>
   </div>
 
