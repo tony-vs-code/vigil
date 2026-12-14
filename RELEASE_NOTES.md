@@ -1,27 +1,14 @@
-# Release v2.1.1: Polish live SSE isolation, SQLite WAL caching, async offloading, and UI resilience
+# Release v2.2.0: Native ZFS & Btrfs Storage Pool Monitoring, Scrubbing & Snapshots
 
 ## Overview
+Native ZFS & Btrfs storage pool telemetry, scrub orchestration, snapshot management, and degraded-pool alerting alongside existing `mdadm` RAID monitoring.
 
-This patch release strengthens runtime reliability, backend concurrency, live stream isolation, asset delivery, and frontend responsiveness across Vigil (`systemalerts`) while expanding automated regression test coverage.
+## Highlights & Enhancements
+- Native ZFS (`zpool`/`zfs`) and Btrfs (`btrfs`) discovery with capacity, fragmentation/dedup ratio, RAID/profile topology, vdev/device trees with read/write/checksum error counters, and dataset/zvol/subvolume & snapshot breakdowns.
+- Interactive pool scrub start/stop controls with live progress tracking and adaptive 5-second fast-polling over SSE/WebSocket during active scrubs, resilvers, or degraded states.
+- Point-in-time snapshot creation modal (`#storage-snapshot-modal`, supporting optional read-only Btrfs subvolume snapshots and Escape key dismissal) and snapshot deletion with strict input/path-traversal validation, non-root `sudo` privilege enforcement (`storage.pool.scrub`, `storage.snapshot.create`, `storage.snapshot.delete`), SQLite audit logging, and updated `packaging/debian/vigil.sudoers.example`.
+- Cooldown-deduplicated degraded ZFS/Btrfs threshold alerting with forensic snapshots and unified Storage & RAID overview fallback summaries when no `mdadm` array is present.
 
-## Reliability & Performance (`main.py`, `api.py`)
-
-- **SQLite Concurrency & Schema Caching**: Enabled SQLite WAL mode alongside `busy_timeout = 5000` and a schema initialization cache to prevent lock contention and eliminate redundant schema checks on hot paths.
-- **Hardened Subprocess Execution**: Added explicit timeouts and `GIT_TERMINAL_PROMPT=0` across all subprocess calls so non-interactive background checks never hang waiting for terminal input.
-- **Async Event Loop Offloading**: Offloaded blocking I/O and system inspection work via `asyncio.to_thread` in evaluator loops, the Docker event listener, and heavy API routes.
-- **Live Telemetry Burst Caching**: Added a 50ms burst cache for `psutil.disk_io_counters()` inside `get_live_telemetry_tick()` to keep high-frequency SSE ticks lightweight under concurrent load.
-
-## Live Stream & Asset Optimization (`api.py`)
-
-- **Per-Subscriber SSE Isolation & Pruning**: Isolated SSE view and filter state (`logs`, `processes`, etc.) per subscriber and added automatic pruning for orphaned subscriptions older than 5 minutes.
-- **SSE-Safe Compression & Asset Caching**: Configured GZip middleware safely around SSE streams to preserve real-time chunk flushing, and enabled immutable caching headers for versioned (`?v=...`) static assets.
-
-## Frontend Polish & Packaging (`static/app.js`, `README.md`, `install.sh`, `packaging/debian/postinst`)
-
-- **Snappier Startup & Stream-First Auth**: Staggered idle warmup batches and transitioned login to an SSE-first flow without duplicate background polling.
-- **Responsive Search & Keyboard Navigation**: Added monotonic request-sequence guards with 200ms debouncing across search views, unified `Escape` modal/drawer dismissal, and a `/` quick-search keyboard shortcut.
-- **Branding & GPU Group Permissions**: Updated Vigil branding and `README.md` documentation, and configured `video` and `render` GPU group permissions in `install.sh` and `packaging/debian/postinst`.
-
-## Regression Suite (`tests/test_polish_and_hardening.py`, `tests/test_sse_stream.py`)
-
-- Added 14 new polish and hardening regression tests in `tests/test_polish_and_hardening.py` and stabilized multi-pass telemetry micro-benchmarks in `tests/test_sse_stream.py`.
+## Reliability & Fixes
+- Graceful non-root degradation (`requires_elevation`) for Btrfs subvolume listing and clean missing-CLI fallback badges when `zpool`/`zfs` or `btrfs` utilities are not installed.
+- XSS escaping across untrusted pool, dataset, and snapshot identifiers and non-paging `gh release view ... | cat` output in `scripts/trunk_release.sh`.
