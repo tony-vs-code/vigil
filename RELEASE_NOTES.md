@@ -1,14 +1,14 @@
-# Release v2.2.0: Native ZFS & Btrfs Storage Pool Monitoring, Scrubbing & Snapshots
+# Release v2.3.0: Dedicated In-App Release Notes & Changelog Explorer
 
 ## Overview
-Native ZFS & Btrfs storage pool telemetry, scrub orchestration, snapshot management, and degraded-pool alerting alongside existing `mdadm` RAID monitoring.
+Dedicated full-page in-app Release Notes & Changelog Explorer replacing cramped modal scrolling with a searchable, structured version history workspace.
 
 ## Highlights & Enhancements
-- Native ZFS (`zpool`/`zfs`) and Btrfs (`btrfs`) discovery with capacity, fragmentation/dedup ratio, RAID/profile topology, vdev/device trees with read/write/checksum error counters, and dataset/zvol/subvolume & snapshot breakdowns.
-- Interactive pool scrub start/stop controls with live progress tracking and adaptive 5-second fast-polling over SSE/WebSocket during active scrubs, resilvers, or degraded states.
-- Point-in-time snapshot creation modal (`#storage-snapshot-modal`, supporting optional read-only Btrfs subvolume snapshots and Escape key dismissal) and snapshot deletion with strict input/path-traversal validation, non-root `sudo` privilege enforcement (`storage.pool.scrub`, `storage.snapshot.create`, `storage.snapshot.delete`), SQLite audit logging, and updated `packaging/debian/vigil.sudoers.example`.
-- Cooldown-deduplicated degraded ZFS/Btrfs threshold alerting with forensic snapshots and unified Storage & RAID overview fallback summaries when no `mdadm` array is present.
+- Added a full-page **Release Notes & Changelog** view (`#view-releases` / `#releases`) accessible from the sidebar footer (**Release Notes** button), clicking the installed version badge (`vX.Y.Z`), jumping straight from the Software Update modal (**Open Full View**), or via URL deep-links (`#releases`, `#changelog`, `#releases/vX.Y.Z`).
+- Implemented **Split Reader** (sticky version timeline rail + spacious formatted detail reader) and **Timeline Feed** (vertical chronological changelog cards with pagination) view modes with SemVer bump badges (`Major`, `Minor`, `Patch`), `Installed` indicator, color-coded change categories (`Added`, `Fixed`, `Changed`, `Security`, `Breaking`), nested sub-bullet rendering, and one-click **Copy Markdown**.
+- Added instant search (with `/` keyboard shortcut and XSS/entity-safe `<mark>` match highlighting), SemVer bump and change-category filters, empty-state filter reset, and a synchronized pending-update banner with one-click update modal launch.
+- Added authenticated `GET /api/releases` with structured `CHANGELOG.md` + `RELEASE_NOTES.md` parsing, mtime caching, server-side search/filter support, and optional non-blocking remote update checks (`check_remote=true`) while preserving `GET /api/changelog` backward compatibility.
 
 ## Reliability & Fixes
-- Graceful non-root degradation (`requires_elevation`) for Btrfs subvolume listing and clean missing-CLI fallback badges when `zpool`/`zfs` or `btrfs` utilities are not installed.
-- XSS escaping across untrusted pool, dataset, and snapshot identifiers and non-paging `gh release view ... | cat` output in `scripts/trunk_release.sh`.
+- Handled both modern Keep-a-Changelog headers (`## [2.2.0] - YYYY-MM-DD`) and legacy release entries (`## [v0.9.0]`) without misparsing `## Overview` / `## Highlights & Enhancements` / `## Reliability & Fixes` subsections as separate releases.
+- Hardened file reads for non-root and read-only (`0555`) deployments with graceful `RELEASE_NOTES.md` / empty fallbacks on `PermissionError` or missing files, plus strict XSS & unsafe-URL (`javascript:`/`data:`) sanitization in inline Markdown rendering.
