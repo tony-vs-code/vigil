@@ -2357,6 +2357,502 @@ def get_full_changelog() -> str:
     return ""
 
 
+_RELEASE_NOTES_CACHE_LOCK = threading.Lock()
+_RELEASE_NOTES_CACHE: dict[str, Any] = {}
+
+_CHANGELOG_RELEASE_HEADER_RE = re.compile(
+    r"^##\s+\[v?(\d+\.\d+\.\d+(?:[-+][^\]]+)?)\](?:\s*[-–—]\s*(.+))?$"
+)
+_RELEASE_NOTES_H1_RE = re.compile(
+    r"^#\s+(?:[Rr]elease\s+)?v?(\d+\.\d+\.\d+(?:[-+][^\s:]+)?)(?:\s*[:\-–—]\s*(.+)|\s+(.+))?$"
+)
+_VALID_RELEASE_BUMP_TYPES = {"all", "major", "minor", "patch"}
+_VALID_RELEASE_CATEGORIES = {"all", "added", "fixed", "changed", "security", "breaking", "other"}
+
+
+def clear_release_notes_cache() -> None:
+    """Clear the cached parsed CHANGELOG.md and RELEASE_NOTES.md data."""
+    with _RELEASE_NOTES_CACHE_LOCK:
+        _RELEASE_NOTES_CACHE.clear()
+
+
+def get_current_release_notes_file() -> str:
+    """Read REPO_DIR / 'RELEASE_NOTES.md' safely without failing on missing or unreadable files."""
+    notes_path = Path(REPO_DIR) / "RELEASE_NOTES.md"
+    try:
+        if notes_path.is_file():
+            return notes_path.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    return ""
+
+
+def _semver_triple(version_str: str) -> tuple[int, int, int]:
+    parsed = _parse_semver(version_str)
+    padded = list(parsed[:3]) + [0] * max(0, 3 - len(parsed))
+    return (padded[0], padded[1], padded[2])
+
+
+def _determine_release_bump_type(version: str, older_version: Optional[str] = None) -> str:
+    cur = _semver_triple(version)
+    if older_version:
+        prev = _semver_triple(older_version)
+        if cur[0] > prev[0]:
+            return "major"
+        if cur[0] == prev[0] and cur[1] > prev[1]:
+            return "minor"
+        if cur[0] == prev[0] and cur[1] == prev[1] and cur[2] > prev[2]:
+            return "patch"
+    if cur[1] == 0 and cur[2] == 0:
+        return "major"
+    if cur[2] == 0:
+        return "minor"
+    return "patch"
+
+
+def _normalize_release_category(
+    heading: str,
+    parent_l2_category: Optional[str] = None,
+) -> str:
+    cleaned = strip_emojis(heading or "").strip().lower()
+    if not cleaned:
+        return "other"
+
+    is_numbered = bool(re.match(r"^\d+\.\s+", cleaned))
+    if not is_numbered:
+        if re.search(r"\b(overview|summary)\b", cleaned):
+            return "overview"
+        if re.search(r"\b(breaking|removed|deprecated)\b", cleaned):
+            return "breaking"
+        if re.search(r"\bsecurity\b", cleaned):
+            return "security"
+        if re.search(r"\b(fixed|fixes|bug\s+fixes|reliability)\b", cleaned):
+            return "fixed"
+        if re.search(r"\b(changed|improvements|refactored|updated|performance)\b", cleaned):
+            return "changed"
+        if re.search(r"\b(added|highlights|enhancements|features|new)\b", cleaned):
+            return "added"
+
+    if parent_l2_category and parent_l2_category not in ("overview", "other"):
+        return parent_l2_category
+    return "other"
+
+
+def _parse_release_body(lines: list[str]) -> tuple[str, list[dict[str, Any]]]:
+    """Parse subsections, overview prose, and bullet/nested-bullet items from a release body."""
+    overview_paragraphs: list[str] = []
+    current_para_lines: list[str] = []
+    raw_sections: list[dict[str, Any]] = []
+    current_section: Optional[dict[str, Any]] = None
+    parent_l2_category: Optional[str] = None
+    in_code_block = False
+    current_bullet_idx: Optional[int] = None
+
+    def _flush_overview_para() -> None:
+        if current_para_lines:
+            overview_paragraphs.append(" ".join(current_para_lines).strip())
+            current_para_lines.clear()
+
+    for raw_line in lines:
+        line_no_cr = raw_line.rstrip("\r\n")
+        stripped = line_no_cr.strip()
+
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            cleaned_fence = strip_emojis(line_no_cr)
+            if current_section is not None and current_bullet_idx is not None:
+                current_section["items"][current_bullet_idx] += f"\n{cleaned_fence}"
+            elif current_section is None or current_section["category"] == "overview":
+                current_para_lines.append(cleaned_fence.strip())
+            continue
+
+        if in_code_block:
+            cleaned_code = strip_emojis(line_no_cr)
+            if current_section is not None and current_bullet_idx is not None:
+                current_section["items"][current_bullet_idx] += f"\n{cleaned_code}"
+            elif current_section is None or current_section["category"] == "overview":
+                current_para_lines.append(cleaned_code)
+            continue
+
+        heading_match = re.match(r"^(#{2,4})\s+(.+)$", line_no_cr)
+        if heading_match:
+            _flush_overview_para()
+            level = len(heading_match.group(1))
+            heading_clean = strip_emojis(heading_match.group(2).strip())
+            if level == 2:
+                cat = _normalize_release_category(heading_clean, parent_l2_category=None)
+                parent_l2_category = cat
+            else:
+                cat = _normalize_release_category(
+                    heading_clean, parent_l2_category=parent_l2_category
+                )
+            current_section = {"category": cat, "heading": heading_clean, "items": []}
+            raw_sections.append(current_section)
+            current_bullet_idx = None
+            continue
+
+        if not stripped:
+            _flush_overview_para()
+            continue
+
+        bullet_match = re.match(r"^(\s*)([-*])\s+(.+)$", line_no_cr)
+        if bullet_match:
+            _flush_overview_para()
+            indent_len = len(bullet_match.group(1).expandtabs(2))
+            bullet_text = strip_emojis(bullet_match.group(3)).strip()
+            if not bullet_text:
+                continue
+            if current_section is None:
+                current_section = {"category": "other", "heading": "Changes", "items": []}
+                raw_sections.append(current_section)
+                current_bullet_idx = None
+            if indent_len >= 2 and current_bullet_idx is not None:
+                sub_prefix = "    - " if indent_len >= 4 else "  - "
+                current_section["items"][current_bullet_idx] += f"\n{sub_prefix}{bullet_text}"
+            else:
+                current_section["items"].append(bullet_text)
+                current_bullet_idx = len(current_section["items"]) - 1
+            continue
+
+        cleaned_prose = strip_emojis(stripped)
+        if not cleaned_prose:
+            continue
+        if current_section is None or current_section["category"] == "overview":
+            current_para_lines.append(cleaned_prose)
+        elif current_bullet_idx is not None:
+            current_section["items"][current_bullet_idx] += f" {cleaned_prose}"
+
+    _flush_overview_para()
+
+    sections: list[dict[str, Any]] = []
+    for sec in raw_sections:
+        items = sec.get("items") or []
+        if not items:
+            continue
+        sections.append(sec)
+
+    overview = "\n\n".join(p for p in overview_paragraphs if p).strip()
+    return overview, sections
+
+
+def _compute_release_item_counts(sections: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {
+        "total": 0,
+        "added": 0,
+        "fixed": 0,
+        "changed": 0,
+        "security": 0,
+        "breaking": 0,
+    }
+    for sec in sections:
+        item_count = len(sec.get("items") or [])
+        counts["total"] += item_count
+        cat = sec.get("category")
+        if cat in counts and cat != "total":
+            counts[cat] += item_count
+    return counts
+
+
+def _parse_current_release_notes_doc(
+    current_release_notes: str,
+) -> tuple[str, str, str, list[dict[str, Any]]]:
+    """Extract (version, title, overview, sections) from RELEASE_NOTES.md content."""
+    if not current_release_notes or not current_release_notes.strip():
+        return "", "", "", []
+
+    lines = current_release_notes.splitlines()
+    rn_version = ""
+    rn_title = ""
+    body_start_idx = 0
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("# "):
+            h1_clean = strip_emojis(stripped)
+            h1_match = _RELEASE_NOTES_H1_RE.match(h1_clean)
+            if h1_match:
+                rn_version = (h1_match.group(1) or "").strip().lstrip("vV")
+                rn_title = strip_emojis(
+                    (h1_match.group(2) or h1_match.group(3) or "").strip()
+                )
+            else:
+                rn_title = strip_emojis(h1_clean[2:].strip())
+            body_start_idx = idx + 1
+        break
+
+    rn_overview, rn_sections = _parse_release_body(lines[body_start_idx:])
+    return rn_version, rn_title, rn_overview, rn_sections
+
+
+def parse_changelog_releases(
+    changelog_text: str,
+    current_version: str = "",
+    current_release_notes: str = "",
+) -> list[dict[str, Any]]:
+    """Parse CHANGELOG.md entries and enrich or synthesize from RELEASE_NOTES.md."""
+    norm_current_ver = (current_version or "").strip().lstrip("vV")
+    rn_version, rn_title, rn_overview, rn_sections = _parse_current_release_notes_doc(
+        current_release_notes
+    )
+
+    raw_blocks: list[dict[str, Any]] = []
+    active_block: Optional[dict[str, Any]] = None
+    in_code_block = False
+
+    if changelog_text:
+        for raw_line in changelog_text.splitlines():
+            line_no_cr = raw_line.rstrip("\r\n")
+            stripped = line_no_cr.strip()
+
+            if stripped.startswith("```"):
+                in_code_block = not in_code_block
+                if active_block is not None:
+                    active_block["body_lines"].append(line_no_cr)
+                continue
+
+            if not in_code_block:
+                header_match = _CHANGELOG_RELEASE_HEADER_RE.match(line_no_cr.rstrip())
+                if header_match:
+                    if active_block is not None:
+                        raw_blocks.append(active_block)
+                    version = header_match.group(1).strip().lstrip("vV")
+                    date_str = strip_emojis((header_match.group(2) or "").strip())
+                    active_block = {
+                        "version": version,
+                        "date": date_str,
+                        "header_line": line_no_cr.rstrip(),
+                        "body_lines": [],
+                    }
+                    continue
+
+            if active_block is not None:
+                active_block["body_lines"].append(line_no_cr)
+
+        if active_block is not None:
+            raw_blocks.append(active_block)
+
+    releases: list[dict[str, Any]] = []
+    if raw_blocks:
+        total_blocks = len(raw_blocks)
+        for idx, blk in enumerate(raw_blocks):
+            version = blk["version"]
+            older_version = raw_blocks[idx + 1]["version"] if idx + 1 < total_blocks else None
+            overview, sections = _parse_release_body(blk["body_lines"])
+            title = ""
+            if rn_version and version == rn_version:
+                if rn_title:
+                    title = rn_title
+                if rn_overview and not overview:
+                    overview = rn_overview
+
+            raw_md = "\n".join([blk["header_line"]] + blk["body_lines"]).strip()
+            releases.append(
+                {
+                    "version": version,
+                    "tag": f"v{version}",
+                    "date": blk["date"],
+                    "bump_type": _determine_release_bump_type(version, older_version),
+                    "is_current": bool(norm_current_ver and version == norm_current_ver),
+                    "title": title,
+                    "overview": overview,
+                    "sections": sections,
+                    "item_counts": _compute_release_item_counts(sections),
+                    "markdown": strip_emojis(raw_md),
+                    "release_url": f"https://github.com/tony-vs-code/vigil/releases/tag/v{version}",
+                }
+            )
+    elif current_release_notes and current_release_notes.strip():
+        synth_version = rn_version or norm_current_ver
+        if synth_version:
+            releases.append(
+                {
+                    "version": synth_version,
+                    "tag": f"v{synth_version}",
+                    "date": "",
+                    "bump_type": _determine_release_bump_type(synth_version, None),
+                    "is_current": bool(
+                        norm_current_ver and synth_version == norm_current_ver
+                    ),
+                    "title": rn_title,
+                    "overview": rn_overview,
+                    "sections": rn_sections,
+                    "item_counts": _compute_release_item_counts(rn_sections),
+                    "markdown": strip_emojis(current_release_notes),
+                    "release_url": f"https://github.com/tony-vs-code/vigil/releases/tag/v{synth_version}",
+                }
+            )
+
+    return releases
+
+
+def _stat_file_signature(path: Path) -> tuple[bool, Optional[int], Optional[int]]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, None, None)
+
+
+def _get_parsed_release_notes_cached(
+    current_version: str,
+) -> tuple[list[dict[str, Any]], str]:
+    repo_dir = Path(REPO_DIR)
+    changelog_path = repo_dir / "CHANGELOG.md"
+    release_notes_path = repo_dir / "RELEASE_NOTES.md"
+    norm_current_ver = (current_version or "").strip().lstrip("vV")
+
+    is_mocked = (
+        _is_mock_object(get_full_changelog)
+        or _is_mock_object(get_current_release_notes_file)
+        or _is_mock_object(parse_changelog_releases)
+    )
+
+    cache_key = (
+        str(changelog_path),
+        _stat_file_signature(changelog_path),
+        str(release_notes_path),
+        _stat_file_signature(release_notes_path),
+        norm_current_ver,
+    )
+
+    if not is_mocked:
+        with _RELEASE_NOTES_CACHE_LOCK:
+            if _RELEASE_NOTES_CACHE.get("key") == cache_key:
+                return (
+                    copy.deepcopy(_RELEASE_NOTES_CACHE["releases"]),
+                    _RELEASE_NOTES_CACHE["current_release_notes"],
+                )
+
+    try:
+        changelog_text = get_full_changelog()
+    except OSError:
+        changelog_text = ""
+
+    try:
+        raw_release_notes = get_current_release_notes_file()
+    except OSError:
+        raw_release_notes = ""
+
+    clean_release_notes = strip_emojis(raw_release_notes) if raw_release_notes else ""
+    parsed_releases = parse_changelog_releases(
+        changelog_text,
+        current_version=current_version,
+        current_release_notes=clean_release_notes,
+    )
+
+    if not is_mocked:
+        with _RELEASE_NOTES_CACHE_LOCK:
+            _RELEASE_NOTES_CACHE["key"] = cache_key
+            _RELEASE_NOTES_CACHE["releases"] = copy.deepcopy(parsed_releases)
+            _RELEASE_NOTES_CACHE["current_release_notes"] = clean_release_notes
+
+    return parsed_releases, clean_release_notes
+
+
+def get_release_notes_data(
+    q: str = "",
+    bump_type: str = "all",
+    category: str = "all",
+    check_remote: bool = False,
+) -> dict[str, Any]:
+    """Return structured release history, summary metadata, and optional remote update status."""
+    norm_bump = (bump_type or "all").strip().lower()
+    if norm_bump not in _VALID_RELEASE_BUMP_TYPES:
+        raise ValueError(
+            f"Invalid bump_type filter: {bump_type!r}. Allowed values: all, major, minor, patch."
+        )
+
+    norm_category = (category or "all").strip().lower()
+    if norm_category not in _VALID_RELEASE_CATEGORIES:
+        raise ValueError(
+            "Invalid category filter: "
+            f"{category!r}. Allowed values: all, added, fixed, changed, security, breaking, other."
+        )
+
+    norm_q = (q or "").strip().lower()
+
+    version_info = get_current_version_info()
+    current_version = str(
+        version_info.get("current_version") or version_info.get("version") or ""
+    ).strip()
+    current_commit = str(version_info.get("commit") or "unknown").strip()
+
+    all_releases, current_release_notes = _get_parsed_release_notes_cached(current_version)
+
+    summary = {
+        "major_count": sum(1 for r in all_releases if r.get("bump_type") == "major"),
+        "minor_count": sum(1 for r in all_releases if r.get("bump_type") == "minor"),
+        "patch_count": sum(1 for r in all_releases if r.get("bump_type") == "patch"),
+        "latest_version": all_releases[0]["version"] if all_releases else "",
+        "latest_date": all_releases[0]["date"] if all_releases else "",
+    }
+
+    filtered_releases: list[dict[str, Any]] = []
+    for rel in all_releases:
+        if norm_bump != "all" and rel.get("bump_type") != norm_bump:
+            continue
+
+        candidate = rel
+        if norm_category != "all":
+            matching_sections = [
+                sec
+                for sec in rel.get("sections", [])
+                if sec.get("category") == norm_category
+            ]
+            if not matching_sections:
+                continue
+            candidate = {**rel, "sections": matching_sections}
+
+        if norm_q:
+            haystacks = [
+                str(candidate.get("version") or ""),
+                str(candidate.get("tag") or ""),
+                str(candidate.get("date") or ""),
+                str(candidate.get("title") or ""),
+                str(candidate.get("overview") or ""),
+            ]
+            for sec in candidate.get("sections", []):
+                haystacks.append(str(sec.get("heading") or ""))
+                for item in sec.get("items", []):
+                    haystacks.append(str(item))
+            if not any(norm_q in text.lower() for text in haystacks if text):
+                continue
+
+        filtered_releases.append(candidate)
+
+    update_status: Optional[dict[str, Any]] = None
+    if check_remote:
+        try:
+            update_status = check_for_release_update()
+        except Exception as exc:
+            logging.warning(f"Remote release check failed in get_release_notes_data: {exc}")
+            update_status = {
+                "current_version": current_version,
+                "current_commit": current_commit,
+                "latest_version": current_version,
+                "latest_commit": current_commit,
+                "update_available": False,
+                "changelog": "",
+                "release_notes": "",
+                "update_source": "error",
+                "release_url": "",
+                "error": str(exc),
+            }
+
+    return {
+        "current_version": current_version,
+        "current_commit": current_commit,
+        "total_releases": len(all_releases),
+        "filtered_count": len(filtered_releases),
+        "summary": summary,
+        "current_release_notes": current_release_notes,
+        "releases": filtered_releases,
+        "update_status": update_status,
+    }
+
+
 def _resolve_uv_binary() -> str:
     found = shutil.which("uv")
     if found:

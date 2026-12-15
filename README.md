@@ -40,7 +40,7 @@
 * **Vigil Sentinel Probes**: Continuous HTTP/HTTPS (with SSL expiry tracking), TCP, and ICMP ping monitors with 20-pip heartbeat histories and latency metrics.
 * **Directory Backups & Unified Cron Scheduler**: Create, verify (SHA-256), download, and restore host directory backup archives alongside a unified 5-field Cron scheduler for backups, Docker pruning, SMART checks, and digests.
 * **6-Provider Notification Center & Incident Forensics**: Native alerting for **Discord**, **Telegram**, **Pushover**, **ntfy**, **Gotify**, and **Generic Webhooks** with configurable thresholds, cooldowns, scheduled health digests, and automated CPU/RAM incident forensic snapshots.
-* **Native `.deb` Packaging & 1-Click Self-Update**: Distributed as an APT-ready `.deb` package, PyPI wheel/sdist, and installer script with built-in release checks and 1-click self-update from the UI.
+* **In-App Release Notes & Changelog Explorer + 1-Click Self-Update**: Browse searchable, filterable release history (`Split Reader` and `Timeline Feed` modes with SemVer bump and category filters) directly inside the dashboard alongside native `.deb` packaging, PyPI wheel/sdist, and 1-click self-update from the UI.
 
 ---
 
