@@ -8452,6 +8452,10 @@ function renderUpdateNotice(data) {
       banner.classList.add("hidden");
     }
   }
+
+  if (typeof renderReleasesUpdateCallout === "function" && (currentViewTab === "releases" || cachedReleasesData)) {
+    renderReleasesUpdateCallout(data);
+  }
 }
 
 /**
@@ -8728,6 +8732,916 @@ function pollUntilServerRestarts(previousBootId = lastKnownServerBootId) {
     }
   }, 2000);
   return pollTimer;
+}
+
+/* =========================================================================
+ * 2b. Dedicated Release Notes & Changelog Explorer (#view-releases)
+ * ========================================================================= */
+
+let cachedReleasesData = null;
+let releasesFetchPromise = null;
+let selectedReleaseVersion = null;
+let releasesViewMode = "split"; // "split" | "timeline"
+let releasesBumpFilter = "all"; // "all" | "major" | "minor" | "patch"
+let releasesCategoryFilter = "all"; // "all" | "added" | "fixed" | "changed" | "security"
+let releasesSearchQuery = "";
+let releasesTimelineLimit = 20;
+let releasesSearchDebounceTimer = null;
+let releasesTimelineExpandedSet = new Set();
+
+function normalizeReleaseVersion(version) {
+  return String(version || "").trim().replace(/^v/i, "");
+}
+
+function normalizeReleaseTag(version) {
+  const clean = normalizeReleaseVersion(version);
+  return clean ? `v${clean}` : "v--";
+}
+
+function highlightEscapedPlainText(escapedSeg, searchQuery) {
+  const q = String(searchQuery || "").trim();
+  if (!q || !escapedSeg) return escapedSeg;
+  const hasEntityChars = /[&<>"']/.test(q);
+  const needle = hasEntityChars ? escapeHtml(q) : q;
+  if (!needle) return escapedSeg;
+  const escapedRegexStr = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matchRegex = new RegExp(escapedRegexStr, "gi");
+
+  const parts = escapedSeg.split(/(&(?:amp|lt|gt|quot|#039);)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) {
+        if (hasEntityChars && part.toLowerCase() === needle.toLowerCase()) {
+          return `<mark class="release-search-mark">${part}</mark>`;
+        }
+        return part;
+      }
+      if (!part) return "";
+      return part.replace(
+        matchRegex,
+        (match) => `<mark class="release-search-mark">${match}</mark>`
+      );
+    })
+    .join("");
+}
+
+/**
+ * Format inline markdown inside release notes safely:
+ * 1. Escapes HTML first via escapeHtml().
+ * 2. Formats `inline code`, safe https:// markdown links, and **bold**.
+ * 3. Highlights case-insensitive searchQuery matches only in plain text segments.
+ */
+function formatReleaseInlineText(text, searchQuery = "") {
+  if (text === null || text === undefined) return "";
+  const escaped = escapeHtml(String(text));
+
+  // Protect inline code spans before formatting links and bold
+  const codeTokens = escaped.split(/(`[^`]+`)/g);
+  const formatted = codeTokens
+    .map((token, idx) => {
+      if (idx % 2 === 1) {
+        return `<code>${token.slice(1, -1)}</code>`;
+      }
+      // Safe https:// markdown links (forbid quotes, angle brackets, parens, whitespace)
+      const withLinks = token.replace(
+        /\[([^\]]+)\]\((https:\/\/[^\s<>()]+)\)/g,
+        (full, label, url) => {
+          if (/(&quot;|&#039;|&lt;|&gt;)/.test(url)) return full;
+          return `<a class="release-inline-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        }
+      );
+      // Format **bold** outside HTML tags
+      return withLinks
+        .split(/(<[^>]+>)/g)
+        .map((seg, segIdx) => {
+          if (segIdx % 2 === 1) return seg;
+          return seg.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+        })
+        .join("");
+    })
+    .join("");
+
+  const q = String(searchQuery || "").trim();
+  if (!q) return formatted;
+
+  return formatted
+    .split(/(<[^>]+>)/g)
+    .map((segment, idx) => {
+      if (idx % 2 === 1) return segment;
+      return highlightEscapedPlainText(segment, q);
+    })
+    .join("");
+}
+
+function getReleaseCategoryMeta(category) {
+  const cat = String(category || "changed").toLowerCase();
+  switch (cat) {
+    case "added":
+      return {
+        key: "added",
+        label: "Added",
+        icon: `<svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="16"></line><line x1="8" y1="12" x2="16" y2="12"></line></svg>`,
+      };
+    case "fixed":
+      return {
+        key: "fixed",
+        label: "Fixed",
+        icon: `<svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"></path></svg>`,
+      };
+    case "security":
+      return {
+        key: "security",
+        label: "Security",
+        icon: `<svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>`,
+      };
+    case "breaking":
+      return {
+        key: "breaking",
+        label: "Breaking",
+        icon: `<svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>`,
+      };
+    default:
+      return {
+        key: "changed",
+        label: "Changed",
+        icon: `<svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2.2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line></svg>`,
+      };
+  }
+}
+
+function getReleaseBumpMeta(bumpType) {
+  const bump = String(bumpType || "patch").toLowerCase();
+  if (bump === "major") return { key: "major", label: "Major" };
+  if (bump === "minor") return { key: "minor", label: "Minor" };
+  return { key: "patch", label: "Patch" };
+}
+
+function renderReleaseItemHtml(itemText, searchQuery = "") {
+  const lines = String(itemText || "").split(/\r?\n/);
+  const primaryRaw = (lines[0] || "").replace(/^[-*]\s+/, "").trim();
+  const subItems = [];
+  const continuations = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line || !line.trim()) continue;
+    const subMatch = line.match(/^\s+[-*]\s+(.*)$/);
+    if (subMatch) {
+      subItems.push(subMatch[1].trim());
+    } else {
+      continuations.push(line.trim());
+    }
+  }
+
+  let html = `<li>`;
+  html += `<div class="release-item-main">${formatReleaseInlineText(primaryRaw, searchQuery)}</div>`;
+  if (continuations.length > 0) {
+    html += continuations
+      .map((c) => `<div class="release-item-continuation">${formatReleaseInlineText(c, searchQuery)}</div>`)
+      .join("");
+  }
+  if (subItems.length > 0) {
+    html += `<ul class="release-sublist">${subItems
+      .map((sub) => `<li>${formatReleaseInlineText(sub, searchQuery)}</li>`)
+      .join("")}</ul>`;
+  }
+  html += `</li>`;
+  return html;
+}
+
+function renderReleaseSectionsHtml(release, searchQuery = "", categoryFilter = "all") {
+  const sections = Array.isArray(release?.sections) ? release.sections : [];
+  const filteredSections =
+    categoryFilter && categoryFilter !== "all"
+      ? sections.filter((s) => String(s?.category || "").toLowerCase() === categoryFilter)
+      : sections;
+
+  if (filteredSections.length === 0) {
+    if (release?.markdown && categoryFilter === "all") {
+      return `<div class="release-markdown-fallback">${parseMarkdown(release.markdown)}</div>`;
+    }
+    return `<p class="release-no-sections">No changes recorded for this filter.</p>`;
+  }
+
+  return filteredSections
+    .map((sec) => {
+      const catMeta = getReleaseCategoryMeta(sec?.category);
+      const headingText = sec?.heading || catMeta.label;
+      const items = Array.isArray(sec?.items) ? sec.items : [];
+      if (items.length === 0) return "";
+      return `
+        <section class="release-category-block">
+          <h4 class="release-category-heading release-category-badge-${catMeta.key}">
+            ${catMeta.icon}
+            <span>${escapeHtml(headingText)}</span>
+            <span class="release-category-count">${items.length}</span>
+          </h4>
+          <ul class="release-items-list">
+            ${items.map((item) => renderReleaseItemHtml(item, searchQuery)).join("")}
+          </ul>
+        </section>
+      `;
+    })
+    .join("");
+}
+
+function renderReleaseDetailCard(release, searchQuery = "") {
+  if (!release) {
+    return `<div class="releases-detail-empty">Select a release version from the list to inspect its changelog.</div>`;
+  }
+
+  const ver = normalizeReleaseVersion(release.version || release.tag);
+  const tag = release.tag || normalizeReleaseTag(ver);
+  const bumpMeta = getReleaseBumpMeta(release.bump_type);
+  const counts = release.item_counts || {};
+  const countChips = [
+    { key: "added", label: "Added", val: Number(counts.added) || 0 },
+    { key: "fixed", label: "Fixed", val: Number(counts.fixed) || 0 },
+    { key: "changed", label: "Changed", val: Number(counts.changed) || 0 },
+    { key: "security", label: "Security", val: Number(counts.security) || 0 },
+    { key: "breaking", label: "Breaking", val: Number(counts.breaking) || 0 },
+  ].filter((c) => c.val > 0);
+
+  const safeReleaseUrl =
+    typeof release.release_url === "string" && /^https:\/\/[^\s<>"]+$/i.test(release.release_url.trim())
+      ? release.release_url.trim()
+      : "";
+
+  return `
+    <article class="release-detail-card" data-release-version="${escapeHtml(ver)}">
+      <header class="release-detail-header">
+        <div class="release-detail-header-left">
+          <div class="release-detail-badges">
+            <h3 class="release-detail-version mono-text">${formatReleaseInlineText(tag, searchQuery)}</h3>
+            <span class="release-bump-badge release-bump-badge-${bumpMeta.key}">${bumpMeta.label}</span>
+            ${release.is_current ? `<span class="release-installed-badge">Installed</span>` : ""}
+            ${release.date ? `<span class="release-date-badge mono-text">${formatReleaseInlineText(release.date, searchQuery)}</span>` : ""}
+          </div>
+          ${release.title ? `<p class="release-detail-title">${formatReleaseInlineText(release.title, searchQuery)}</p>` : ""}
+        </div>
+        <div class="release-detail-actions">
+          <button type="button" class="btn-secondary btn-sm btn-copy-release-md" data-release-version="${escapeHtml(ver)}" title="Copy release notes as Markdown">
+            <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <span>Copy Markdown</span>
+          </button>
+          ${
+            safeReleaseUrl
+              ? `<a class="btn-secondary btn-sm release-github-link" href="${escapeHtml(safeReleaseUrl)}" target="_blank" rel="noopener noreferrer">
+                  <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                    <polyline points="15 3 21 3 21 9"></polyline>
+                    <line x1="10" y1="14" x2="21" y2="3"></line>
+                  </svg>
+                  <span>GitHub Release</span>
+                </a>`
+              : ""
+          }
+        </div>
+      </header>
+
+      ${
+        release.overview
+          ? `<div class="release-detail-overview"><p>${formatReleaseInlineText(release.overview, searchQuery)}</p></div>`
+          : ""
+      }
+
+      ${
+        countChips.length > 0
+          ? `<div class="release-detail-counts">
+              ${countChips
+                .map(
+                  (c) =>
+                    `<span class="release-count-chip release-category-badge-${c.key}">${c.val} ${c.label}</span>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
+
+      <div class="release-detail-sections">
+        ${renderReleaseSectionsHtml(release, searchQuery, releasesCategoryFilter)}
+      </div>
+    </article>
+  `;
+}
+
+function getFilteredReleases(data) {
+  const all = Array.isArray(data?.releases) ? data.releases : [];
+  const q = String(releasesSearchQuery || "").trim().toLowerCase();
+  const bump = releasesBumpFilter || "all";
+  const category = releasesCategoryFilter || "all";
+
+  return all.filter((rel) => {
+    if (!rel) return false;
+    if (bump !== "all" && String(rel.bump_type || "").toLowerCase() !== bump) {
+      return false;
+    }
+    const sections = Array.isArray(rel.sections) ? rel.sections : [];
+    if (category !== "all") {
+      const hasCategory = sections.some(
+        (s) =>
+          String(s?.category || "").toLowerCase() === category &&
+          Array.isArray(s?.items) &&
+          s.items.length > 0
+      );
+      if (!hasCategory) return false;
+    }
+    if (q) {
+      const haystackParts = [
+        rel.version || "",
+        rel.tag || "",
+        rel.date || "",
+        rel.title || "",
+        rel.overview || "",
+      ];
+      for (const sec of sections) {
+        if (sec?.heading) haystackParts.push(sec.heading);
+        if (Array.isArray(sec?.items)) {
+          for (const item of sec.items) {
+            haystackParts.push(String(item || ""));
+          }
+        }
+      }
+      if (!haystackParts.join("\n").toLowerCase().includes(q)) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
+function renderReleasesUpdateCallout(updateInfo) {
+  const callout = document.getElementById("releases-update-callout");
+  if (!callout) return;
+
+  const info =
+    updateInfo ||
+    cachedReleasesData?.update_status ||
+    latestUpdateInfo;
+
+  if (!info || !info.update_available) {
+    callout.classList.add("hidden");
+    return;
+  }
+
+  const badgeEl = document.getElementById("releases-update-version-badge");
+  const previewEl = document.getElementById("releases-update-preview");
+  const curVer = normalizeReleaseTag(info.current_version || cachedReleasesData?.current_version);
+  const latVer = normalizeReleaseTag(info.latest_version);
+
+  if (badgeEl) {
+    badgeEl.textContent = `${curVer} → ${latVer}`;
+  }
+  if (previewEl) {
+    const rawNotes =
+      info.release_notes ||
+      info.changelog ||
+      "A newer Vigil release is available on origin.";
+    previewEl.innerHTML = parseMarkdown(rawNotes);
+  }
+  callout.classList.remove("hidden");
+}
+
+function updateReleasesFilterPillsUI(data, filteredCount, totalCount) {
+  const summary = data?.summary || {};
+  const releases = Array.isArray(data?.releases) ? data.releases : [];
+  const total = Number(summary.total_releases ?? data?.total_releases ?? releases.length) || 0;
+  const majorCount =
+    summary.major_count !== undefined
+      ? Number(summary.major_count)
+      : releases.filter((r) => String(r?.bump_type || "").toLowerCase() === "major").length;
+  const minorCount =
+    summary.minor_count !== undefined
+      ? Number(summary.minor_count)
+      : releases.filter((r) => String(r?.bump_type || "").toLowerCase() === "minor").length;
+  const patchCount =
+    summary.patch_count !== undefined
+      ? Number(summary.patch_count)
+      : releases.filter((r) => String(r?.bump_type || "").toLowerCase() === "patch").length;
+
+  const setCount = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(val);
+  };
+  setCount("releases-count-all", total);
+  setCount("releases-count-major", majorCount);
+  setCount("releases-count-minor", minorCount);
+  setCount("releases-count-patch", patchCount);
+
+  document.querySelectorAll?.("#releases-bump-filters .releases-filter-pill").forEach((btn) => {
+    const active = btn.getAttribute("data-bump") === releasesBumpFilter;
+    btn.classList.toggle("active", active);
+  });
+
+  document.querySelectorAll?.("#releases-category-filters .releases-filter-pill").forEach((btn) => {
+    const active = btn.getAttribute("data-category") === releasesCategoryFilter;
+    btn.classList.toggle("active", active);
+  });
+
+  const railCountEl = document.getElementById("releases-rail-count");
+  if (railCountEl) {
+    railCountEl.textContent =
+      filteredCount === totalCount
+        ? `${totalCount} ${totalCount === 1 ? "release" : "releases"}`
+        : `${filteredCount} of ${totalCount}`;
+  }
+}
+
+function renderReleasesRail(filtered) {
+  const listEl = document.getElementById("releases-version-list");
+  if (!listEl) return;
+
+  listEl.innerHTML = filtered
+    .map((rel) => {
+      const ver = normalizeReleaseVersion(rel.version || rel.tag);
+      const tag = rel.tag || normalizeReleaseTag(ver);
+      const bumpMeta = getReleaseBumpMeta(rel.bump_type);
+      const isSelected = normalizeReleaseVersion(selectedReleaseVersion) === ver;
+      const itemTotal = Number(rel?.item_counts?.total) || 0;
+      const summaryLine = rel.title || rel.overview || "";
+      return `
+        <button
+          type="button"
+          class="release-rail-item${isSelected ? " active" : ""}${rel.is_current ? " is-current" : ""}"
+          role="option"
+          aria-selected="${isSelected ? "true" : "false"}"
+          data-release-version="${escapeHtml(ver)}"
+        >
+          <div class="release-rail-item-top">
+            <span class="release-rail-version mono-text">${escapeHtml(tag)}</span>
+            <span class="release-bump-badge release-bump-badge-${bumpMeta.key}">${bumpMeta.label}</span>
+          </div>
+          <div class="release-rail-item-meta">
+            ${rel.date ? `<span class="mono-text">${escapeHtml(rel.date)}</span>` : "<span>--</span>"}
+            ${rel.is_current ? `<span class="release-installed-dot">Installed</span>` : (itemTotal > 0 ? `<span>${itemTotal} changes</span>` : "")}
+          </div>
+          ${summaryLine ? `<div class="release-rail-item-title">${escapeHtml(summaryLine)}</div>` : ""}
+        </button>
+      `;
+    })
+    .join("");
+}
+
+function renderReleasesTimeline(filtered) {
+  const listEl = document.getElementById("releases-timeline-list");
+  const loadMoreBtn = document.getElementById("btn-releases-load-more");
+  if (!listEl) return;
+
+  const visible = filtered.slice(0, releasesTimelineLimit);
+  const autoExpandAll = Boolean(releasesSearchQuery.trim() || releasesCategoryFilter !== "all");
+
+  listEl.innerHTML = visible
+    .map((rel, idx) => {
+      const ver = normalizeReleaseVersion(rel.version || rel.tag);
+      const tag = rel.tag || normalizeReleaseTag(ver);
+      const bumpMeta = getReleaseBumpMeta(rel.bump_type);
+      const isExpanded =
+        autoExpandAll ||
+        idx < 3 ||
+        rel.is_current ||
+        releasesTimelineExpandedSet.has(ver);
+      const counts = rel.item_counts || {};
+      const totalItems = Number(counts.total) || 0;
+
+      return `
+        <article class="release-timeline-item" data-release-version="${escapeHtml(ver)}">
+          <div class="release-timeline-node release-timeline-node-${bumpMeta.key}${rel.is_current ? " is-current" : ""}" aria-hidden="true"></div>
+          <div class="release-timeline-card">
+            <div class="release-timeline-card-header">
+              <div class="release-timeline-header-left">
+                <div class="release-detail-badges">
+                  <h3 class="release-timeline-version mono-text">${formatReleaseInlineText(tag, releasesSearchQuery)}</h3>
+                  <span class="release-bump-badge release-bump-badge-${bumpMeta.key}">${bumpMeta.label}</span>
+                  ${rel.is_current ? `<span class="release-installed-badge">Installed</span>` : ""}
+                  ${rel.date ? `<span class="release-date-badge mono-text">${formatReleaseInlineText(rel.date, releasesSearchQuery)}</span>` : ""}
+                  ${totalItems > 0 ? `<span class="release-timeline-count-pill">${totalItems} changes</span>` : ""}
+                </div>
+                ${rel.title ? `<p class="release-timeline-title">${formatReleaseInlineText(rel.title, releasesSearchQuery)}</p>` : ""}
+              </div>
+              <div class="release-timeline-actions">
+                <button type="button" class="btn-secondary btn-sm btn-open-in-reader" data-release-version="${escapeHtml(ver)}" title="Open in Split Reader">Reader</button>
+                <button type="button" class="btn-secondary btn-sm btn-copy-release-md" data-release-version="${escapeHtml(ver)}" title="Copy release notes as Markdown">Copy MD</button>
+                <button type="button" class="btn-secondary btn-sm btn-timeline-toggle" data-release-version="${escapeHtml(ver)}" aria-expanded="${isExpanded ? "true" : "false"}">
+                  ${isExpanded ? "Collapse" : "Expand"}
+                </button>
+              </div>
+            </div>
+            <div class="release-timeline-body${isExpanded ? "" : " hidden"}">
+              ${rel.overview ? `<div class="release-detail-overview"><p>${formatReleaseInlineText(rel.overview, releasesSearchQuery)}</p></div>` : ""}
+              <div class="release-detail-sections">
+                ${renderReleaseSectionsHtml(rel, releasesSearchQuery, releasesCategoryFilter)}
+              </div>
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  if (loadMoreBtn) {
+    const remaining = filtered.length - visible.length;
+    if (remaining > 0) {
+      loadMoreBtn.textContent = `Load More Releases (${remaining} remaining)`;
+      loadMoreBtn.classList.remove("hidden");
+    } else {
+      loadMoreBtn.classList.add("hidden");
+    }
+  }
+}
+
+function selectReleaseVersion(version, updateHash = true) {
+  const norm = normalizeReleaseVersion(version);
+  if (!norm) return;
+  selectedReleaseVersion = norm;
+
+  const detailPane = document.getElementById("releases-detail-pane");
+  const releases = Array.isArray(cachedReleasesData?.releases) ? cachedReleasesData.releases : [];
+  const target = releases.find((r) => normalizeReleaseVersion(r.version || r.tag) === norm);
+
+  document.querySelectorAll?.("#releases-version-list .release-rail-item").forEach((btn) => {
+    const itemVer = normalizeReleaseVersion(btn.getAttribute("data-release-version"));
+    const isActive = itemVer === norm;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", isActive ? "true" : "false");
+  });
+
+  if (detailPane) {
+    detailPane.innerHTML = renderReleaseDetailCard(target, releasesSearchQuery);
+    detailPane.scrollTop = 0;
+  }
+
+  if (updateHash && currentViewTab === "releases" && typeof history?.replaceState === "function") {
+    const nextHash = `#releases/${normalizeReleaseTag(norm)}`;
+    if (window.location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash);
+    }
+  }
+}
+
+function setReleasesViewMode(mode) {
+  releasesViewMode = mode === "timeline" ? "timeline" : "split";
+  const splitBtn = document.getElementById("btn-releases-mode-split");
+  const timelineBtn = document.getElementById("btn-releases-mode-timeline");
+  splitBtn?.classList.toggle("active", releasesViewMode === "split");
+  splitBtn?.setAttribute("aria-pressed", releasesViewMode === "split" ? "true" : "false");
+  timelineBtn?.classList.toggle("active", releasesViewMode === "timeline");
+  timelineBtn?.setAttribute("aria-pressed", releasesViewMode === "timeline" ? "true" : "false");
+
+  if (cachedReleasesData) {
+    renderReleasesView(cachedReleasesData);
+  } else {
+    document.getElementById("releases-split-layout")?.classList.toggle("hidden", releasesViewMode !== "split");
+    document.getElementById("releases-timeline-layout")?.classList.toggle("hidden", releasesViewMode !== "timeline");
+  }
+}
+
+function renderReleasesView(data) {
+  if (!data) return;
+
+  const loadingEl = document.getElementById("releases-loading-state");
+  const emptyEl = document.getElementById("releases-empty-state");
+  const emptyMsgEl = document.getElementById("releases-empty-message");
+  const splitEl = document.getElementById("releases-split-layout");
+  const timelineEl = document.getElementById("releases-timeline-layout");
+  const detailPane = document.getElementById("releases-detail-pane");
+
+  loadingEl?.classList.add("hidden");
+
+  // Populate Hero Stats
+  const curVerEl = document.getElementById("releases-current-version");
+  const curCommitEl = document.getElementById("releases-current-commit");
+  const totalCountEl = document.getElementById("releases-total-count");
+  const latestDateEl = document.getElementById("releases-latest-date");
+
+  const curVer = data.current_version ? normalizeReleaseTag(data.current_version) : "v--";
+  if (curVerEl) curVerEl.textContent = curVer;
+  if (curCommitEl) {
+    if (data.current_commit) {
+      curCommitEl.textContent = String(data.current_commit);
+      curCommitEl.classList.remove("hidden");
+    } else {
+      curCommitEl.textContent = "--";
+    }
+  }
+
+  const allReleases = Array.isArray(data.releases) ? data.releases : [];
+  const totalReleases = Number(data.total_releases ?? allReleases.length) || 0;
+  if (totalCountEl) {
+    totalCountEl.textContent = `${totalReleases} ${totalReleases === 1 ? "release" : "releases"}`;
+  }
+  if (latestDateEl) {
+    latestDateEl.textContent = data?.summary?.latest_date || allReleases[0]?.date || "--";
+  }
+
+  renderReleasesUpdateCallout(data.update_status || latestUpdateInfo);
+
+  const filtered = getFilteredReleases(data);
+  updateReleasesFilterPillsUI(data, filtered.length, allReleases.length);
+
+  if (filtered.length === 0) {
+    splitEl?.classList.add("hidden");
+    timelineEl?.classList.add("hidden");
+    if (emptyMsgEl) {
+      emptyMsgEl.textContent =
+        allReleases.length === 0
+          ? "No releases found in CHANGELOG.md or RELEASE_NOTES.md."
+          : "No releases match the current search or filter criteria.";
+    }
+    emptyEl?.classList.remove("hidden");
+    return;
+  }
+
+  emptyEl?.classList.add("hidden");
+
+  // Ensure selectedReleaseVersion is valid inside filtered list
+  const normSelected = normalizeReleaseVersion(selectedReleaseVersion);
+  let selectedObj = normSelected
+    ? filtered.find((r) => normalizeReleaseVersion(r.version || r.tag) === normSelected)
+    : null;
+  if (!selectedObj) {
+    selectedObj = filtered.find((r) => r.is_current) || filtered[0];
+    selectedReleaseVersion = normalizeReleaseVersion(selectedObj.version || selectedObj.tag);
+  }
+
+  if (releasesViewMode === "timeline") {
+    splitEl?.classList.add("hidden");
+    timelineEl?.classList.remove("hidden");
+    renderReleasesTimeline(filtered);
+  } else {
+    timelineEl?.classList.add("hidden");
+    splitEl?.classList.remove("hidden");
+    renderReleasesRail(filtered);
+    if (detailPane) {
+      detailPane.innerHTML = renderReleaseDetailCard(selectedObj, releasesSearchQuery);
+    }
+  }
+}
+
+async function copyReleaseMarkdownToClipboard(text, versionLabel) {
+  const payload = String(text || "");
+  if (!payload) return;
+  try {
+    if (typeof navigator !== "undefined" && navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(payload);
+    } else if (typeof document !== "undefined") {
+      const ta = document.createElement("textarea");
+      ta.value = payload;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast({
+      title: "Copied",
+      message: `Copied ${versionLabel} release notes`,
+      type: "success",
+    });
+  } catch (err) {
+    showToast({
+      title: "Copy Failed",
+      message: err?.message || "Unable to copy release notes.",
+      type: "danger",
+    });
+  }
+}
+
+async function fetchReleaseNotes({ force = false, checkRemote = false } = {}) {
+  if (!force && !checkRemote && cachedReleasesData) {
+    renderReleasesView(cachedReleasesData);
+    return cachedReleasesData;
+  }
+  if (releasesFetchPromise && !force && !checkRemote) {
+    return releasesFetchPromise;
+  }
+
+  const loadingEl = document.getElementById("releases-loading-state");
+  const emptyEl = document.getElementById("releases-empty-state");
+  const splitEl = document.getElementById("releases-split-layout");
+  const timelineEl = document.getElementById("releases-timeline-layout");
+
+  if (!cachedReleasesData) {
+    loadingEl?.classList.remove("hidden");
+    emptyEl?.classList.add("hidden");
+    splitEl?.classList.add("hidden");
+    timelineEl?.classList.add("hidden");
+  }
+
+  const url = checkRemote ? "/api/releases?check_remote=true" : "/api/releases";
+  const reqPromise = (async () => {
+    try {
+      const resp = await apiFetch(url);
+      if (resp.status === 401) return null;
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || `Failed to load release notes (HTTP ${resp.status})`);
+      }
+
+      cachedReleasesData = data;
+      if (data.current_version) {
+        updateVersionBadge(data);
+      }
+      if (data.update_status) {
+        updateVersionBadge(data.update_status);
+        renderUpdateNotice(data.update_status);
+      }
+
+      renderReleasesView(data);
+      return data;
+    } catch (err) {
+      loadingEl?.classList.add("hidden");
+      if (!cachedReleasesData) {
+        splitEl?.classList.add("hidden");
+        timelineEl?.classList.add("hidden");
+        const emptyMsgEl = document.getElementById("releases-empty-message");
+        if (emptyMsgEl) {
+          emptyMsgEl.textContent = err?.message || "Unable to load release history.";
+        }
+        emptyEl?.classList.remove("hidden");
+      } else {
+        showToast({
+          title: "Release Notes Error",
+          message: err?.message || "Failed to refresh release notes.",
+          type: "danger",
+        });
+      }
+      return null;
+    } finally {
+      releasesFetchPromise = null;
+    }
+  })();
+
+  releasesFetchPromise = reqPromise;
+  return reqPromise;
+}
+
+function resetReleasesFilters() {
+  releasesBumpFilter = "all";
+  releasesCategoryFilter = "all";
+  releasesSearchQuery = "";
+  releasesTimelineLimit = 20;
+  const searchInput = document.getElementById("releases-search-input");
+  const clearBtn = document.getElementById("btn-releases-clear-search");
+  if (searchInput) searchInput.value = "";
+  clearBtn?.classList.add("hidden");
+  if (cachedReleasesData) {
+    renderReleasesView(cachedReleasesData);
+  }
+}
+
+function initReleasesViewEvents() {
+  const searchInput = document.getElementById("releases-search-input");
+  const clearSearchBtn = document.getElementById("btn-releases-clear-search");
+
+  searchInput?.addEventListener("input", () => {
+    const val = searchInput.value || "";
+    clearSearchBtn?.classList.toggle("hidden", val.length === 0);
+    if (releasesSearchDebounceTimer) {
+      clearTimeout(releasesSearchDebounceTimer);
+    }
+    releasesSearchDebounceTimer = setTimeout(() => {
+      releasesSearchQuery = val;
+      releasesTimelineLimit = 20;
+      if (cachedReleasesData) {
+        renderReleasesView(cachedReleasesData);
+      }
+    }, 150);
+  });
+
+  clearSearchBtn?.addEventListener("click", () => {
+    if (releasesSearchDebounceTimer) clearTimeout(releasesSearchDebounceTimer);
+    releasesSearchQuery = "";
+    releasesTimelineLimit = 20;
+    if (searchInput) {
+      searchInput.value = "";
+      searchInput.focus();
+    }
+    clearSearchBtn.classList.add("hidden");
+    if (cachedReleasesData) renderReleasesView(cachedReleasesData);
+  });
+
+  document.getElementById("btn-releases-reset-filters")?.addEventListener("click", resetReleasesFilters);
+
+  document.getElementById("releases-bump-filters")?.addEventListener("click", (e) => {
+    const btn = e.target?.closest?.(".releases-filter-pill[data-bump]");
+    if (!btn) return;
+    releasesBumpFilter = btn.getAttribute("data-bump") || "all";
+    releasesTimelineLimit = 20;
+    if (cachedReleasesData) renderReleasesView(cachedReleasesData);
+  });
+
+  document.getElementById("releases-category-filters")?.addEventListener("click", (e) => {
+    const btn = e.target?.closest?.(".releases-filter-pill[data-category]");
+    if (!btn) return;
+    releasesCategoryFilter = btn.getAttribute("data-category") || "all";
+    releasesTimelineLimit = 20;
+    if (cachedReleasesData) renderReleasesView(cachedReleasesData);
+  });
+
+  document.getElementById("btn-releases-mode-split")?.addEventListener("click", () => setReleasesViewMode("split"));
+  document.getElementById("btn-releases-mode-timeline")?.addEventListener("click", () => setReleasesViewMode("timeline"));
+
+  document.getElementById("btn-releases-load-more")?.addEventListener("click", () => {
+    releasesTimelineLimit += 20;
+    if (cachedReleasesData) renderReleasesView(cachedReleasesData);
+  });
+
+  document.getElementById("btn-releases-open-update-modal")?.addEventListener("click", openUpdateModal);
+
+  document.getElementById("btn-releases-refresh")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-releases-refresh");
+    if (btn) btn.disabled = true;
+    try {
+      await fetchReleaseNotes({ force: true });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-releases-check-update")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-releases-check-update");
+    const labelSpan = btn?.querySelector?.("span");
+    const prevLabel = labelSpan ? labelSpan.textContent : "Check for Updates";
+    if (btn) btn.disabled = true;
+    if (labelSpan) labelSpan.textContent = "Checking...";
+    try {
+      const data = await fetchReleaseNotes({ force: true, checkRemote: true });
+      const st = data?.update_status;
+      if (st) {
+        if (st.update_available) {
+          showToast({
+            title: "Update Available",
+            message: `Update ${normalizeReleaseTag(st.latest_version)} available!`,
+            type: "info",
+          });
+        } else {
+          showToast({
+            title: "Up to Date",
+            message: `You're up to date on ${normalizeReleaseTag(st.current_version || data?.current_version)}`,
+            type: "success",
+          });
+        }
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+      if (labelSpan) labelSpan.textContent = prevLabel;
+    }
+  });
+
+  document.getElementById("view-releases")?.addEventListener("click", (e) => {
+    const railBtn = e.target?.closest?.(".release-rail-item[data-release-version]");
+    if (railBtn) {
+      const ver = railBtn.getAttribute("data-release-version");
+      if (ver) selectReleaseVersion(ver, true);
+      return;
+    }
+
+    const copyBtn = e.target?.closest?.(".btn-copy-release-md[data-release-version]");
+    if (copyBtn) {
+      const ver = normalizeReleaseVersion(copyBtn.getAttribute("data-release-version"));
+      const rel = (cachedReleasesData?.releases || []).find(
+        (r) => normalizeReleaseVersion(r.version || r.tag) === ver
+      );
+      if (rel) {
+        copyReleaseMarkdownToClipboard(rel.markdown || rel.overview || "", normalizeReleaseTag(ver));
+      }
+      return;
+    }
+
+    const openReaderBtn = e.target?.closest?.(".btn-open-in-reader[data-release-version]");
+    if (openReaderBtn) {
+      const ver = openReaderBtn.getAttribute("data-release-version");
+      if (ver) {
+        selectedReleaseVersion = normalizeReleaseVersion(ver);
+        setReleasesViewMode("split");
+        selectReleaseVersion(ver, true);
+      }
+      return;
+    }
+
+    const toggleBtn = e.target?.closest?.(".btn-timeline-toggle[data-release-version]");
+    if (toggleBtn) {
+      const ver = normalizeReleaseVersion(toggleBtn.getAttribute("data-release-version"));
+      const itemEl = toggleBtn.closest?.(".release-timeline-item");
+      const bodyEl = itemEl?.querySelector?.(".release-timeline-body");
+      if (bodyEl) {
+        const willExpand = bodyEl.classList.contains("hidden");
+        bodyEl.classList.toggle("hidden", !willExpand);
+        toggleBtn.setAttribute("aria-expanded", willExpand ? "true" : "false");
+        toggleBtn.textContent = willExpand ? "Collapse" : "Expand";
+        if (willExpand) {
+          releasesTimelineExpandedSet.add(ver);
+        } else {
+          releasesTimelineExpandedSet.delete(ver);
+        }
+      }
+    }
+  });
 }
 
 /* =========================================================================
@@ -11168,6 +12082,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const isSecurity = normTab === "security" || normTab === "network" || normTab === "firewall";
   const isBackups = normTab === "backups";
   const isCron = normTab === "cron" || normTab === "scheduler";
+  const isReleases = normTab === "releases" || normTab === "release-notes" || normTab === "changelog";
   currentViewTab = isRaid
     ? "raid"
     : isSecurity
@@ -11176,13 +12091,15 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
         ? "backups"
         : isCron
           ? "cron"
-          : isPackages
-            ? "packages"
-            : isProbes
-              ? "probes"
-              : isLogs
-                ? "logs"
-                : normTab || "overview";
+          : isReleases
+            ? "releases"
+            : isPackages
+              ? "packages"
+              : isProbes
+                ? "probes"
+                : isLogs
+                  ? "logs"
+                  : normTab || "overview";
 
   syncSidebarSubmenus(currentViewTab, true);
 
@@ -11200,6 +12117,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const packagesTab = document.getElementById("nav-tab-packages");
   const backupsTab = document.getElementById("nav-tab-backups");
   const cronTab = document.getElementById("nav-tab-cron");
+  const releaseNotesBtn = document.getElementById("nav-release-notes-btn");
 
   const overviewView = document.getElementById("view-overview");
   const raidView = document.getElementById("view-raid");
@@ -11215,6 +12133,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   const packagesView = document.getElementById("view-packages");
   const backupsView = document.getElementById("view-backups");
   const cronView = document.getElementById("view-cron");
+  const releasesView = document.getElementById("view-releases");
 
   const pageTitle = document.getElementById("page-title");
 
@@ -11246,6 +12165,8 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   backupsTab?.setAttribute("aria-selected", "false");
   cronTab?.classList.remove("active");
   cronTab?.setAttribute("aria-selected", "false");
+  releaseNotesBtn?.classList.remove("active");
+  releaseNotesBtn?.setAttribute("aria-selected", "false");
 
   overviewView?.classList.add("hidden");
   raidView?.classList.add("hidden");
@@ -11261,6 +12182,7 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
   packagesView?.classList.add("hidden");
   backupsView?.classList.add("hidden");
   cronView?.classList.add("hidden");
+  releasesView?.classList.add("hidden");
 
   // Automatically close mobile sidebar if opened (unless caller keeps drawer open for submenu selection)
   if (!opts.keepMobileDrawerOpen) {
@@ -11613,6 +12535,27 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("cron")) && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("backups")) && typeof fetchCronJobs === "function") {
       fetchCronJobs();
     }
+  } else if (isReleases) {
+    releaseNotesBtn?.classList.add("active");
+    releaseNotesBtn?.setAttribute("aria-selected", "true");
+    releasesView?.classList.remove("hidden");
+    if (pageTitle) pageTitle.textContent = "Release Notes & Changelog";
+
+    if (updateHash && typeof history?.replaceState === "function") {
+      const targetHash = selectedReleaseVersion
+        ? `#releases/${normalizeReleaseTag(selectedReleaseVersion)}`
+        : "#releases";
+      if (window.location.hash !== targetHash) {
+        history.replaceState(null, "", targetHash);
+      }
+    }
+
+    if (cachedReleasesData && typeof renderReleasesView === "function") {
+      renderReleasesView(cachedReleasesData);
+    }
+    if (isAuthenticated && !cachedReleasesData && !opts.skipFetch && typeof fetchReleaseNotes === "function") {
+      fetchReleaseNotes();
+    }
   } else {
     overviewTab?.classList.add("active");
     overviewTab?.setAttribute("aria-selected", "true");
@@ -11690,6 +12633,19 @@ function syncTabFromHash() {
     openVigilLogsModal();
   } else if (route === "notifications" || route === "notifications-logs") {
     switchViewTab("notifications", false);
+  } else if (
+    route === "releases" ||
+    route === "release-notes" ||
+    route === "changelog" ||
+    route.startsWith("releases/") ||
+    route.startsWith("release-notes/") ||
+    route.startsWith("changelog/")
+  ) {
+    const parts = route.split("/");
+    if (parts.length > 1 && parts[1]) {
+      selectedReleaseVersion = normalizeReleaseVersion(parts[1]);
+    }
+    switchViewTab("releases", false);
   } else {
     switchViewTab("overview", false);
   }
@@ -25154,6 +26110,28 @@ function initDashboard() {
     .getElementById("modal-toggle-changelog-btn")
     ?.addEventListener("click", toggleFullChangelog);
 
+  document
+    .getElementById("modal-open-release-notes-btn")
+    ?.addEventListener("click", () => {
+      closeUpdateModal();
+      switchViewTab("releases", true);
+    });
+
+  document
+    .getElementById("nav-release-notes-btn")
+    ?.addEventListener("click", () => switchViewTab("releases", true));
+
+  const versionBadgeEl = document.getElementById("version-badge");
+  versionBadgeEl?.addEventListener("click", () => switchViewTab("releases", true));
+  versionBadgeEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      switchViewTab("releases", true);
+    }
+  });
+
+  initReleasesViewEvents();
+
   const updateModal = document.getElementById("update-modal");
   updateModal?.addEventListener("click", (e) => {
     if (e.target === updateModal) {
@@ -25797,6 +26775,8 @@ function getActiveViewSearchInput() {
         : document.getElementById("users-search-input");
     case "containers":
       return currentDockerSubtab === "containers" ? document.getElementById("containers-search-input") : null;
+    case "releases":
+      return document.getElementById("releases-search-input");
     default:
       return null;
   }
@@ -25923,4 +26903,10 @@ if (typeof window !== "undefined") {
   window.closeStorageSnapshotModal = closeStorageSnapshotModal;
   window.handleCreateStorageSnapshotSubmit = handleCreateStorageSnapshotSubmit;
   window.handleDeleteStorageSnapshot = handleDeleteStorageSnapshot;
+  window.fetchReleaseNotes = fetchReleaseNotes;
+  window.renderReleasesView = renderReleasesView;
+  window.renderReleaseDetailCard = renderReleaseDetailCard;
+  window.selectReleaseVersion = selectReleaseVersion;
+  window.setReleasesViewMode = setReleasesViewMode;
+  window.formatReleaseInlineText = formatReleaseInlineText;
 }

@@ -3421,6 +3421,31 @@ def api_changelog(_user: str = Depends(require_auth)) -> dict[str, Any]:
     return {"changelog": main.get_full_changelog()}
 
 
+@app.get("/api/releases")
+async def api_releases(
+    q: str = Query(default=""),
+    bump_type: str = Query(default="all"),
+    category: str = Query(default="all"),
+    check_remote: bool = Query(default=False),
+    _user: str = Depends(require_auth),
+) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(
+            main.get_release_notes_data,
+            q=q,
+            bump_type=bump_type,
+            category=category,
+            check_remote=check_remote,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logging.exception("Unexpected error building release notes data")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to load release notes: {exc}"
+        ) from exc
+
+
 @app.post("/api/update/apply")
 def api_update_apply(
     request: Request,
