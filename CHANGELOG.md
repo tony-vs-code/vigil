@@ -2,6 +2,19 @@
 
 All notable changes to the SystemAlerts project are documented in this file.
 
+## [2.4.0] - 2026-12-30
+### Added
+- **Complete Live SSE Coverage (Zero Refresh)**: Extended backend SSE streaming (`api.py`, `main.py`) and frontend hydration (`static/app.js`) across Packages (`updates`, `installed`, `python` subtabs), full Storage telemetry (RAID, ZFS/Btrfs pools, mounted volumes, SMART disks, and hardware thermals with faster active-view cadence), subtab-aware Docker live updates (`images`, `volumes`, `networks`, `registries`, and cached `updates`), live Systemd Service Logs streaming (`service_logs` SSE event with modal subscribe/clear), and enriched initial snapshots (`services_summary`, `packages_summary`, `stream_meta`).
+- **Multi-Theme Redesign (`Carbon Obsidian`, `Midnight Slate`, `Clean Daylight`)**: Overhauled `static/styles.css` with refined neutral dark surfaces, crisp hairline borders, full light-mode component styling, theme-aware Canvas chart rendering, and a persistent `#btn-theme-toggle` switcher (`localStorage`).
+- **Neat Bento Overview & Unified Layout**: Upgraded Overview into an interactive 5-card KPI Health Strip (Storage, Containers, Alerts, Services, Packages with keyboard and click navigation) above a balanced 12-column Bento grid (full-width CPU/GPU cards with side-by-side Memory and Host/Network cards on desktop, cleanly collapsing on mobile), paired with a `56px` sticky topbar, `248px` sidebar with left-edge active indicator, and unified table/card polish.
+
+### Fixed
+- **Live Stream Status Pill & Zero-Clutter Chrome**: Replaced passive refresh controls and stale `"Updated HH:MM:SS"` timestamps with a sleek topbar Live Stream Status Pill (`#topbar-live-pill`) reflecting live cadence (`0.5s`/`1.0s`/`2.0s`), paused, and reconnecting states while preserving all on-demand action triggers and DOM contracts.
+- Added zero-flicker render fingerprinting (`hasRenderPayloadChanged`) across live tables/cards to eliminate redundant DOM rebuilds while preserving scroll, hover, and open dropdowns.
+- Added an exponential-backoff SSE reconnect watchdog (`scheduleSSEReconnect`) so dropped streams self-heal without manual page reloads.
+- Guarded backend SSE collectors so package and Docker update streams never block on slow remote registry/mirror requests inside the worker loop, and wired immediate mutation broadcasts across package and Docker resource actions.
+- Fixed brittle hardcoded `v2.2.0` enrichment assertions in `tests/test_release_notes.py` to validate dynamically against `RELEASE_NOTES.md`, and added comprehensive backend & Node VM frontend test coverage (`tests/test_live_zero_refresh.py`, `tests/test_ui_redesign_live.py`).
+
 ## [2.3.0] - 2026-12-15
 ### Added
 - Added a full-page **Release Notes & Changelog** view (`#view-releases` / `#releases`) accessible from the sidebar footer (**Release Notes** button), clicking the installed version badge (`vX.Y.Z`), jumping straight from the Software Update modal (**Open Full View**), or via URL deep-links (`#releases`, `#changelog`, `#releases/vX.Y.Z`).
