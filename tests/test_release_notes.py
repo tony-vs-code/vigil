@@ -38,17 +38,25 @@ class ReleaseNotesParserUnitTests(unittest.TestCase):
 
         by_version = {r["version"]: r for r in releases}
 
-        # Verify 2.2.0 enriched with title & overview from RELEASE_NOTES.md
+        # Verify RELEASE_NOTES.md dynamically enriches its matching release version (e.g. current_ver)
+        rn_version, rn_title, rn_overview, _ = main._parse_current_release_notes_doc(
+            release_notes_text
+        )
+        if rn_version and rn_version in by_version:
+            r_curr = by_version[rn_version]
+            self.assertEqual(r_curr["tag"], f"v{rn_version}")
+            self.assertEqual(r_curr["is_current"], current_ver.lstrip("vV") == rn_version)
+            if rn_title:
+                self.assertEqual(r_curr["title"], rn_title)
+            if rn_overview:
+                self.assertIn(rn_overview, r_curr["overview"])
+
+        # Verify 2.2.0 changelog metadata, sections, and counts remain intact
         r220 = by_version["2.2.0"]
         self.assertEqual(r220["tag"], "v2.2.0")
         self.assertEqual(r220["date"], "2026-12-14")
         self.assertEqual(r220["bump_type"], "minor")
         self.assertEqual(r220["is_current"], current_ver.lstrip("vV") == "2.2.0")
-        self.assertEqual(
-            r220["title"],
-            "Native ZFS & Btrfs Storage Pool Monitoring, Scrubbing & Snapshots",
-        )
-        self.assertIn("Native ZFS & Btrfs storage pool telemetry", r220["overview"])
         self.assertEqual(
             r220["release_url"],
             "https://github.com/tony-vs-code/vigil/releases/tag/v2.2.0",

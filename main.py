@@ -11682,6 +11682,52 @@ class DockerManager:
         details = self._get_remote_image_details(img)
         return details.get("platform_digest") or details.get("primary_digest")
 
+    def get_cached_updates(self) -> dict[str, Any]:
+        """Return cached Docker container update results without hitting remote registries."""
+        frequency = self.get_auto_update_config().get("frequency", "disabled")
+        with self._cache_lock:
+            now = time.time()
+            if self._updates_cache is not None:
+                cached_ts, cached_res = self._updates_cache
+                if isinstance(cached_res, dict):
+                    res = copy.deepcopy(cached_res)
+                    res["config"] = {"frequency": frequency}
+                    res["cached"] = True
+                    res["stale"] = (now - float(cached_ts)) >= self._updates_cache_ttl
+                    return res
+            legacy_cache = getattr(self, "_cached_updates", None)
+            if isinstance(legacy_cache, tuple) and len(legacy_cache) == 2:
+                cached_ts, cached_res = legacy_cache
+                if isinstance(cached_res, dict):
+                    res = copy.deepcopy(cached_res)
+                    res["config"] = {"frequency": frequency}
+                    res["cached"] = True
+                    res["stale"] = (now - float(cached_ts)) >= self._updates_cache_ttl
+                    return res
+                if isinstance(cached_res, list):
+                    return {
+                        "updates": copy.deepcopy(cached_res),
+                        "config": {"frequency": frequency},
+                        "cached": True,
+                        "stale": (now - float(cached_ts)) >= self._updates_cache_ttl,
+                    }
+            if isinstance(legacy_cache, dict):
+                res = copy.deepcopy(legacy_cache)
+                res["config"] = {"frequency": frequency}
+                res["cached"] = True
+                return res
+            if isinstance(legacy_cache, list):
+                return {
+                    "updates": copy.deepcopy(legacy_cache),
+                    "config": {"frequency": frequency},
+                    "cached": True,
+                }
+        return {
+            "updates": [],
+            "config": {"frequency": frequency},
+            "cached": False,
+        }
+
     def check_updates(self, force: bool = False) -> dict[str, Any]:
         frequency = self.get_auto_update_config().get("frequency", "disabled")
         if not self.is_running():

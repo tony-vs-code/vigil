@@ -12,7 +12,7 @@ import sqlite3
 from subprocess import CalledProcessError
 import threading
 import time
-from typing import Any, Iterable, Optional, Union
+from typing import Any, AsyncGenerator, Iterable, Optional, Union
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -148,6 +148,7 @@ _sse_subscriptions: dict[str, dict[str, Any]] = {}
 _sse_client_queues: dict[str, asyncio.Queue] = {}
 _last_sse_module_hashes: dict[str, str] = {}
 _last_sse_container_logs: dict[str, str] = {}
+_last_sse_service_logs: dict[str, str] = {}
 
 
 def parse_telemetry_interval(val: Optional[Union[float, str]]) -> Optional[float]:
@@ -250,10 +251,13 @@ async def live_telemetry_stream_worker(interval: float = 1.0) -> None:
                 sample = await asyncio.to_thread(main.get_live_telemetry_tick)
                 if "live_state_hub" in globals() and live_state_hub is not None:
                     live_state_hub._last_sample = sample
+                curr_interval = get_telemetry_stream_interval()
                 payload = {
                     "type": "telemetry",
                     "data": sample,
                     "sample": sample,
+                    "stream_interval": curr_interval,
+                    "stream_speed": get_telemetry_speed_name(curr_interval),
                     **sample,
                 }
                 _last_live_telemetry_broadcast = time.time()
@@ -660,6 +664,8 @@ class StreamSubscribeRequest(BaseModel):
     subtab: Optional[str] = None
     container_id: Optional[str] = None
     clear_logs: bool = False
+    service_name: Optional[str] = None
+    clear_service_logs: bool = False
     proc_sort: Optional[str] = None
     proc_limit: Optional[int] = None
     proc_q: Optional[str] = None
@@ -1057,6 +1063,20 @@ def _is_storage_pools_adaptive(storage_pools: Optional[dict[str, Any]]) -> bool:
 def _build_full_snapshot() -> dict[str, Any]:
     settings = main.get_app_settings()
     tz = settings.get("timezone", "UTC")
+    try:
+        services_summary = main.get_services_summary()
+    except Exception:
+        services_summary = {"running": 0, "failed": 0, "total": 0}
+    try:
+        packages_summary = main.package_manager.get_updates_summary()
+    except Exception:
+        packages_summary = {
+            "supported": False,
+            "total": 0,
+            "security_count": 0,
+            "reboot_required": False,
+        }
+    curr_interval = get_telemetry_stream_interval()
     return {
         "type": "snapshot",
         "boot_id": SERVER_BOOT_ID,
@@ -1073,7 +1093,13 @@ def _build_full_snapshot() -> dict[str, Any]:
             "timezone": tz,
         },
         "docker": main.docker_mgr.get_status(),
-        "services_summary": main.get_services_summary(),
+        "services_summary": services_summary,
+        "packages_summary": packages_summary,
+        "stream_meta": {
+            "interval": curr_interval,
+            "speed": get_telemetry_speed_name(curr_interval),
+            "server_time": time.time(),
+        },
     }
 
 
@@ -1099,12 +1125,29 @@ def _prune_orphan_sse_subscriptions(max_age: float = 300.0) -> None:
         _sse_subscriptions.pop(cid, None)
 
 
+def _normalize_docker_subtab(subtab: Any) -> str:
+    return str(subtab or "stacks").strip().lower() or "stacks"
+
+
+def _normalize_packages_subtab(subtab: Any) -> str:
+    raw = str(subtab or "").strip().lower()
+    return raw if raw in ("installed", "python") else "updates"
+
+
+def _fetch_service_logs_text(service_name: str, lines: int = 100) -> str:
+    raw = main.get_service_logs(service_name, lines=lines)
+    if isinstance(raw, list):
+        return "\n".join(str(line) for line in raw)
+    return str(raw or "")
+
+
 async def _build_module_update(
     module_name: str,
     proc_sort: Any = _UNSET,
     proc_limit: Any = _UNSET,
     proc_q: Any = _UNSET,
     log_params: Optional[dict[str, Any]] = None,
+    subtab: Any = None,
 ) -> dict[str, Any]:
     mod = (module_name or "").strip().lower()
     if mod == "system":
@@ -1114,9 +1157,21 @@ async def _build_module_update(
             "module": "system",
             "system": system_metrics,
         }
-    if mod in ("raid", "disks"):
+    if mod in ("raid", "disks", "storage"):
         raid = await asyncio.to_thread(_get_raid_summary)
         storage_pools = await asyncio.to_thread(main.get_storage_pools_overview)
+        try:
+            disks = await asyncio.to_thread(get_storage_metrics)
+        except Exception:
+            disks = []
+        try:
+            hardware_disks = await asyncio.to_thread(main.get_all_disks_smart_metrics)
+        except Exception:
+            hardware_disks = []
+        try:
+            thermals = await asyncio.to_thread(main.get_hardware_thermal_metrics)
+        except Exception:
+            thermals = {"cpu_package_c": None, "cores": [], "sensors": [], "fans": []}
         adaptive_fast = (
             raid.get("status") in ("recovering", "resyncing", "degraded")
             or _is_storage_pools_adaptive(storage_pools)
@@ -1132,6 +1187,9 @@ async def _build_module_update(
             "module": "raid",
             "raid": raid,
             "storage_pools": storage_pools,
+            "disks": disks,
+            "hardware_disks": hardware_disks,
+            "thermals": thermals,
             "adaptive_fast": adaptive_fast,
             "effective_interval": effective_interval,
         }
@@ -1160,7 +1218,7 @@ async def _build_module_update(
                 )
             except Exception:
                 container_stats = {}
-        return {
+        payload: dict[str, Any] = {
             "type": "module_update",
             "module": "docker",
             "docker": docker_status,
@@ -1168,6 +1226,77 @@ async def _build_module_update(
             "stacks": stacks,
             "container_stats": container_stats,
         }
+        subtab_norm = _normalize_docker_subtab(subtab) if subtab is not None else ""
+        if subtab_norm == "images":
+            try:
+                payload["images"] = await asyncio.to_thread(main.docker_mgr.list_images)
+            except Exception:
+                payload["images"] = []
+        elif subtab_norm == "volumes":
+            try:
+                payload["volumes"] = await asyncio.to_thread(main.docker_mgr.list_volumes)
+            except Exception:
+                payload["volumes"] = []
+        elif subtab_norm == "networks":
+            try:
+                payload["networks"] = await asyncio.to_thread(main.docker_mgr.list_networks)
+            except Exception:
+                payload["networks"] = []
+        elif subtab_norm == "registries":
+            try:
+                payload["registries"] = await asyncio.to_thread(main.list_container_registries)
+            except Exception:
+                payload["registries"] = []
+        elif subtab_norm == "updates":
+            try:
+                if hasattr(main.docker_mgr, "get_cached_updates"):
+                    payload["updates"] = await asyncio.to_thread(main.docker_mgr.get_cached_updates)
+                else:
+                    payload["updates"] = {"updates": [], "config": {"frequency": "disabled"}, "cached": False}
+            except Exception:
+                payload["updates"] = {"updates": [], "config": {"frequency": "disabled"}, "cached": False}
+        return payload
+    if mod in ("packages", "updates", "apt", "dpkg"):
+        try:
+            packages_summary = await asyncio.to_thread(main.package_manager.get_updates_summary)
+        except Exception:
+            packages_summary = {
+                "supported": False,
+                "total": 0,
+                "security_count": 0,
+                "reboot_required": False,
+            }
+        try:
+            reboot = await asyncio.to_thread(main.package_manager.get_reboot_status)
+        except Exception:
+            reboot = {"reboot_required": False, "message": "No reboot required", "packages": []}
+        try:
+            updates = await asyncio.to_thread(main.package_manager.get_available_updates, False)
+        except Exception:
+            updates = {"updates": [], "total_updates": 0, "security_updates": 0, "standard_updates": 0}
+        pkg_payload: dict[str, Any] = {
+            "type": "module_update",
+            "module": "packages",
+            "packages_summary": packages_summary,
+            "updates": updates,
+            "reboot": reboot,
+        }
+        pkg_subtab = _normalize_packages_subtab(subtab)
+        if pkg_subtab == "installed":
+            try:
+                pkg_payload["installed"] = await asyncio.to_thread(
+                    main.package_manager.get_installed_packages, "", 50, 1
+                )
+            except Exception:
+                pkg_payload["installed"] = {"supported": False, "packages": [], "total": 0, "page": 1, "limit": 50, "pages": 1}
+        elif pkg_subtab == "python":
+            try:
+                pkg_payload["python"] = await asyncio.to_thread(
+                    main.package_manager.get_python_packages, False
+                )
+            except Exception:
+                pkg_payload["python"] = {"packages": [], "summary": {"total": 0}}
+        return pkg_payload
     if mod in ("docker", "containers"):
         docker_status = await asyncio.to_thread(main.docker_mgr.get_status)
         return {
@@ -1347,6 +1476,10 @@ _VIEW_TO_MODULE_MAP: dict[str, str] = {
     "disks": "raid",
     "raid": "raid",
     "notifications": "notifications",
+    "packages": "packages",
+    "updates": "packages",
+    "apt": "packages",
+    "dpkg": "packages",
 }
 
 
@@ -1356,12 +1489,12 @@ def _map_view_to_module(view: str) -> Optional[str]:
 
 
 def _strip_volatile_timestamps(obj: Any) -> Any:
-    """Recursively strip volatile 'timestamp' keys before payload hashing."""
+    """Recursively strip volatile timestamp keys before payload hashing."""
     if isinstance(obj, dict):
         return {
             k: _strip_volatile_timestamps(v)
             for k, v in obj.items()
-            if k != "timestamp"
+            if k not in ("timestamp", "checked_at")
         }
     if isinstance(obj, (list, tuple)):
         return [_strip_volatile_timestamps(item) for item in obj]
@@ -1400,7 +1533,7 @@ async def _emit_sse_module_if_changed(
 
 
 async def live_sse_views_worker() -> None:
-    """Background worker emitting hash-diffed module updates and container logs to SSE clients."""
+    """Background worker emitting hash-diffed module updates and container/service logs to SSE clients."""
     elapsed = {
         "system": 0.0,
         "raid": 0.0,
@@ -1408,9 +1541,11 @@ async def live_sse_views_worker() -> None:
         "docker": 0.0,
         "processes": 0.0,
         "docker_full": 0.0,
+        "packages": 0.0,
         "host_logs": 0.0,
         "view_modules": 0.0,
         "logs": 0.0,
+        "service_logs": 0.0,
     }
     last_raid_status = "unknown"
     last_raid_adaptive = False
@@ -1429,6 +1564,7 @@ async def live_sse_views_worker() -> None:
             if sse_manager.subscriber_count == 0:
                 _last_sse_module_hashes.clear()
                 _last_sse_container_logs.clear()
+                _last_sse_service_logs.clear()
                 for key in elapsed:
                     elapsed[key] = 0.0
                 await asyncio.sleep(1.0)
@@ -1462,7 +1598,10 @@ async def live_sse_views_worker() -> None:
             module_mapped_queues: dict[str, list[asyncio.Queue]] = {}
             proc_groups: dict[tuple[str, int, Optional[str]], list[asyncio.Queue]] = {}
             log_groups: dict[tuple[str, str, str, str, str, str, int], list[asyncio.Queue]] = {}
+            docker_groups: dict[str, list[asyncio.Queue]] = {}
+            pkg_groups: dict[str, list[asyncio.Queue]] = {}
             container_log_queues: dict[str, list[asyncio.Queue]] = {}
+            service_log_queues: dict[str, list[asyncio.Queue]] = {}
 
             for cid, sub in subs_items:
                 mod = _map_view_to_module(str(sub.get("view") or ""))
@@ -1498,6 +1637,16 @@ async def live_sse_views_worker() -> None:
                         l_list = log_groups.setdefault(l_key, [])
                         if q_for_cid is not None:
                             l_list.append(q_for_cid)
+                    elif mod == "docker_full":
+                        d_subtab = _normalize_docker_subtab(sub.get("subtab"))
+                        d_list = docker_groups.setdefault(d_subtab, [])
+                        if q_for_cid is not None:
+                            d_list.append(q_for_cid)
+                    elif mod == "packages":
+                        p_subtab = _normalize_packages_subtab(sub.get("subtab"))
+                        pk_list = pkg_groups.setdefault(p_subtab, [])
+                        if q_for_cid is not None:
+                            pk_list.append(q_for_cid)
 
                 c_id_val = str(sub.get("container_id") or "").strip()
                 if c_id_val:
@@ -1505,7 +1654,14 @@ async def live_sse_views_worker() -> None:
                     if q_for_cid is not None:
                         c_list.append(q_for_cid)
 
+                svc_val = str(sub.get("service_name") or "").strip()
+                if svc_val:
+                    s_list = service_log_queues.setdefault(svc_val, [])
+                    if q_for_cid is not None:
+                        s_list.append(q_for_cid)
+
             active_container_ids = set(container_log_queues.keys())
+            active_service_names = set(service_log_queues.keys())
 
             active_proc_hash_keys = {
                 f"processes:{p_sort}:{p_limit}:{p_q or ''}"
@@ -1539,22 +1695,61 @@ async def live_sse_views_worker() -> None:
             else:
                 elapsed["processes"] = 0.0
 
+            active_docker_hash_keys = {
+                f"docker_full:{d_subtab}" for d_subtab in docker_groups
+            }
+            for stale_key in [
+                k
+                for k in list(_last_sse_module_hashes)
+                if k.startswith("docker_full:") and k not in active_docker_hash_keys
+            ]:
+                _last_sse_module_hashes.pop(stale_key, None)
+
             ran_docker_full_this_tick = False
             if "docker_full" in active_view_modules:
                 docker_full_interval = max(1.5, stream_interval * 2.0)
                 if elapsed["docker_full"] >= docker_full_interval:
                     elapsed["docker_full"] = 0.0
-                    target_queues = [
-                        *module_mapped_queues.get("docker_full", []),
-                        *unmapped_queues,
-                    ]
-                    if target_queues:
+                    for d_subtab, mapped_queues in docker_groups.items():
+                        target_queues = [*mapped_queues, *unmapped_queues]
+                        if not target_queues:
+                            continue
                         await _emit_sse_module_if_changed(
-                            "docker_full", target_queues=target_queues
+                            "docker_full",
+                            target_queues=target_queues,
+                            hash_key=f"docker_full:{d_subtab}",
+                            build_kwargs={"subtab": d_subtab},
                         )
                     ran_docker_full_this_tick = True
             else:
                 elapsed["docker_full"] = 0.0
+
+            active_pkg_hash_keys = {
+                f"packages:{p_subtab}" for p_subtab in pkg_groups
+            }
+            for stale_key in [
+                k
+                for k in list(_last_sse_module_hashes)
+                if k.startswith("packages:") and k not in active_pkg_hash_keys
+            ]:
+                _last_sse_module_hashes.pop(stale_key, None)
+
+            if "packages" in active_view_modules:
+                packages_interval = max(8.0, stream_interval * 8.0)
+                if elapsed["packages"] >= packages_interval:
+                    elapsed["packages"] = 0.0
+                    for p_subtab, mapped_queues in pkg_groups.items():
+                        target_queues = [*mapped_queues, *unmapped_queues]
+                        if not target_queues:
+                            continue
+                        await _emit_sse_module_if_changed(
+                            "packages",
+                            target_queues=target_queues,
+                            hash_key=f"packages:{p_subtab}",
+                            build_kwargs={"subtab": p_subtab},
+                        )
+            else:
+                elapsed["packages"] = 0.0
 
             active_log_hash_keys = {
                 f"logs:{l_source}:{l_unit}:{l_file}:{l_severity}:{l_since}:{l_q}:{l_limit}"
@@ -1626,6 +1821,13 @@ async def live_sse_views_worker() -> None:
                 if adaptive_fast and base_raid_interval > 0
                 else base_raid_interval
             )
+            if "raid" in active_view_modules:
+                active_raid_interval = max(2.0, stream_interval * 2.5)
+                raid_interval = (
+                    min(raid_interval, active_raid_interval)
+                    if raid_interval > 0
+                    else active_raid_interval
+                )
             if raid_interval > 0 and elapsed["raid"] >= raid_interval:
                 elapsed["raid"] = 0.0
                 raid_payload = await _emit_sse_module_if_changed("raid")
@@ -1684,6 +1886,43 @@ async def live_sse_views_worker() -> None:
                         )
             elif not active_container_ids:
                 elapsed["logs"] = 0.0
+
+            for stale_svc in [
+                svc for svc in _last_sse_service_logs if svc not in active_service_names
+            ]:
+                _last_sse_service_logs.pop(stale_svc, None)
+
+            if active_service_names and elapsed["service_logs"] >= 2.0:
+                elapsed["service_logs"] = 0.0
+                for svc in sorted(active_service_names):
+                    try:
+                        logs_text = await asyncio.to_thread(
+                            _fetch_service_logs_text,
+                            svc,
+                            100,
+                        )
+                        if _last_sse_service_logs.get(svc) != logs_text:
+                            _last_sse_service_logs[svc] = logs_text
+                            target_queues = [
+                                *service_log_queues.get(svc, []),
+                                *unmapped_queues,
+                            ]
+                            if target_queues:
+                                await sse_manager.send_to_queues(
+                                    target_queues,
+                                    "service_logs",
+                                    {
+                                        "type": "service_logs",
+                                        "service_name": svc,
+                                        "logs": logs_text,
+                                    },
+                                )
+                    except Exception as exc:
+                        logging.debug(
+                            f"Live SSE views worker service logs error ({svc}): {exc}"
+                        )
+            elif not active_service_names:
+                elapsed["service_logs"] = 0.0
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -1694,19 +1933,54 @@ async def live_sse_views_worker() -> None:
                 break
 
 
-async def _broadcast_module(module_name: str) -> None:
+async def _broadcast_module(module_name: str, subtab: Optional[str] = None) -> None:
     try:
         is_mocked = hasattr(sse_manager.broadcast, "assert_called") or hasattr(sse_manager.broadcast, "mock")
         if not ws_manager.active_connections and sse_manager.subscriber_count == 0 and not is_mocked:
             return
-        payload = await _build_module_update(module_name)
+        mod = (module_name or "").strip().lower()
+        payload = await _build_module_update(module_name, subtab=subtab)
         if ws_manager.active_connections:
             await ws_manager.broadcast(payload)
         if sse_manager.subscriber_count > 0 or is_mocked:
-            mod = (module_name or "").strip().lower()
-            if mod:
+            if (
+                mod in ("docker_full", "packages")
+                and subtab is None
+                and not is_mocked
+                and _sse_client_queues
+            ):
+                default_st = "updates" if mod == "packages" else "stacks"
+                subtab_payloads: dict[str, dict[str, Any]] = {default_st: payload}
+                unmapped_queues = _get_unmapped_sse_queues()
+                for cid, q in list(_sse_client_queues.items()):
+                    sub = _sse_subscriptions.get(cid, {})
+                    if _map_view_to_module(str(sub.get("view") or "")) == mod:
+                        st = (
+                            _normalize_packages_subtab(sub.get("subtab"))
+                            if mod == "packages"
+                            else _normalize_docker_subtab(sub.get("subtab"))
+                        )
+                        if st not in subtab_payloads:
+                            subtab_payloads[st] = await _build_module_update(
+                                module_name, subtab=st
+                            )
+                        st_payload = subtab_payloads[st]
+                        _last_sse_module_hashes[f"{mod}:{st}"] = _compute_module_payload_hash(
+                            st_payload
+                        )
+                        await sse_manager.send_to_queues([q], "module_update", st_payload)
+                    else:
+                        await sse_manager.send_to_queues([q], "module_update", payload)
+                if unmapped_queues:
+                    await sse_manager.send_to_queues(
+                        unmapped_queues, "module_update", payload
+                    )
                 _last_sse_module_hashes[mod] = _compute_module_payload_hash(payload)
-            await sse_manager.broadcast("module_update", payload)
+            else:
+                if mod:
+                    dedup_key = f"{mod}:{subtab}" if subtab else mod
+                    _last_sse_module_hashes[dedup_key] = _compute_module_payload_hash(payload)
+                await sse_manager.broadcast("module_update", payload)
     except Exception as exc:
         logging.debug(f"Broadcast module '{module_name}' error: {exc}")
 
@@ -2750,6 +3024,7 @@ def _upsert_sse_subscription(
         "view": existing.get("view", "overview"),
         "subtab": existing.get("subtab", "stacks"),
         "container_id": existing.get("container_id"),
+        "service_name": existing.get("service_name"),
         "proc_sort": existing.get("proc_sort", "cpu"),
         "proc_limit": existing.get("proc_limit", 50),
         "proc_q": existing.get("proc_q"),
@@ -2976,6 +3251,14 @@ async def set_stream_subscribe_endpoint(
     elif payload.container_id and payload.container_id.strip():
         entry["container_id"] = payload.container_id.strip()
 
+    if payload.clear_service_logs or (
+        "service_name" in payload.model_fields_set
+        and not (payload.service_name or "").strip()
+    ):
+        entry["service_name"] = None
+    elif payload.service_name and payload.service_name.strip():
+        entry["service_name"] = payload.service_name.strip()
+
     target_mod = _map_view_to_module(entry["view"])
     unmapped_queues = _get_unmapped_sse_queues()
     if target_mod and sse_manager.subscriber_count > 0:
@@ -3012,6 +3295,14 @@ async def set_stream_subscribe_endpoint(
                 f"{c_log_params['since']}:{c_log_params['q']}:{c_log_params['limit']}"
             )
             dedup_key = f"logs:{sig}"
+        elif target_mod == "docker_full":
+            d_subtab = _normalize_docker_subtab(entry.get("subtab"))
+            mod_payload = await _build_module_update("docker_full", subtab=d_subtab)
+            dedup_key = f"docker_full:{d_subtab}"
+        elif target_mod == "packages":
+            p_subtab = _normalize_packages_subtab(entry.get("subtab"))
+            mod_payload = await _build_module_update("packages", subtab=p_subtab)
+            dedup_key = f"packages:{p_subtab}"
         else:
             mod_payload = await _build_module_update(target_mod)
             dedup_key = target_mod
@@ -3058,6 +3349,34 @@ async def set_stream_subscribe_endpoint(
         except Exception as exc:
             logging.debug(f"Error fetching subscribed SSE container logs: {exc}")
 
+    if entry["service_name"] and sse_manager.subscriber_count > 0:
+        try:
+            svc_logs_text = await asyncio.to_thread(
+                _fetch_service_logs_text,
+                entry["service_name"],
+                100,
+            )
+            _last_sse_service_logs[entry["service_name"]] = svc_logs_text
+            svc_logs_payload = {
+                "type": "service_logs",
+                "service_name": entry["service_name"],
+                "logs": svc_logs_text,
+            }
+            if cid in _sse_client_queues:
+                await sse_manager.send_to_queues(
+                    [_sse_client_queues[cid], *unmapped_queues],
+                    "service_logs",
+                    svc_logs_payload,
+                )
+            elif unmapped_queues:
+                await sse_manager.send_to_queues(
+                    unmapped_queues, "service_logs", svc_logs_payload
+                )
+            elif not _sse_client_queues:
+                await sse_manager.broadcast("service_logs", svc_logs_payload)
+        except Exception as exc:
+            logging.debug(f"Error fetching subscribed SSE service logs: {exc}")
+
     return {
         "status": "ok",
         "client_id": cid,
@@ -3065,6 +3384,7 @@ async def set_stream_subscribe_endpoint(
         "subtab": entry["subtab"],
         "module": target_mod,
         "container_id": entry["container_id"],
+        "service_name": entry["service_name"],
         "proc_sort": entry["proc_sort"],
         "proc_limit": entry["proc_limit"],
         "proc_q": entry["proc_q"],
@@ -3912,11 +4232,13 @@ async def api_docker_pull_image(
         raise HTTPException(status_code=400, detail="Image tag is required")
     registry_id = (payload.registry_id or "").strip() or None
     try:
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             main.docker_manager.pull_image,
             image_name,
             registry_id=registry_id,
         )
+        await _broadcast_module("docker_full")
+        return res
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -3932,9 +4254,11 @@ async def api_docker_remove_image(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             main.docker_manager.remove_image, id, force=force
         )
+        await _broadcast_module("docker_full")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -3949,9 +4273,11 @@ async def api_docker_prune_images(
 ) -> dict[str, Any]:
     prune_all = all or (payload.all if payload else False)
     try:
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             main.docker_manager.prune_images, all_images=prune_all
         )
+        await _broadcast_module("docker_full")
+        return res
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -4059,11 +4385,13 @@ async def api_docker_updates_apply(
     containers = payload.containers if payload else None
     stacks = payload.stacks if payload else None
     try:
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             main.docker_manager.apply_updates,
             containers=containers,
             stacks=stacks,
         )
+        await _broadcast_module("docker_full")
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
@@ -4143,17 +4471,18 @@ def api_docker_list_registries(
 
 
 @app.post("/api/docker/registries", status_code=201)
-def api_docker_create_registry(
+async def api_docker_create_registry(
     payload: ContainerRegistryCreateRequest,
     request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     try:
-        registry = main.create_container_registry(payload.model_dump())
+        registry = await asyncio.to_thread(main.create_container_registry, payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    main.record_audit_event(
+    await asyncio.to_thread(
+        main.record_audit_event,
         "docker.registry.create",
         f"Added container registry '{registry['name']}' ({registry['url']})",
         actor=_user,
@@ -4166,6 +4495,7 @@ def api_docker_create_registry(
             "token_configured": registry["token_configured"],
         },
     )
+    await _broadcast_module("docker_full")
     return {"success": True, "registry": registry}
 
 
@@ -4238,7 +4568,7 @@ def api_docker_get_registry(
 
 
 @app.put("/api/docker/registries/{registry_id}")
-def api_docker_update_registry(
+async def api_docker_update_registry(
     registry_id: str,
     payload: ContainerRegistryUpdateRequest,
     request: Request,
@@ -4246,13 +4576,14 @@ def api_docker_update_registry(
 ) -> dict[str, Any]:
     updates = payload.model_dump(exclude_unset=True)
     try:
-        updated = main.update_container_registry(registry_id, updates)
+        updated = await asyncio.to_thread(main.update_container_registry, registry_id, updates)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    main.record_audit_event(
+    await asyncio.to_thread(
+        main.record_audit_event,
         "docker.registry.update",
         f"Updated container registry '{updated['name']}' ({updated['url']})",
         actor=_user,
@@ -4263,24 +4594,26 @@ def api_docker_update_registry(
             "updated_fields": sorted(updates.keys()),
         },
     )
+    await _broadcast_module("docker_full")
     return {"success": True, "registry": updated}
 
 
 @app.delete("/api/docker/registries/{registry_id}")
-def api_docker_delete_registry(
+async def api_docker_delete_registry(
     registry_id: str,
     request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
-    existing = main.get_container_registry(registry_id)
+    existing = await asyncio.to_thread(main.get_container_registry, registry_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Container registry not found")
 
-    deleted = main.delete_container_registry(registry_id)
+    deleted = await asyncio.to_thread(main.delete_container_registry, registry_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Container registry not found")
 
-    main.record_audit_event(
+    await asyncio.to_thread(
+        main.record_audit_event,
         "docker.registry.delete",
         f"Deleted container registry '{existing['name']}' ({existing['url']})",
         actor=_user,
@@ -4292,6 +4625,7 @@ def api_docker_delete_registry(
             "url": existing["url"],
         },
     )
+    await _broadcast_module("docker_full")
     return {"success": True, "deleted": registry_id}
 
 
@@ -4486,9 +4820,27 @@ def api_packages_updates(
         raise HTTPException(status_code=500, detail=f"Error checking package updates: {exc}")
 
 
+async def _stream_package_upgrade_and_broadcast(
+    stream_obj: Any,
+    *,
+    broadcast_on_finish: bool = True,
+) -> AsyncGenerator[str, None]:
+    """Yield streaming package upgrade output and broadcast a packages refresh on completion."""
+    try:
+        if hasattr(stream_obj, "__aiter__"):
+            async for chunk in stream_obj:
+                yield chunk
+        else:
+            for chunk in stream_obj:
+                yield chunk
+    finally:
+        if broadcast_on_finish:
+            await _broadcast_module("packages")
+
+
 @app.post("/api/packages/refresh")
 @app.post("/api/packages/check")
-def api_packages_refresh(
+async def api_packages_refresh(
     request: Request,
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
@@ -4499,8 +4851,13 @@ def api_packages_refresh(
             if _accepts_kwarg(main.package_manager.refresh_repositories, "session_key")
             else {}
         )
-        refresh_res = main.package_manager.refresh_repositories(**kwargs)
-        updates_res = main.package_manager.get_available_updates(force=True)
+        refresh_res = await asyncio.to_thread(
+            main.package_manager.refresh_repositories, **kwargs
+        )
+        updates_res = await asyncio.to_thread(
+            main.package_manager.get_available_updates, True
+        )
+        await _broadcast_module("packages")
         return {
             "success": bool(refresh_res.get("success", False)),
             "refresh": refresh_res,
@@ -4542,7 +4899,7 @@ class PackageUpgradeRequest(BaseModel):
 
 
 @app.post("/api/packages/upgrade", response_model=None)
-def api_packages_upgrade(
+async def api_packages_upgrade(
     req: PackageUpgradeRequest,
     request: Request,
     stream: bool = Query(default=False),
@@ -4564,7 +4921,8 @@ def api_packages_upgrade(
                 if req.packages
                 else "all packages"
             )
-            main.record_audit_event(
+            await asyncio.to_thread(
+                main.record_audit_event,
                 "packages.upgrade",
                 f"Streaming upgrade of {target_desc} initiated",
                 actor=_user,
@@ -4576,8 +4934,11 @@ def api_packages_upgrade(
             else {}
         )
         return StreamingResponse(
-            main.package_manager.run_upgrade_stream(
-                packages=req.packages, dry_run=req.dry_run, **stream_kwargs
+            _stream_package_upgrade_and_broadcast(
+                main.package_manager.run_upgrade_stream(
+                    packages=req.packages, dry_run=req.dry_run, **stream_kwargs
+                ),
+                broadcast_on_finish=not req.dry_run,
             ),
             media_type="text/plain; charset=utf-8",
         )
@@ -4587,8 +4948,11 @@ def api_packages_upgrade(
             if _accepts_kwarg(main.package_manager.run_upgrade, "session_key")
             else {}
         )
-        res = main.package_manager.run_upgrade(
-            packages=req.packages, dry_run=req.dry_run, **upgrade_kwargs
+        res = await asyncio.to_thread(
+            main.package_manager.run_upgrade,
+            packages=req.packages,
+            dry_run=req.dry_run,
+            **upgrade_kwargs,
         )
         if not req.dry_run:
             target_desc = (
@@ -4597,12 +4961,14 @@ def api_packages_upgrade(
                 else "all packages"
             )
             status_desc = "succeeded" if res.get("success") else "failed"
-            main.record_audit_event(
+            await asyncio.to_thread(
+                main.record_audit_event,
                 "packages.upgrade",
                 f"Upgrade of {target_desc} {status_desc}",
                 actor=_user,
                 severity="info" if res.get("success") else "warning",
             )
+            await _broadcast_module("packages")
         return res
     except main.PrivilegeRequiredError:
         raise
@@ -4613,7 +4979,7 @@ def api_packages_upgrade(
 
 
 @app.post("/api/packages/upgrade/stream")
-def api_packages_upgrade_stream(
+async def api_packages_upgrade_stream(
     req: PackageUpgradeRequest,
     request: Request,
     _user: str = Depends(require_auth),
@@ -4632,7 +4998,8 @@ def api_packages_upgrade_stream(
             if req.packages
             else "all packages"
         )
-        main.record_audit_event(
+        await asyncio.to_thread(
+            main.record_audit_event,
             "packages.upgrade",
             f"Streaming upgrade of {target_desc} initiated",
             actor=_user,
@@ -4644,8 +5011,11 @@ def api_packages_upgrade_stream(
         else {}
     )
     return StreamingResponse(
-        main.package_manager.run_upgrade_stream(
-            packages=req.packages, dry_run=req.dry_run, **stream_kwargs
+        _stream_package_upgrade_and_broadcast(
+            main.package_manager.run_upgrade_stream(
+                packages=req.packages, dry_run=req.dry_run, **stream_kwargs
+            ),
+            broadcast_on_finish=not req.dry_run,
         ),
         media_type="text/plain; charset=utf-8",
     )
@@ -4674,7 +5044,9 @@ async def api_packages_python_check(
     _user: str = Depends(require_auth),
 ) -> dict[str, Any]:
     try:
-        return await asyncio.to_thread(main.package_manager.get_python_packages, True)
+        res = await asyncio.to_thread(main.package_manager.get_python_packages, True)
+        await _broadcast_module("packages")
+        return res
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error checking Python package updates: {exc}")
 
@@ -4702,7 +5074,8 @@ async def api_packages_python_upgrade(
                 if req.packages
                 else "all packages"
             )
-            main.record_audit_event(
+            await asyncio.to_thread(
+                main.record_audit_event,
                 "packages.python.upgrade",
                 f"Streaming Python upgrade of {target_desc} initiated",
                 actor=_user,
@@ -4714,11 +5087,14 @@ async def api_packages_python_upgrade(
             else {}
         )
         return StreamingResponse(
-            main.package_manager.upgrade_python_packages_stream(
-                packages=req.packages,
-                dry_run=req.dry_run,
-                restart_service=req.restart_service,
-                **stream_kwargs,
+            _stream_package_upgrade_and_broadcast(
+                main.package_manager.upgrade_python_packages_stream(
+                    packages=req.packages,
+                    dry_run=req.dry_run,
+                    restart_service=req.restart_service,
+                    **stream_kwargs,
+                ),
+                broadcast_on_finish=not req.dry_run,
             ),
             media_type="text/plain; charset=utf-8",
         )
@@ -4742,12 +5118,14 @@ async def api_packages_python_upgrade(
                 else "all packages"
             )
             status_desc = "succeeded" if res.get("success") else "failed"
-            main.record_audit_event(
+            await asyncio.to_thread(
+                main.record_audit_event,
                 "packages.python.upgrade",
                 f"Python upgrade of {target_desc} {status_desc}",
                 actor=_user,
                 severity="info" if res.get("success") else "warning",
             )
+            await _broadcast_module("packages")
         return res
     except main.PrivilegeRequiredError:
         raise
@@ -4758,7 +5136,7 @@ async def api_packages_python_upgrade(
 
 
 @app.post("/api/packages/python/upgrade/stream")
-def api_packages_python_upgrade_stream(
+async def api_packages_python_upgrade_stream(
     req: PythonPackageUpgradeRequest,
     request: Request,
     _user: str = Depends(require_auth),
@@ -4777,7 +5155,8 @@ def api_packages_python_upgrade_stream(
             if req.packages
             else "all packages"
         )
-        main.record_audit_event(
+        await asyncio.to_thread(
+            main.record_audit_event,
             "packages.python.upgrade",
             f"Streaming Python upgrade of {target_desc} initiated",
             actor=_user,
@@ -4789,11 +5168,14 @@ def api_packages_python_upgrade_stream(
         else {}
     )
     return StreamingResponse(
-        main.package_manager.upgrade_python_packages_stream(
-            packages=req.packages,
-            dry_run=req.dry_run,
-            restart_service=req.restart_service,
-            **stream_kwargs,
+        _stream_package_upgrade_and_broadcast(
+            main.package_manager.upgrade_python_packages_stream(
+                packages=req.packages,
+                dry_run=req.dry_run,
+                restart_service=req.restart_service,
+                **stream_kwargs,
+            ),
+            broadcast_on_finish=not req.dry_run,
         ),
         media_type="text/plain; charset=utf-8",
     )

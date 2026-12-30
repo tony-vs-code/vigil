@@ -8615,29 +8615,27 @@ class TestModernizedUIContractsAndTelemetry(unittest.TestCase):
         self.assertIn('id="system-metrics-heading" class="sr-only"', self.index_html)
         self.assertIn('class="metrics-grid overview-flow-grid"', self.index_html)
 
-        # 2. Absence of card chrome on overview metric cards in HTML (no .card class)
-        self.assertIn('<article class="metric-card" id="cpu-metric-card">', self.index_html)
-        self.assertNotIn('<article class="card metric-card" id="cpu-metric-card">', self.index_html)
-        self.assertIn('<article class="metric-card" id="memory-metric-card">', self.index_html)
-        self.assertNotIn('<article class="card metric-card" id="memory-metric-card">', self.index_html)
-        self.assertIn('<article class="metric-card" id="host-platform-card">', self.index_html)
-        self.assertNotIn('<article class="card metric-card" id="host-platform-card">', self.index_html)
+        # 2. Bento Overview card styling on overview metric cards in HTML (.card.metric-card)
+        self.assertIn('<article class="card metric-card" id="cpu-metric-card">', self.index_html)
+        self.assertIn('<article class="card metric-card hidden" id="gpu-metric-card"', self.index_html)
+        self.assertIn('<article class="card metric-card" id="memory-metric-card">', self.index_html)
+        self.assertIn('<article class="card metric-card" id="host-platform-card">', self.index_html)
 
-        # 3. Flat Status Ribbon (no card chrome)
+        # 3. Interactive Overview KPI Health Strip (flat container with interactive KPI cards)
         self.assertIn('class="overview-status-ribbon overview-cockpit-grid overview-ribbon-flat"', self.index_html)
 
         # 4. Storage card preserved with hidden class and style for contract compatibility
         self.assertIn('id="storage-metric-card"', self.index_html)
         self.assertIn('class="card metric-card hidden" id="storage-metric-card" style="display: none;" aria-hidden="true"', self.index_html)
 
-        # 5. CSS Invariants: Chrome-less styling for overview telemetry objects
+        # 5. CSS Invariants: Unified Bento card styling for overview telemetry objects
         self.assertIn(".overview-flow-grid > .metric-card", css_text)
         metric_card_rule = re.search(r'\.overview-flow-grid > \.metric-card\s*\{([^}]+)\}', css_text)
         self.assertIsNotNone(metric_card_rule, ".overview-flow-grid > .metric-card rule must be defined in CSS")
         rule_content = metric_card_rule.group(1)
-        self.assertIn("background: transparent;", rule_content)
-        self.assertIn("border: none;", rule_content)
-        self.assertIn("box-shadow: none;", rule_content)
+        self.assertIn("background: var(--bg-card);", rule_content)
+        self.assertIn("border: 1px solid var(--border-subtle);", rule_content)
+        self.assertIn("box-shadow: var(--shadow-card);", rule_content)
 
         ribbon_rule = re.search(r'\.overview-status-ribbon\.overview-ribbon-flat\s*\{([^}]+)\}', css_text)
         self.assertIsNotNone(ribbon_rule, ".overview-status-ribbon.overview-ribbon-flat rule must be defined in CSS")
