@@ -41,6 +41,7 @@ let currentDockerSubtab = "stacks";
 let dockerStatusCache = null;
 let activeLogContainerId = null;
 let activeLogContainerName = "";
+let activeLogServiceName = null;
 let logsTimerId = null;
 let activeTerminalContainerId = null;
 let activeTerminalContainerName = "";
@@ -70,6 +71,7 @@ let terminalRenderScheduled = false;
 let cachedDockerContainers = [];
 let cachedDockerStacks = [];
 let cachedDockerVolumes = [];
+let cachedDockerNetworks = [];
 let cachedDockerUpdates = null;
 let cachedDockerContainerStats = {};
 let isContainersTableHovered = false;
@@ -393,6 +395,158 @@ let lastDockerUpdatesRenderKey = "";
 let lastSystemNetSample = null;
 
 const liveSliceUpdatedAt = {};
+
+const VIGIL_THEMES = ["obsidian", "slate", "light"];
+const VIGIL_THEME_LABELS = { obsidian: "Obsidian", slate: "Slate", light: "Light" };
+let currentVigilTheme = (() => {
+  try {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("vigil_theme") : null;
+    return VIGIL_THEMES.includes(saved) ? saved : "obsidian";
+  } catch {
+    return "obsidian";
+  }
+})();
+
+function getCurrentVigilTheme() {
+  if (typeof document !== "undefined" && document.documentElement?.getAttribute) {
+    const attr = document.documentElement.getAttribute("data-theme");
+    if (VIGIL_THEMES.includes(attr)) return attr;
+  }
+  return currentVigilTheme;
+}
+
+function applyVigilTheme(theme) {
+  const normalized = VIGIL_THEMES.includes(theme) ? theme : "obsidian";
+  currentVigilTheme = normalized;
+  if (typeof document !== "undefined" && document.documentElement?.setAttribute) {
+    document.documentElement.setAttribute("data-theme", normalized);
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem("vigil_theme", normalized);
+    } catch {}
+  }
+  const labelEl = typeof document !== "undefined" ? document.getElementById("theme-toggle-label") : null;
+  if (labelEl) {
+    labelEl.textContent = VIGIL_THEME_LABELS[normalized] || "Obsidian";
+  }
+  const btnEl = typeof document !== "undefined" ? document.getElementById("btn-theme-toggle") : null;
+  if (btnEl) {
+    const idx = VIGIL_THEMES.indexOf(normalized);
+    const nextTheme = VIGIL_THEMES[(idx + 1) % VIGIL_THEMES.length];
+    const nextLabel = VIGIL_THEME_LABELS[nextTheme] || "Obsidian";
+    btnEl.setAttribute("title", `Theme: ${VIGIL_THEME_LABELS[normalized]} (Click for ${nextLabel})`);
+    btnEl.setAttribute("aria-label", `Switch theme (current: ${VIGIL_THEME_LABELS[normalized]})`);
+  }
+  if (typeof document !== "undefined") {
+    const cpuCanvas = document.getElementById("cpu-cores-unified-canvas");
+    if (cpuCanvas && typeof drawCpuCoreGraph === "function") {
+      const vals = typeof cpuCoresHistoryBuffers !== "undefined"
+        ? cpuCoresHistoryBuffers.map((b) => (b.length > 0 ? b[b.length - 1] : 0))
+        : [];
+      drawCpuCoreGraph(cpuCanvas, cpuCoresHistoryBuffers, vals, activeHoveredCoreIndex, true);
+    }
+    const gpuCanvas = document.getElementById("gpu-unified-canvas");
+    if (gpuCanvas && typeof drawGpuGraph === "function" && lastGpuTelemetry?.available) {
+      drawGpuGraph(gpuCanvas, gpuOverallHistoryBuffer, gpuPerDeviceHistoryBuffers, selectedGpuDeviceMode, true);
+    }
+  }
+  return normalized;
+}
+
+function cycleVigilTheme() {
+  const cur = getCurrentVigilTheme();
+  const idx = VIGIL_THEMES.indexOf(cur);
+  const next = VIGIL_THEMES[(idx + 1) % VIGIL_THEMES.length];
+  return applyVigilTheme(next);
+}
+
+/**
+ * Fast payload fingerprint guard to skip redundant DOM rebuilds during live SSE ticks.
+ */
+function hasRenderPayloadChanged(el, signature) {
+  if (!el) return true;
+  const sigStr = typeof signature === "string" ? signature : JSON.stringify(signature);
+  const prev = el.dataset ? el.dataset.renderSig : el._vigilRenderSig;
+  const hasChildren =
+    (el.children && el.children.length > 0) ||
+    (typeof el.innerHTML === "string" && el.innerHTML.length > 0);
+  if (prev === sigStr && hasChildren) {
+    return false;
+  }
+  if (el.dataset) {
+    el.dataset.renderSig = sigStr;
+  } else {
+    el._vigilRenderSig = sigStr;
+  }
+  return true;
+}
+
+function formatStreamCadence(intervalSec, speed) {
+  if (currentTaskMgrSpeed === "paused" || speed === "paused") {
+    return "--";
+  }
+  const num = Number(intervalSec);
+  if (Number.isFinite(num) && num > 0) {
+    return `${num.toFixed(1)}s`;
+  }
+  const s = speed || currentTaskMgrSpeed;
+  if (s === "high") return "0.5s";
+  if (s === "low") return "2.0s";
+  return "1.0s";
+}
+
+function updateTopbarLivePill(state, intervalSec = null, speed = null) {
+  if (typeof document === "undefined") return;
+  const pill = document.getElementById("topbar-live-pill");
+  const textEl = document.getElementById("topbar-live-pill-text");
+  const cadenceEl = document.getElementById("topbar-live-cadence");
+  if (!pill) return;
+
+  pill.classList.remove("is-live", "is-paused", "is-reconnecting", "is-connecting");
+
+  if (currentTaskMgrSpeed === "paused" || speed === "paused") {
+    pill.classList.add("is-paused");
+    if (textEl) setTextIfChanged(textEl, "PAUSED");
+    if (cadenceEl) setTextIfChanged(cadenceEl, "--");
+    pill.setAttribute("title", "Live telemetry display paused");
+    return;
+  }
+
+  if (state === "live") {
+    pill.classList.add("is-live");
+    if (textEl) setTextIfChanged(textEl, "LIVE");
+    if (cadenceEl) setTextIfChanged(cadenceEl, formatStreamCadence(intervalSec, speed));
+    pill.setAttribute("title", "Real-time Server-Sent Events stream active");
+  } else if (state === "reconnecting" || state === "disconnected") {
+    pill.classList.add("is-reconnecting");
+    if (textEl) setTextIfChanged(textEl, "RECONNECTING");
+    if (cadenceEl) setTextIfChanged(cadenceEl, "--");
+    pill.setAttribute("title", "Reconnecting to real-time SSE stream...");
+  } else {
+    pill.classList.add("is-connecting");
+    if (textEl) setTextIfChanged(textEl, "LIVE");
+    if (cadenceEl) setTextIfChanged(cadenceEl, formatStreamCadence(intervalSec, speed));
+    pill.setAttribute("title", "Connecting to real-time SSE stream...");
+  }
+}
+
+function getActiveViewSubtab(view = currentViewTab) {
+  const v = String(view || "overview").toLowerCase();
+  if (v === "containers" || v === "docker") {
+    return typeof currentDockerSubtab === "string" && currentDockerSubtab ? currentDockerSubtab : "stacks";
+  }
+  if (v === "packages" || v === "updates" || v === "apt" || v === "dpkg") {
+    return typeof currentPackagesSubtab === "string" && currentPackagesSubtab ? currentPackagesSubtab : "updates";
+  }
+  if (v === "users" || v === "groups") {
+    return typeof currentUsersSubtab === "string" && currentUsersSubtab ? currentUsersSubtab : "users";
+  }
+  if (v === "audit" || v === "audit-log") {
+    return typeof currentAuditSubtab === "string" && currentAuditSubtab ? currentAuditSubtab : "security";
+  }
+  return typeof currentDockerSubtab === "string" && currentDockerSubtab ? currentDockerSubtab : "stacks";
+}
 
 function isLiveSliceFresh(slice, maxAgeMs = 5000) {
   if (!sseConnected) return false;
@@ -1364,8 +1518,9 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Classic Windows Task Manager dark background
-    ctx.fillStyle = "#090d16";
+    const isLightTheme = typeof getCurrentVigilTheme === "function" && getCurrentVigilTheme() === "light";
+    // 1. Classic Windows Task Manager dark background (or crisp light surface in Daylight mode)
+    ctx.fillStyle = isLightTheme ? "#f8fafc" : "#090d16";
     ctx.fillRect(0, 0, w, h);
 
     // 2. Padding and usable plot geometry
@@ -1380,7 +1535,7 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
 
     // 3. Grid Styling
     // Outer border around grid box
-    ctx.strokeStyle = "rgba(0, 210, 255, 0.22)";
+    ctx.strokeStyle = isLightTheme ? "rgba(2, 132, 199, 0.25)" : "rgba(0, 210, 255, 0.22)";
     ctx.lineWidth = 1;
     if (typeof ctx.strokeRect === "function") {
       ctx.strokeRect(plotX + 0.5, plotY + 0.5, plotW, plotH);
@@ -1392,14 +1547,14 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
     horizPcts.forEach((pct) => {
       const y = Math.round(plotY + plotH * (1 - pct / 100)) + 0.5;
       ctx.strokeStyle = (pct === 0 || pct === 100)
-        ? "rgba(0, 210, 255, 0.22)"
-        : "rgba(0, 210, 255, 0.10)";
+        ? (isLightTheme ? "rgba(2, 132, 199, 0.25)" : "rgba(0, 210, 255, 0.22)")
+        : (isLightTheme ? "rgba(2, 132, 199, 0.11)" : "rgba(0, 210, 255, 0.10)");
       ctx.beginPath();
       ctx.moveTo(plotX, y);
       ctx.lineTo(plotX + plotW, y);
       ctx.stroke();
 
-      ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+      ctx.fillStyle = isLightTheme ? "rgba(71, 85, 105, 0.9)" : "rgba(148, 163, 184, 0.85)";
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
       ctx.fillText(`${pct}%`, plotX - 5, y);
@@ -1408,7 +1563,7 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
     // Fine subtle vertical grid lines (60s, 45s, 30s, 15s, 0s)
     for (let d = 1; d < 4; d++) {
       const x = Math.round(plotX + (plotW / 4) * d) + 0.5;
-      ctx.strokeStyle = "rgba(0, 210, 255, 0.10)";
+      ctx.strokeStyle = isLightTheme ? "rgba(2, 132, 199, 0.11)" : "rgba(0, 210, 255, 0.10)";
       ctx.beginPath();
       ctx.moveTo(x, plotY);
       ctx.lineTo(x, plotY + plotH);
@@ -1416,7 +1571,7 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
     }
 
     // Task Manager Text labels
-    ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+    ctx.fillStyle = isLightTheme ? "rgba(71, 85, 105, 0.9)" : "rgba(148, 163, 184, 0.85)";
     // Top label: "% utilization"
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
@@ -1512,10 +1667,10 @@ function drawCpuCoreGraph(canvas, buffers, coresData, activeHoverIndex = null, d
           ctx.fillStyle = areaGrad;
           ctx.fill();
 
-          // Crisp 2px solid cyan/blue stroke (#00d2ff)
+          // Crisp 2px solid cyan/blue stroke (#00d2ff dark, #0284c7 light)
           ctx.beginPath();
           ctx.lineWidth = 2;
-          ctx.strokeStyle = "#00d2ff";
+          ctx.strokeStyle = isLightTheme ? "#0284c7" : "#00d2ff";
           ctx.lineCap = "square";
           ctx.lineJoin = "miter";
           ctx.moveTo(pts[0].x, pts[0].y);
@@ -1755,8 +1910,9 @@ function drawGpuGraph(canvas, overallBuf, deviceBuffers, selectedMode = "all", d
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Dark Task Manager background
-    ctx.fillStyle = "#090d16";
+    const isLightGpu = typeof getCurrentVigilTheme === "function" && getCurrentVigilTheme() === "light";
+    // 1. Dark Task Manager background (or crisp light surface in Daylight mode)
+    ctx.fillStyle = isLightGpu ? "#f8fafc" : "#090d16";
     ctx.fillRect(0, 0, w, h);
 
     // 2. Plot geometry
@@ -1770,7 +1926,7 @@ function drawGpuGraph(canvas, overallBuf, deviceBuffers, selectedMode = "all", d
     const plotY = padTop;
 
     // 3. Grid lines & labels
-    ctx.strokeStyle = "rgba(16, 185, 129, 0.22)";
+    ctx.strokeStyle = isLightGpu ? "rgba(5, 150, 105, 0.24)" : "rgba(16, 185, 129, 0.22)";
     ctx.lineWidth = 1;
     if (typeof ctx.strokeRect === "function") {
       ctx.strokeRect(plotX + 0.5, plotY + 0.5, plotW, plotH);
@@ -1781,14 +1937,14 @@ function drawGpuGraph(canvas, overallBuf, deviceBuffers, selectedMode = "all", d
     horizPcts.forEach((pct) => {
       const y = Math.round(plotY + plotH * (1 - pct / 100)) + 0.5;
       ctx.strokeStyle = (pct === 0 || pct === 100)
-        ? "rgba(16, 185, 129, 0.22)"
-        : "rgba(16, 185, 129, 0.10)";
+        ? (isLightGpu ? "rgba(5, 150, 105, 0.24)" : "rgba(16, 185, 129, 0.22)")
+        : (isLightGpu ? "rgba(5, 150, 105, 0.11)" : "rgba(16, 185, 129, 0.10)");
       ctx.beginPath();
       ctx.moveTo(plotX, y);
       ctx.lineTo(plotX + plotW, y);
       ctx.stroke();
 
-      ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+      ctx.fillStyle = isLightGpu ? "rgba(71, 85, 105, 0.9)" : "rgba(148, 163, 184, 0.85)";
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
       ctx.fillText(`${pct}%`, plotX - 5, y);
@@ -1796,14 +1952,14 @@ function drawGpuGraph(canvas, overallBuf, deviceBuffers, selectedMode = "all", d
 
     for (let d = 1; d < 4; d++) {
       const x = Math.round(plotX + (plotW / 4) * d) + 0.5;
-      ctx.strokeStyle = "rgba(16, 185, 129, 0.10)";
+      ctx.strokeStyle = isLightGpu ? "rgba(5, 150, 105, 0.11)" : "rgba(16, 185, 129, 0.10)";
       ctx.beginPath();
       ctx.moveTo(x, plotY);
       ctx.lineTo(x, plotY + plotH);
       ctx.stroke();
     }
 
-    ctx.fillStyle = "rgba(148, 163, 184, 0.85)";
+    ctx.fillStyle = isLightGpu ? "rgba(71, 85, 105, 0.9)" : "rgba(148, 163, 184, 0.85)";
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
     ctx.fillText("% utilization", plotX, plotY - 4);
@@ -1898,15 +2054,15 @@ function drawGpuGraph(canvas, overallBuf, deviceBuffers, selectedMode = "all", d
           const color = GPU_DEVICE_COLORS[idx % GPU_DEVICE_COLORS.length];
           drawSeries(devBufs[idx], color, 1.6, false);
         }
-        drawSeries(overallBuf, "#10b981", 2, true);
+        drawSeries(overallBuf, isLightGpu ? "#059669" : "#10b981", 2, true);
       } else {
         const single = Array.isArray(overallBuf) && overallBuf.length > 0 ? overallBuf : (devBufs[0] || []);
-        drawSeries(single, "#10b981", 2, true);
+        drawSeries(single, isLightGpu ? "#059669" : "#10b981", 2, true);
       }
     } else {
       const idx = parseInt(String(selectedMode), 10);
       const targetBuf = (!Number.isNaN(idx) && devBufs[idx]) ? devBufs[idx] : overallBuf;
-      drawSeries(targetBuf, "#10b981", 2, true);
+      drawSeries(targetBuf, isLightGpu ? "#059669" : "#10b981", 2, true);
     }
 
     if (canClip) {
@@ -2179,7 +2335,11 @@ async function renderStorageMounts(disks) {
   }
 
   if (countBadge) {
-    countBadge.textContent = `${disks.length} ${disks.length === 1 ? "volume" : "volumes"}`;
+    setTextIfChanged(countBadge, `${disks.length} ${disks.length === 1 ? "volume" : "volumes"}`);
+  }
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, disks)) {
+    return;
   }
 
   tbody.innerHTML = disks
@@ -3231,24 +3391,32 @@ let storagePoolsRequestSeq = 0;
 const storagePoolActiveSubtabs = new Map();
 
 /**
+ * Populate SMART disk cache from hardware disks array and refresh RAID disk table if present.
+ */
+function updateSmartDisksCache(disks) {
+  if (!Array.isArray(disks)) return;
+  smartDisksCache = {};
+  disks.forEach((d) => {
+    if (d && d.device) {
+      const raw = d.device;
+      const clean = raw.replace("/dev/", "");
+      smartDisksCache[raw] = d;
+      smartDisksCache[clean] = d;
+    }
+  });
+  if (cachedRaidData) {
+    renderRaidDetails(cachedRaidData);
+  }
+}
+
+/**
  * Fetch physical disk SMART metrics and cache them.
  */
 async function fetchSmartDisks() {
   try {
     const disks = await apiFetch("/api/hardware/disks");
     if (Array.isArray(disks)) {
-      smartDisksCache = {};
-      disks.forEach((d) => {
-        if (d && d.device) {
-          const raw = d.device;
-          const clean = raw.replace("/dev/", "");
-          smartDisksCache[raw] = d;
-          smartDisksCache[clean] = d;
-        }
-      });
-      if (cachedRaidData) {
-        renderRaidDetails(cachedRaidData);
-      }
+      updateSmartDisksCache(disks);
       return disks;
     }
   } catch (err) {
@@ -4071,6 +4239,11 @@ function renderStoragePools(data) {
   listEl?.classList?.remove("hidden");
 
   if (listEl) {
+    const poolSig = { pools, subtabs: Array.from(storagePoolActiveSubtabs.entries()) };
+    if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(listEl, poolSig)) {
+      updateOverviewStorageSummary(cachedRaidData, data);
+      return;
+    }
     listEl.innerHTML = pools
       .map((pool) => {
         const pType = String(pool?.type || "zfs").toLowerCase() === "btrfs" ? "btrfs" : "zfs";
@@ -5830,6 +6003,17 @@ function applyTaskMgrSpeed(speed) {
     startOscilloscopeGlideLoop();
   }
   syncFluidStreamStyling();
+  updateTopbarLivePill(
+    currentTaskMgrSpeed === "paused"
+      ? "paused"
+      : sseConnected
+        ? "live"
+        : sseHasDisconnected
+          ? "reconnecting"
+          : "connecting",
+    null,
+    currentTaskMgrSpeed
+  );
 
   // Notify backend live telemetry worker of requested Task Manager cadence
   if (currentTaskMgrSpeed !== "paused" && typeof apiFetch === "function" && isAuthenticated) {
@@ -5890,6 +6074,20 @@ function updateConnectionIndicator(state) {
       streamIndicator.setAttribute("title", "HTTP fallback polling mode");
     }
   }
+
+  updateTopbarLivePill(state, null, currentTaskMgrSpeed);
+}
+
+function scheduleSSEReconnect() {
+  if (!isAuthenticated || typeof window === "undefined") return;
+  if (sseReconnectTimerId) return;
+  const backoffMs = Math.min(15000, 1000 * Math.pow(2, Math.min(4, Math.max(0, sseRetryCount - 1))));
+  sseReconnectTimerId = window.setTimeout(() => {
+    sseReconnectTimerId = null;
+    if (isAuthenticated && !sseConnected) {
+      initSSEStream();
+    }
+  }, backoffMs);
 }
 
 /**
@@ -6449,6 +6647,15 @@ function handleSSETelemetry(data) {
     renderGpuTelemetry(data.gpu, { fromTick: true });
   }
 
+  // Subtle live stream cadence sync without touching #last-updated
+  if (data.stream_interval !== undefined || data.stream_speed !== undefined) {
+    updateTopbarLivePill(
+      currentTaskMgrSpeed === "paused" ? "paused" : "live",
+      data.stream_interval,
+      data.stream_speed
+    );
+  }
+
   // Header last-updated timestamp is intentionally NOT updated here to stop rapid flashing.
   // Full snapshots and manual clicks refresh the header timestamp instead.
 }
@@ -6511,6 +6718,30 @@ function handleSSESnapshot(data) {
   }
   if (data.version || data.version_info) {
     updateVersionBadge(data.version_info || data.version);
+  }
+  if (data.services_summary && typeof renderServicesSummary === "function") {
+    renderServicesSummary(data.services_summary);
+  }
+  if (data.packages_summary && typeof renderPackagesOverviewRibbon === "function") {
+    const pkgSum = data.packages_summary;
+    const total = Number(pkgSum.total) || 0;
+    const sec = Number(pkgSum.security_count) || 0;
+    const std = Math.max(0, total - sec);
+    const rebootObj = { reboot_required: Boolean(pkgSum.reboot_required), packages: [] };
+    const updSummaryObj = {
+      supported: pkgSum.supported !== false,
+      total_updates: total,
+      security_updates: sec,
+      standard_updates: std,
+    };
+    renderPackagesOverviewRibbon(rebootObj, updSummaryObj);
+  }
+  if (data.stream_meta && typeof data.stream_meta === "object") {
+    updateTopbarLivePill(
+      currentTaskMgrSpeed === "paused" ? "paused" : (sseConnected ? "live" : "connecting"),
+      data.stream_meta.interval,
+      data.stream_meta.speed
+    );
   }
   updateHeaderLastUpdated(true);
 }
@@ -6585,6 +6816,9 @@ function handleSSEModuleUpdate(data) {
   if (data.raid || mod === "raid") {
     const raidPayload = data.raid || data;
     if (typeof VigilLiveStore !== "undefined") VigilLiveStore.dispatch("raid", raidPayload);
+    if (Array.isArray(data.hardware_disks) && typeof updateSmartDisksCache === "function") {
+      updateSmartDisksCache(data.hardware_disks);
+    }
     if (data.raid || mod === "raid") {
       renderRaidDetails(data.raid || data);
     }
@@ -6593,6 +6827,12 @@ function handleSSEModuleUpdate(data) {
         VigilLiveStore.dispatch("storagePools", data.storage_pools);
       }
       renderStoragePools(data.storage_pools);
+    }
+    if (Array.isArray(data.disks) && typeof renderStorageMounts === "function") {
+      renderStorageMounts(data.disks);
+    }
+    if (data.thermals && typeof data.thermals === "object" && typeof updateCpuTempBadge === "function") {
+      updateCpuTempBadge(data.thermals);
     }
     setModuleLastUpdated("raid");
     const isAdaptive =
@@ -6647,6 +6887,43 @@ function handleSSEModuleUpdate(data) {
     } else if (data.container_stats && currentViewTab === "containers" && currentDockerSubtab === "stacks") {
       renderDockerStacks(cachedDockerStacks);
     }
+    if (Array.isArray(data.images)) {
+      cachedDockerImages = data.images;
+      if (typeof renderDockerImages === "function") {
+        renderDockerImages(data.images);
+      }
+    }
+    if (Array.isArray(data.volumes)) {
+      cachedDockerVolumes = data.volumes;
+      if (typeof renderDockerVolumes === "function") {
+        renderDockerVolumes(data.volumes);
+      }
+    }
+    if (Array.isArray(data.networks)) {
+      cachedDockerNetworks = data.networks;
+      if (typeof renderDockerNetworks === "function") {
+        renderDockerNetworks(data.networks);
+      }
+    }
+    if (Array.isArray(data.registries)) {
+      if (typeof containerRegistries !== "undefined") {
+        containerRegistries = data.registries;
+      }
+      if (typeof renderContainerRegistries === "function") {
+        renderContainerRegistries();
+      }
+    }
+    if (data.updates && typeof data.updates === "object") {
+      const updList = Array.isArray(data.updates) ? data.updates : (data.updates.updates || []);
+      cachedDockerUpdates = updList;
+      if (typeof renderDockerUpdates === "function") {
+        renderDockerUpdates(updList);
+      }
+      const freqSel = document.getElementById("docker-auto-update-freq");
+      if (freqSel && data.updates.config?.frequency && document.activeElement !== freqSel) {
+        freqSel.value = data.updates.config.frequency;
+      }
+    }
     if (typeof syncDockerLiveStore === "function") {
       syncDockerLiveStore({
         ...(dockerStatus && typeof dockerStatus === "object" ? dockerStatus : {}),
@@ -6660,7 +6937,12 @@ function handleSSEModuleUpdate(data) {
     if (
       currentViewTab === "containers" &&
       !Array.isArray(data.containers) &&
-      !Array.isArray(data.stacks)
+      !Array.isArray(data.stacks) &&
+      !Array.isArray(data.images) &&
+      !Array.isArray(data.volumes) &&
+      !Array.isArray(data.networks) &&
+      !Array.isArray(data.registries) &&
+      !data.updates
     ) {
       throttledRefreshDockerSubtab(currentDockerSubtab);
     }
@@ -6799,6 +7081,16 @@ function handleSSEModuleUpdate(data) {
     setModuleLastUpdated("logs");
     document.getElementById("refresh-host-logs-btn")?.classList.remove("loading");
   }
+
+  if (mod === "packages" || data.packages_summary || (data.updates && !data.docker && mod !== "docker")) {
+    if (typeof VigilLiveStore !== "undefined") {
+      VigilLiveStore.dispatch("packages", data);
+    }
+    if (typeof applyPackagesSsePayload === "function") {
+      applyPackagesSsePayload(data);
+    }
+    setModuleLastUpdated("packages");
+  }
 }
 
 /**
@@ -6822,14 +7114,17 @@ function handleSSENotification(data) {
  */
 async function postSseSubscription({
   view = currentViewTab || "overview",
-  subtab = currentDockerSubtab || "stacks",
+  subtab = typeof getActiveViewSubtab === "function" ? getActiveViewSubtab(view) : (currentDockerSubtab || "stacks"),
   container_id = activeLogContainerId || null,
   clear_logs = false,
+  service_name = activeLogServiceName || null,
+  clear_service_logs = false,
 } = {}) {
   if (!isAuthenticated || typeof apiFetch !== "function") return;
   const normView = view || "overview";
-  const normSubtab = subtab || "stacks";
+  const normSubtab = subtab || (typeof getActiveViewSubtab === "function" ? getActiveViewSubtab(normView) : null) || "stacks";
   const normCid = container_id || "";
+  const normSvc = service_name || "";
   const procSortVal =
     (typeof processesSort === "string" && processesSort) ||
     document.getElementById("processes-sort-select")?.value ||
@@ -6878,7 +7173,7 @@ async function postSseSubscription({
     (typeof hostLogFilters === "object" && Number(hostLogFilters?.limit) > 0 && Number(hostLogFilters.limit)) ||
     parseInt(document.getElementById("logs-limit-select")?.value || "200", 10) ||
     200;
-  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}|${procSortVal}|${procLimitVal}|${procQVal}|${logSourceVal}|${logUnitVal}|${logFileVal}|${logSeverityVal}|${logSinceVal}|${logQVal}|${logLimitVal}`;
+  const subKey = `${sseClientId}|${normView}|${normSubtab}|${normCid}|${clear_logs ? 1 : 0}|${normSvc}|${clear_service_logs ? 1 : 0}|${procSortVal}|${procLimitVal}|${procQVal}|${logSourceVal}|${logUnitVal}|${logFileVal}|${logSeverityVal}|${logSinceVal}|${logQVal}|${logLimitVal}`;
   if (lastSentSseSubscriptionKey === subKey) return;
   lastSentSseSubscriptionKey = subKey;
   try {
@@ -6891,6 +7186,8 @@ async function postSseSubscription({
         subtab: normSubtab,
         container_id: container_id || null,
         clear_logs: Boolean(clear_logs),
+        service_name: service_name || null,
+        clear_service_logs: Boolean(clear_service_logs),
         proc_sort: procSortVal,
         proc_limit: procLimitVal,
         proc_q: procQVal || null,
@@ -6913,9 +7210,11 @@ function syncLiveStreamSubscription() {
   lastSentSseSubscriptionKey = "";
   postSseSubscription({
     view: currentViewTab || "overview",
-    subtab: currentDockerSubtab || "stacks",
+    subtab: getActiveViewSubtab(currentViewTab || "overview"),
     container_id: activeLogContainerId || null,
     clear_logs: !activeLogContainerId,
+    service_name: activeLogServiceName || null,
+    clear_service_logs: !activeLogServiceName,
   });
 }
 
@@ -6942,7 +7241,7 @@ function initSSEStream() {
   }
   params.push(`client_id=${encodeURIComponent(sseClientId)}`);
   params.push(`view=${encodeURIComponent(currentViewTab || "overview")}`);
-  params.push(`subtab=${encodeURIComponent(currentDockerSubtab || "stacks")}`);
+  params.push(`subtab=${encodeURIComponent(getActiveViewSubtab(currentViewTab || "overview"))}`);
   const query = params.length > 0 ? `?${params.join("&")}` : "";
   const sseUrl = `/api/events${query}`;
 
@@ -6964,6 +7263,10 @@ function initSSEStream() {
   }
 
   sseSource.onopen = () => {
+    if (sseReconnectTimerId) {
+      window.clearTimeout(sseReconnectTimerId);
+      sseReconnectTimerId = null;
+    }
     const wasReconnect = sseRetryCount > 0 || sseHasDisconnected;
     sseConnected = true;
     sseRetryCount = 0;
@@ -6996,6 +7299,13 @@ function initSSEStream() {
     }
     stopOscilloscopeGlideLoop();
     syncFluidStreamStyling();
+    const isClosed =
+      typeof window !== "undefined" &&
+      window.EventSource &&
+      sseSource?.readyState === window.EventSource.CLOSED;
+    if (isClosed || sseRetryCount >= 3) {
+      scheduleSSEReconnect();
+    }
   };
 
   sseSource.addEventListener("snapshot", (e) => {
@@ -7079,6 +7389,27 @@ function initSSEStream() {
       }
     } catch (err) {
       console.warn("Failed to parse SSE container_logs payload:", err);
+    }
+  });
+
+  sseSource.addEventListener("service_logs", (e) => {
+    try {
+      const data = typeof e.data === "string" ? JSON.parse(e.data) : e.data;
+      if (!data || typeof data !== "object") return;
+      if (activeLogServiceName && data.service_name === activeLogServiceName) {
+        const content = document.getElementById("service-logs-content");
+        if (content) {
+          const isScrolledToBottom =
+            content.scrollHeight - content.clientHeight <= content.scrollTop + 50;
+          content.textContent =
+            data.logs || "No recent journal entries recorded for this service unit.";
+          if (isScrolledToBottom) {
+            content.scrollTop = content.scrollHeight;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to parse SSE service_logs payload:", err);
     }
   });
 
@@ -7479,7 +7810,10 @@ function handleDockerEvent(msg) {
 /**
  * Send active view & subtab subscription to backend live stream (WebSocket fallback or SSE REST subscription).
  */
-function sendWsSubscription(view = currentViewTab, subtab = currentDockerSubtab) {
+function sendWsSubscription(view = currentViewTab, subtab = null) {
+  const resolvedSubtab =
+    subtab ||
+    (typeof getActiveViewSubtab === "function" ? getActiveViewSubtab(view) : currentDockerSubtab);
   if (
     wsConnection &&
     typeof window.WebSocket === "function" &&
@@ -7490,7 +7824,7 @@ function sendWsSubscription(view = currentViewTab, subtab = currentDockerSubtab)
         JSON.stringify({
           action: "subscribe",
           view: view || "overview",
-          subtab: subtab || "stacks",
+          subtab: resolvedSubtab || "stacks",
         })
       );
     } catch (err) {
@@ -7499,9 +7833,11 @@ function sendWsSubscription(view = currentViewTab, subtab = currentDockerSubtab)
   } else if (sseConnected && isAuthenticated) {
     postSseSubscription({
       view: view || "overview",
-      subtab: subtab || "stacks",
+      subtab: resolvedSubtab || "stacks",
       container_id: activeLogContainerId || null,
       clear_logs: !activeLogContainerId,
+      service_name: activeLogServiceName || null,
+      clear_service_logs: !activeLogServiceName,
     });
   }
 }
@@ -12387,10 +12723,17 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
       history.replaceState(null, "", "#packages");
     }
 
+    const cachedPkg =
+      (typeof VigilLiveStore !== "undefined" ? VigilLiveStore.getState("packages") : null) ||
+      (typeof cachedPackageUpdates !== "undefined" ? cachedPackageUpdates : null);
+    if (cachedPkg && typeof applyPackagesSsePayload === "function") {
+      applyPackagesSsePayload(cachedPkg);
+    }
+
     if (typeof switchPackagesSubtab === "function") {
       switchPackagesSubtab(currentPackagesSubtab, { skipFetch: true });
     }
-    if (isAuthenticated && typeof refreshPackagesView === "function") {
+    if (isAuthenticated && !(typeof isLiveSliceFresh === "function" && isLiveSliceFresh("packages")) && typeof refreshPackagesView === "function") {
       refreshPackagesView();
     }
   } else if (isProbes) {
@@ -12586,7 +12929,12 @@ function switchViewTab(tabName, updateHashOrOptions = true, options = {}) {
     if (typeof stopOscilloscopeGlideLoop === "function") stopOscilloscopeGlideLoop();
   }
 
-  sendWsSubscription(currentViewTab, currentDockerSubtab);
+  sendWsSubscription(
+    currentViewTab,
+    typeof getActiveViewSubtab === "function"
+      ? getActiveViewSubtab(currentViewTab)
+      : currentDockerSubtab
+  );
 }
 
 /**
@@ -12888,6 +13236,7 @@ async function openVigilLogsModal() {
 
 async function openServiceLogsModal(serviceName) {
   currentViewingService = serviceName;
+  activeLogServiceName = serviceName;
   const modal = document.getElementById("service-logs-modal");
   const title = document.getElementById("service-logs-title");
   const content = document.getElementById("service-logs-content");
@@ -12899,6 +13248,15 @@ async function openServiceLogsModal(serviceName) {
   if (feedback) feedback.classList.add("hidden");
   if (modal) modal.classList.remove("hidden");
 
+  if (sseConnected && isAuthenticated) {
+    postSseSubscription({
+      view: currentViewTab || "services",
+      subtab: getActiveViewSubtab(currentViewTab || "services"),
+      service_name: serviceName,
+      clear_service_logs: false,
+    });
+  }
+
   await fetchServiceLogs(serviceName);
 }
 
@@ -12906,6 +13264,16 @@ function closeServiceLogsModal() {
   const modal = document.getElementById("service-logs-modal");
   if (modal) modal.classList.add("hidden");
   currentViewingService = null;
+  const hadService = Boolean(activeLogServiceName);
+  activeLogServiceName = null;
+  if (hadService && sseConnected && isAuthenticated) {
+    postSseSubscription({
+      view: currentViewTab || "overview",
+      subtab: getActiveViewSubtab(currentViewTab || "overview"),
+      service_name: null,
+      clear_service_logs: true,
+    });
+  }
 }
 
 async function fetchServiceLogs(serviceName) {
@@ -13820,6 +14188,9 @@ function switchUsersSubtab(subtab, options = {}) {
     usersPanel?.classList.add("hidden");
     if (!skipFetch) fetchSystemGroups();
   }
+  if (!skipFetch && currentViewTab === "users" && sseConnected && isAuthenticated) {
+    sendWsSubscription("users", currentUsersSubtab);
+  }
 }
 
 async function fetchSystemUsers() {
@@ -14560,6 +14931,9 @@ function switchAuditSubtab(subtab, options = {}) {
     secPanel?.classList.add("hidden");
     if (!skipFetch) fetchNotificationHistory();
   }
+  if (!skipFetch && currentViewTab === "audit" && sseConnected && isAuthenticated) {
+    sendWsSubscription("audit", currentAuditSubtab);
+  }
 }
 
 async function fetchAuditLogs() {
@@ -14726,7 +15100,12 @@ function switchDockerSubtab(subtabName, updateHash = true) {
     refreshDockerSubtab(subtabName);
   }
 
-  sendWsSubscription(currentViewTab, currentDockerSubtab);
+  sendWsSubscription(
+    currentViewTab,
+    typeof getActiveViewSubtab === "function"
+      ? getActiveViewSubtab(currentViewTab)
+      : currentDockerSubtab
+  );
 }
 
 /**
@@ -19071,6 +19450,12 @@ function renderDockerImages(images) {
 
   if (!Array.isArray(images) || images.length === 0) {
     tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No images found on host.</td></tr>`;
+    if (tbody.dataset) tbody.dataset.renderSig = "empty";
+    return;
+  }
+
+  const sig = { images, registries: typeof containerRegistries !== "undefined" ? containerRegistries : [] };
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, sig)) {
     return;
   }
 
@@ -19319,8 +19704,92 @@ async function handleRemoveImage(imageId, imageTag) {
 }
 
 /**
- * Volumes Tab: Fetch, Inspect, Remove.
+ * Volumes Tab: Render, Fetch, Inspect, Remove.
  */
+function renderDockerVolumes(volumes) {
+  const tbody = document.getElementById("docker-volumes-tbody");
+  if (!tbody) return;
+
+  const list = Array.isArray(volumes) ? volumes : [];
+  cachedDockerVolumes = list;
+
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No persistent volumes found.</td></tr>`;
+    if (tbody.dataset) tbody.dataset.renderSig = "empty";
+    return;
+  }
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, list)) {
+    return;
+  }
+
+  tbody.innerHTML = list.map((v) => {
+    const safeName = escapeHtml(v.name);
+    const safeDriver = escapeHtml(v.driver || "local");
+    const safeScope = escapeHtml(v.scope || "local");
+    const safeSize = escapeHtml(v.size || "--");
+    const safeMount = escapeHtml(v.mountpoint || "-");
+    const safeCreated = formatDateTime(v.created_at);
+
+    // Check attached containers
+    const attached = [];
+    if (Array.isArray(v.containers) && v.containers.length > 0) {
+      attached.push(...v.containers);
+    } else {
+      cachedDockerContainers.forEach((c) => {
+        if (c.ports && c.ports.includes(v.name)) attached.push(c.name || c.id);
+      });
+    }
+    const inUseBadge = attached.length > 0
+      ? `<span class="kind-badge kind-weekly" title="In use by: ${attached.map(escapeHtml).join(', ')}">${attached.length} in use</span>`
+      : `<span style="color: var(--text-muted); font-size: 0.76rem;">Unattached</span>`;
+
+    return `<tr data-vol-row="${safeName}">
+      <td><strong class="vol-name-link" data-vol-inspect="${safeName}" style="cursor: pointer; color: var(--accent-primary);">${safeName}</strong></td>
+      <td><span class="mono-text">${safeDriver}</span></td>
+      <td>${safeScope}</td>
+      <td>${safeSize}</td>
+      <td>
+        <div style="display: flex; flex-direction: column; gap: 3px;">
+          <span class="mono-text" style="font-size: 0.74rem;" title="${safeMount}">${safeMount}</span>
+          <div>${inUseBadge}</div>
+        </div>
+      </td>
+      <td>${safeCreated}</td>
+      <td class="actions-col">
+        <div class="btn-action-group">
+          <button type="button" class="btn-action" data-vol-inspect="${safeName}">Inspect</button>
+          <button type="button" class="btn-action btn-action-danger" data-vol-delete="${safeName}">Remove</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join("");
+
+  tbody.querySelectorAll("button[data-vol-delete]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const name = btn.getAttribute("data-vol-delete");
+      handleRemoveVolume(name);
+    });
+  });
+
+  tbody.querySelectorAll("[data-vol-inspect]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const name = el.getAttribute("data-vol-inspect");
+      openVolumeDetails(name);
+    });
+  });
+
+  tbody.querySelectorAll("tr[data-vol-row]").forEach((tr) => {
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest("button") || e.target.closest("a")) return;
+      const name = tr.getAttribute("data-vol-row");
+      if (name) openVolumeDetails(name);
+    });
+  });
+}
+
 async function fetchDockerVolumes() {
   const tbody = document.getElementById("docker-volumes-tbody");
   if (!tbody) return;
@@ -19331,79 +19800,7 @@ async function fetchDockerVolumes() {
     const resp = await apiFetch("/api/docker/volumes");
     if (!resp.ok) return;
     const data = await resp.json();
-    const volumes = data.volumes || [];
-    cachedDockerVolumes = volumes;
-
-    if (volumes.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">No persistent volumes found.</td></tr>`;
-      return;
-    }
-
-    tbody.innerHTML = volumes.map((v) => {
-      const safeName = escapeHtml(v.name);
-      const safeDriver = escapeHtml(v.driver || "local");
-      const safeScope = escapeHtml(v.scope || "local");
-      const safeSize = escapeHtml(v.size || "--");
-      const safeMount = escapeHtml(v.mountpoint || "-");
-      const safeCreated = formatDateTime(v.created_at);
-
-      // Check attached containers
-      const attached = [];
-      if (Array.isArray(v.containers) && v.containers.length > 0) {
-        attached.push(...v.containers);
-      } else {
-        cachedDockerContainers.forEach((c) => {
-          if (c.ports && c.ports.includes(v.name)) attached.push(c.name || c.id);
-        });
-      }
-      const inUseBadge = attached.length > 0
-        ? `<span class="kind-badge kind-weekly" title="In use by: ${attached.map(escapeHtml).join(', ')}">${attached.length} in use</span>`
-        : `<span style="color: var(--text-muted); font-size: 0.76rem;">Unattached</span>`;
-
-      return `<tr data-vol-row="${safeName}">
-        <td><strong class="vol-name-link" data-vol-inspect="${safeName}" style="cursor: pointer; color: var(--accent-primary);">${safeName}</strong></td>
-        <td><span class="mono-text">${safeDriver}</span></td>
-        <td>${safeScope}</td>
-        <td>${safeSize}</td>
-        <td>
-          <div style="display: flex; flex-direction: column; gap: 3px;">
-            <span class="mono-text" style="font-size: 0.74rem;" title="${safeMount}">${safeMount}</span>
-            <div>${inUseBadge}</div>
-          </div>
-        </td>
-        <td>${safeCreated}</td>
-        <td class="actions-col">
-          <div class="btn-action-group">
-            <button type="button" class="btn-action" data-vol-inspect="${safeName}">Inspect</button>
-            <button type="button" class="btn-action btn-action-danger" data-vol-delete="${safeName}">Remove</button>
-          </div>
-        </td>
-      </tr>`;
-    }).join("");
-
-    tbody.querySelectorAll("button[data-vol-delete]").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const name = btn.getAttribute("data-vol-delete");
-        handleRemoveVolume(name);
-      });
-    });
-
-    tbody.querySelectorAll("[data-vol-inspect]").forEach((el) => {
-      el.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const name = el.getAttribute("data-vol-inspect");
-        openVolumeDetails(name);
-      });
-    });
-
-    tbody.querySelectorAll("tr[data-vol-row]").forEach((tr) => {
-      tr.addEventListener("click", (e) => {
-        if (e.target.closest("button") || e.target.closest("a")) return;
-        const name = tr.getAttribute("data-vol-row");
-        if (name) openVolumeDetails(name);
-      });
-    });
+    renderDockerVolumes(data.volumes || []);
   } catch (err) {
     console.warn("Failed to fetch Docker volumes:", err);
   } finally {
@@ -19590,8 +19987,59 @@ function closeVolumeDetails() {
 }
 
 /**
- * Networks Tab: Fetch, Remove.
+ * Networks Tab: Render, Fetch, Remove.
  */
+function renderDockerNetworks(networks) {
+  const tbody = document.getElementById("docker-networks-tbody");
+  if (!tbody) return;
+
+  const list = Array.isArray(networks) ? networks : [];
+  cachedDockerNetworks = list;
+
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No networks found.</td></tr>`;
+    if (tbody.dataset) tbody.dataset.renderSig = "empty";
+    return;
+  }
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, list)) {
+    return;
+  }
+
+  tbody.innerHTML = list.map((n) => {
+    const safeId = escapeHtml(n.id);
+    const safeName = escapeHtml(n.name);
+    const safeDriver = escapeHtml(n.driver);
+    const safeScope = escapeHtml(n.scope);
+    const safeInternal = escapeHtml(n.internal);
+
+    const isDefault = ["bridge", "host", "none"].includes(n.name);
+
+    return `<tr>
+      <td><span class="mono-text">${safeId}</span></td>
+      <td><strong>${safeName}</strong></td>
+      <td><span class="mono-text">${safeDriver}</span></td>
+      <td>${safeScope}</td>
+      <td>${safeInternal}</td>
+      <td class="actions-col">
+        ${
+          !isDefault
+            ? `<button type="button" class="btn-action btn-action-danger" data-net-delete="${safeId}" data-net-name="${safeName}">Remove</button>`
+            : `<span style="color: var(--text-muted); font-size: 0.76rem;">Default</span>`
+        }
+      </td>
+    </tr>`;
+  }).join("");
+
+  tbody.querySelectorAll("button[data-net-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-net-delete");
+      const name = btn.getAttribute("data-net-name");
+      handleRemoveNetwork(id, name);
+    });
+  });
+}
+
 async function fetchDockerNetworks() {
   const tbody = document.getElementById("docker-networks-tbody");
   if (!tbody) return;
@@ -19602,45 +20050,7 @@ async function fetchDockerNetworks() {
     const resp = await apiFetch("/api/docker/networks");
     if (!resp.ok) return;
     const data = await resp.json();
-    const networks = data.networks || [];
-
-    if (networks.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No networks found.</td></tr>`;
-      return;
-    }
-
-    tbody.innerHTML = networks.map((n) => {
-      const safeId = escapeHtml(n.id);
-      const safeName = escapeHtml(n.name);
-      const safeDriver = escapeHtml(n.driver);
-      const safeScope = escapeHtml(n.scope);
-      const safeInternal = escapeHtml(n.internal);
-
-      const isDefault = ["bridge", "host", "none"].includes(n.name);
-
-      return `<tr>
-        <td><span class="mono-text">${safeId}</span></td>
-        <td><strong>${safeName}</strong></td>
-        <td><span class="mono-text">${safeDriver}</span></td>
-        <td>${safeScope}</td>
-        <td>${safeInternal}</td>
-        <td class="actions-col">
-          ${
-            !isDefault
-              ? `<button type="button" class="btn-action btn-action-danger" data-net-delete="${safeId}" data-net-name="${safeName}">Remove</button>`
-              : `<span style="color: var(--text-muted); font-size: 0.76rem;">Default</span>`
-          }
-        </td>
-      </tr>`;
-    }).join("");
-
-    tbody.querySelectorAll("button[data-net-delete]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.getAttribute("data-net-delete");
-        const name = btn.getAttribute("data-net-name");
-        handleRemoveNetwork(id, name);
-      });
-    });
+    renderDockerNetworks(data.networks || []);
   } catch (err) {
     console.warn("Failed to fetch Docker networks:", err);
   } finally {
@@ -20857,6 +21267,9 @@ function switchPackagesSubtab(subtab, options = {}) {
       fetchPackageUpdates();
     }
   }
+  if (!skipFetch && currentViewTab === "packages" && sseConnected && isAuthenticated) {
+    sendWsSubscription("packages", currentPackagesSubtab);
+  }
 }
 
 function renderPackagesOverviewRibbon(rebootStatus, updatesData) {
@@ -21026,6 +21439,151 @@ function stopSystemUpdatePolling() {
   }
 }
 
+function applyPackageUpdatesPayload(data, rebootOverride = null) {
+  if (!data || typeof data !== "object") return;
+  const reboot = rebootOverride || data.reboot_status || {};
+  const merged = rebootOverride && !data.reboot_status ? { ...data, reboot_status: reboot } : data;
+  cachedPackageUpdates = merged;
+
+  const totalEl = document.getElementById("pkg-count-total");
+  const secEl = document.getElementById("pkg-count-security");
+  const stdEl = document.getElementById("pkg-count-standard");
+  const subtabBadge = document.getElementById("subtab-pkg-updates-badge");
+  const lastUpdatedEl = document.getElementById("packages-last-updated");
+
+  if (totalEl) setTextIfChanged(totalEl, String(merged.total_updates || 0));
+  if (secEl) setTextIfChanged(secEl, String(merged.security_updates || 0));
+  if (stdEl) setTextIfChanged(stdEl, String(merged.standard_updates || 0));
+  if (subtabBadge) setTextIfChanged(subtabBadge, String(merged.total_updates || 0));
+  if (lastUpdatedEl) {
+    const stamp = merged.checked_at || merged.last_checked;
+    if (stamp) {
+      setTextIfChanged(lastUpdatedEl, `Catalog checked ${formatRelativeTime(stamp)}`);
+    } else {
+      setTextIfChanged(lastUpdatedEl, `Updated ${formatTimeOnly(new Date())}`);
+    }
+  }
+
+  const rebootBanner = document.getElementById("pkg-reboot-banner");
+  const rebootStatusText = document.getElementById("pkg-reboot-status-text");
+  const rebootPkgsWrapper = document.getElementById("pkg-reboot-pkgs-wrapper");
+  const rebootPkgsList = document.getElementById("pkg-reboot-pkgs-list");
+
+  if (reboot.reboot_required) {
+    rebootBanner?.classList.remove("hidden");
+    if (rebootStatusText) {
+      setBadgeIfChanged(rebootStatusText, null, "status-badge status-danger", "REQUIRED");
+    }
+    if (reboot.packages && reboot.packages.length > 0) {
+      rebootPkgsWrapper?.classList.remove("hidden");
+      if (rebootPkgsList) {
+        rebootPkgsList.innerHTML = reboot.packages
+          .map((pkg) => `<span class="reboot-pkg-chip">${escapeHtml(pkg)}</span>`)
+          .join("");
+      }
+    } else {
+      rebootPkgsWrapper?.classList.add("hidden");
+    }
+  } else {
+    rebootBanner?.classList.add("hidden");
+    if (rebootStatusText) {
+      setBadgeIfChanged(rebootStatusText, null, "status-badge status-ok", "CLEAN");
+    }
+  }
+
+  renderPackagesOverviewRibbon(reboot, merged);
+  renderPackageUpdatesTable(merged.updates || []);
+}
+
+function applyInstalledPackagesPayload(data) {
+  if (!data || typeof data !== "object") return;
+  cachedInstalledPackages = data;
+
+  const countPill = document.getElementById("pkg-installed-count-pill");
+  const subtabBadge = document.getElementById("subtab-pkg-installed-badge");
+  const paginationInfo = document.getElementById("pkg-pagination-info");
+  const pageIndicator = document.getElementById("pkg-page-indicator");
+  const btnPrev = document.getElementById("btn-pkg-prev");
+  const btnNext = document.getElementById("btn-pkg-next");
+
+  const total = Number(data.total) || 0;
+  const pageNum = Number(data.page) || 1;
+  const limit = Number(data.limit) || 50;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  currentPkgTotalPages = totalPages;
+
+  if (countPill) setTextIfChanged(countPill, `${total.toLocaleString()} package${total === 1 ? "" : "s"}`);
+  if (subtabBadge) setTextIfChanged(subtabBadge, total > 999 ? `${(total / 1000).toFixed(1)}k` : String(total));
+
+  const startIdx = total === 0 ? 0 : (pageNum - 1) * limit + 1;
+  const endIdx = Math.min(pageNum * limit, total);
+  if (paginationInfo) {
+    setTextIfChanged(paginationInfo, `Showing ${startIdx}-${endIdx} of ${total.toLocaleString()}`);
+  }
+  if (pageIndicator) {
+    setTextIfChanged(pageIndicator, `Page ${pageNum} of ${totalPages}`);
+  }
+  if (btnPrev) btnPrev.disabled = pageNum <= 1;
+  if (btnNext) btnNext.disabled = pageNum >= totalPages;
+
+  renderInstalledPackagesTable(data.packages || []);
+}
+
+function applyPythonPackagesPayload(data) {
+  if (!data || typeof data !== "object") return;
+  cachedPythonPackages = data;
+
+  const runtimeEl = document.getElementById("pkg-py-runtime-version");
+  const countDirectEl = document.getElementById("pkg-py-count-direct");
+  const countUpdatesEl = document.getElementById("pkg-py-count-updates");
+  const countHeldEl = document.getElementById("pkg-py-count-held");
+  const subtabBadge = document.getElementById("subtab-pkg-python-badge");
+
+  if (runtimeEl) setTextIfChanged(runtimeEl, `Python ${data.python_version || "--"}`);
+  if (countDirectEl) setTextIfChanged(countDirectEl, String(data.summary?.direct ?? 0));
+  if (countUpdatesEl) setTextIfChanged(countUpdatesEl, String(data.summary?.updates_available ?? 0));
+  if (countHeldEl) setTextIfChanged(countHeldEl, String(data.summary?.major_held ?? 0));
+  if (subtabBadge) {
+    const updatesCount = Number(data.summary?.updates_available ?? 0);
+    const totalCount = Number(data.summary?.total ?? 0);
+    setTextIfChanged(subtabBadge, String(updatesCount > 0 ? updatesCount : totalCount));
+  }
+
+  renderPythonPackagesTable();
+}
+
+function applyPackagesSsePayload(data) {
+  if (!data || typeof data !== "object") return;
+  const rebootObj = data.reboot || data.updates?.reboot_status || (
+    data.packages_summary ? { reboot_required: Boolean(data.packages_summary.reboot_required), packages: [] } : null
+  );
+  if (data.updates && typeof data.updates === "object") {
+    applyPackageUpdatesPayload(data.updates, rebootObj);
+  } else if (data.packages_summary && typeof renderPackagesOverviewRibbon === "function") {
+    const pkgSum = data.packages_summary;
+    const total = Number(pkgSum.total) || 0;
+    const sec = Number(pkgSum.security_count) || 0;
+    renderPackagesOverviewRibbon(
+      rebootObj || { reboot_required: Boolean(pkgSum.reboot_required), packages: [] },
+      { supported: pkgSum.supported !== false, total_updates: total, security_updates: sec, standard_updates: Math.max(0, total - sec) }
+    );
+  }
+  if (data.installed && typeof data.installed === "object") {
+    const searchInput = document.getElementById("pkg-installed-search");
+    const isSearching = Boolean(
+      (typeof document !== "undefined" && searchInput && document.activeElement === searchInput) ||
+      (typeof currentPkgSearchQuery === "string" && currentPkgSearchQuery.trim().length > 0) ||
+      (typeof currentPkgPage === "number" && currentPkgPage > 1)
+    );
+    if (!isSearching) {
+      applyInstalledPackagesPayload(data.installed);
+    }
+  }
+  if (data.python && typeof data.python === "object") {
+    applyPythonPackagesPayload(data.python);
+  }
+}
+
 async function fetchPackageUpdates(force = false) {
   const refreshBtn = document.getElementById("btn-refresh-packages");
   if (refreshBtn) refreshBtn.classList.add("loading");
@@ -21039,61 +21597,7 @@ async function fetchPackageUpdates(force = false) {
       throw new Error(`Failed to load updates (HTTP ${resp.status})`);
     }
     const data = await resp.json();
-    cachedPackageUpdates = data;
-
-    // Render metrics strip
-    const totalEl = document.getElementById("pkg-count-total");
-    const secEl = document.getElementById("pkg-count-security");
-    const stdEl = document.getElementById("pkg-count-standard");
-    const subtabBadge = document.getElementById("subtab-pkg-updates-badge");
-    const lastUpdatedEl = document.getElementById("packages-last-updated");
-
-    if (totalEl) totalEl.textContent = data.total_updates || 0;
-    if (secEl) secEl.textContent = data.security_updates || 0;
-    if (stdEl) stdEl.textContent = data.standard_updates || 0;
-    if (subtabBadge) subtabBadge.textContent = data.total_updates || 0;
-    if (lastUpdatedEl) {
-      const stamp = data.checked_at || data.last_checked;
-      if (stamp) {
-        lastUpdatedEl.textContent = `Catalog checked ${formatRelativeTime(stamp)}`;
-      } else {
-        lastUpdatedEl.textContent = `Updated ${formatTimeOnly(new Date())}`;
-      }
-    }
-
-    // Render reboot banner
-    const rebootBanner = document.getElementById("pkg-reboot-banner");
-    const rebootStatusText = document.getElementById("pkg-reboot-status-text");
-    const rebootPkgsWrapper = document.getElementById("pkg-reboot-pkgs-wrapper");
-    const rebootPkgsList = document.getElementById("pkg-reboot-pkgs-list");
-
-    const reboot = data.reboot_status || {};
-    if (reboot.reboot_required) {
-      rebootBanner?.classList.remove("hidden");
-      if (rebootStatusText) {
-        rebootStatusText.textContent = "REQUIRED";
-        rebootStatusText.className = "status-badge status-danger";
-      }
-      if (reboot.packages && reboot.packages.length > 0) {
-        rebootPkgsWrapper?.classList.remove("hidden");
-        if (rebootPkgsList) {
-          rebootPkgsList.innerHTML = reboot.packages
-            .map((pkg) => `<span class="reboot-pkg-chip">${escapeHtml(pkg)}</span>`)
-            .join("");
-        }
-      } else {
-        rebootPkgsWrapper?.classList.add("hidden");
-      }
-    } else {
-      rebootBanner?.classList.add("hidden");
-      if (rebootStatusText) {
-        rebootStatusText.textContent = "CLEAN";
-        rebootStatusText.className = "status-badge status-ok";
-      }
-    }
-
-    renderPackagesOverviewRibbon(reboot, data);
-    renderPackageUpdatesTable(data.updates || []);
+    applyPackageUpdatesPayload(data);
   } catch (err) {
     console.error("fetchPackageUpdates error:", err);
     showToast({
@@ -21125,6 +21629,11 @@ function renderPackageUpdatesTable(updates) {
     } else {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No updates match filter "${escapeHtml(filter)}".</td></tr>`;
     }
+    if (tbody.dataset) tbody.dataset.renderSig = `empty:${filter}`;
+    return;
+  }
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, { filter, filtered })) {
     return;
   }
 
@@ -21201,36 +21710,7 @@ async function fetchInstalledPackages(query = "", page = 1) {
     }
     const data = await resp.json();
     if (reqSeq !== installedPackagesRequestSeq) return null;
-    cachedInstalledPackages = data;
-
-    const countPill = document.getElementById("pkg-installed-count-pill");
-    const subtabBadge = document.getElementById("subtab-pkg-installed-badge");
-    const paginationInfo = document.getElementById("pkg-pagination-info");
-    const pageIndicator = document.getElementById("pkg-page-indicator");
-    const btnPrev = document.getElementById("btn-pkg-prev");
-    const btnNext = document.getElementById("btn-pkg-next");
-
-    const total = Number(data.total) || 0;
-    const pageNum = Number(data.page) || 1;
-    const limit = Number(data.limit) || 50;
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-    currentPkgTotalPages = totalPages;
-
-    if (countPill) countPill.textContent = `${total.toLocaleString()} package${total === 1 ? "" : "s"}`;
-    if (subtabBadge) subtabBadge.textContent = total > 999 ? `${(total / 1000).toFixed(1)}k` : String(total);
-
-    const startIdx = total === 0 ? 0 : (pageNum - 1) * limit + 1;
-    const endIdx = Math.min(pageNum * limit, total);
-    if (paginationInfo) {
-      paginationInfo.textContent = `Showing ${startIdx}-${endIdx} of ${total.toLocaleString()}`;
-    }
-    if (pageIndicator) {
-      pageIndicator.textContent = `Page ${pageNum} of ${totalPages}`;
-    }
-    if (btnPrev) btnPrev.disabled = pageNum <= 1;
-    if (btnNext) btnNext.disabled = pageNum >= totalPages;
-
-    renderInstalledPackagesTable(data.packages || []);
+    applyInstalledPackagesPayload(data);
     return data;
   } catch (err) {
     if (reqSeq !== installedPackagesRequestSeq) return null;
@@ -21253,6 +21733,11 @@ function renderInstalledPackagesTable(packages) {
 
   if (packages.length === 0) {
     tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No installed packages found matching query.</td></tr>`;
+    if (tbody.dataset) tbody.dataset.renderSig = "empty";
+    return;
+  }
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, packages)) {
     return;
   }
 
@@ -21598,33 +22083,7 @@ async function fetchPythonPackages(checkPypi = false) {
       throw new Error(`Failed to load Python packages (HTTP ${resp.status})`);
     }
     const data = await resp.json();
-    cachedPythonPackages = data;
-
-    const runtimeEl = document.getElementById("pkg-py-runtime-version");
-    const countDirectEl = document.getElementById("pkg-py-count-direct");
-    const countUpdatesEl = document.getElementById("pkg-py-count-updates");
-    const countHeldEl = document.getElementById("pkg-py-count-held");
-    const subtabBadge = document.getElementById("subtab-pkg-python-badge");
-
-    if (runtimeEl) {
-      runtimeEl.textContent = `Python ${data.python_version || "--"}`;
-    }
-    if (countDirectEl) {
-      countDirectEl.textContent = String(data.summary?.direct ?? 0);
-    }
-    if (countUpdatesEl) {
-      countUpdatesEl.textContent = String(data.summary?.updates_available ?? 0);
-    }
-    if (countHeldEl) {
-      countHeldEl.textContent = String(data.summary?.major_held ?? 0);
-    }
-    if (subtabBadge) {
-      const updatesCount = Number(data.summary?.updates_available ?? 0);
-      const totalCount = Number(data.summary?.total ?? 0);
-      subtabBadge.textContent = String(updatesCount > 0 ? updatesCount : totalCount);
-    }
-
-    renderPythonPackagesTable();
+    applyPythonPackagesPayload(data);
 
     if (checkPypi) {
       showToast({
@@ -21684,6 +22143,11 @@ function renderPythonPackagesTable() {
 
   if (filtered.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No Python packages found matching filter criteria.</td></tr>';
+    if (tbody.dataset) tbody.dataset.renderSig = `empty:${roleFilter}:${query}`;
+    return;
+  }
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(tbody, { roleFilter, query, filtered })) {
     return;
   }
 
@@ -22051,10 +22515,15 @@ function renderProbes(data) {
   if (probes.length === 0) {
     emptyState?.classList.remove("hidden");
     cardsGrid.innerHTML = "";
+    if (cardsGrid.dataset) cardsGrid.dataset.renderSig = "empty";
     return;
   }
 
   emptyState?.classList.add("hidden");
+
+  if (typeof hasRenderPayloadChanged === "function" && !hasRenderPayloadChanged(cardsGrid, probes)) {
+    return;
+  }
 
   // Render cards
   const probesHtml = probes
@@ -24495,6 +24964,14 @@ async function deleteCronJob(jobId) {
  * Initialize listeners and run startup authentication check.
  */
 function initDashboard() {
+  applyVigilTheme(getCurrentVigilTheme());
+
+  document
+    .getElementById("btn-theme-toggle")
+    ?.addEventListener("click", () => {
+      cycleVigilTheme();
+    });
+
   // Main Navigation Tabs
   document
     .getElementById("nav-tab-overview")
@@ -24600,6 +25077,26 @@ function initDashboard() {
   document
     .getElementById("btn-goto-notifications")
     ?.addEventListener("click", () => switchViewTab("notifications", true));
+
+  // Clickable Overview Health Status Ribbon Cards
+  const overviewRibbon = document.querySelector?.(".overview-status-ribbon");
+  if (overviewRibbon && typeof overviewRibbon.addEventListener === "function") {
+    overviewRibbon.addEventListener("click", (e) => {
+      if (e.target?.closest?.("button")) return;
+      const item = e.target?.closest?.(".status-ribbon-item[data-nav-target]");
+      const target = item?.getAttribute?.("data-nav-target");
+      if (target) switchViewTab(target, true);
+    });
+    overviewRibbon.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const item = e.target?.closest?.(".status-ribbon-item[data-nav-target]");
+      const target = item?.getAttribute?.("data-nav-target");
+      if (target) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        switchViewTab(target, true);
+      }
+    });
+  }
 
   // Packages & Updates Listeners
   document
@@ -26909,4 +27406,12 @@ if (typeof window !== "undefined") {
   window.selectReleaseVersion = selectReleaseVersion;
   window.setReleasesViewMode = setReleasesViewMode;
   window.formatReleaseInlineText = formatReleaseInlineText;
+  window.applyVigilTheme = applyVigilTheme;
+  window.cycleVigilTheme = cycleVigilTheme;
+  window.getCurrentVigilTheme = getCurrentVigilTheme;
+  window.updateTopbarLivePill = updateTopbarLivePill;
+  window.renderDockerVolumes = renderDockerVolumes;
+  window.renderDockerNetworks = renderDockerNetworks;
+  window.hasRenderPayloadChanged = hasRenderPayloadChanged;
+  window.applyPackagesSsePayload = applyPackagesSsePayload;
 }

@@ -553,7 +553,9 @@ class PrivilegeAndDeclutteredFrontendTests(unittest.TestCase):
         # Verify borderless typographic strip rules (transparent bg, bottom hairline, tabular-nums)
         ribbon_start = css.find("/* Clean Typographic Page Summary Strips")
         self.assertGreater(ribbon_start, -1)
-        ribbon_section = css[ribbon_start:ribbon_start + 3500]
+        ribbon_end = css.find("/* Decondensed System Metrics Grid", ribbon_start)
+        self.assertGreater(ribbon_end, ribbon_start)
+        ribbon_section = css[ribbon_start:ribbon_end]
         self.assertIn("background: transparent;", ribbon_section)
         self.assertIn("border: none;", ribbon_section)
         self.assertIn("border-bottom: 1px solid var(--border-subtle);", ribbon_section)

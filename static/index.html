@@ -10,6 +10,20 @@
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
   <link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/static/styles.css?v=0.5.0" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("vigil_theme");
+        if (t === "obsidian" || t === "slate" || t === "light") {
+          document.documentElement.setAttribute("data-theme", t);
+        } else {
+          document.documentElement.setAttribute("data-theme", "obsidian");
+        }
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "obsidian");
+      }
+    })();
+  </script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.36.2/ace.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.36.2/mode-yaml.min.js" defer></script>
@@ -550,6 +564,12 @@
           </div>
 
           <div class="topbar-right">
+            <div id="topbar-live-pill" class="topbar-live-pill is-connecting" role="status" aria-live="polite" title="Real-time Server-Sent Events stream">
+              <span class="live-pulse-dot" aria-hidden="true"></span>
+              <span id="topbar-live-pill-text">LIVE</span>
+              <span id="topbar-live-cadence" class="topbar-live-cadence">1.0s</span>
+            </div>
+
             <div class="taskmgr-speed-control" id="taskmgr-speed-control" title="Task Manager Update Speed">
               <label for="taskmgr-update-speed-select" class="taskmgr-speed-label">Update speed:</label>
               <select id="taskmgr-update-speed-select" class="taskmgr-speed-select" aria-label="Task Manager Update Speed">
@@ -559,6 +579,14 @@
                 <option value="paused">Paused</option>
               </select>
             </div>
+
+            <button id="btn-theme-toggle" class="btn-theme-toggle" type="button" title="Switch interface theme (Obsidian / Slate / Light)" aria-label="Switch interface theme">
+              <svg class="theme-icon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+              </svg>
+              <span id="theme-toggle-label">Obsidian</span>
+            </button>
 
             <span id="last-updated" class="last-updated">Never updated</span>
 
@@ -670,9 +698,9 @@
               </button>
             </div>
 
-            <!-- Health Status Ribbon: Inline status items without container background -->
+            <!-- Health Status Ribbon: Interactive 5-card KPI health strip -->
             <div class="overview-status-ribbon overview-cockpit-grid overview-ribbon-flat" role="region" aria-label="Quick System Health">
-              <div class="status-ribbon-item">
+              <div class="status-ribbon-item is-interactive" data-nav-target="raid" role="button" tabindex="0" title="Open Storage &amp; RAID">
                 <div class="status-ribbon-badge-group">
                   <span class="status-ribbon-label">Storage</span>
                   <span id="overview-raid-status-badge" class="status-badge status-unknown">UNKNOWN</span>
@@ -686,7 +714,7 @@
 
               <div class="status-ribbon-divider" aria-hidden="true"></div>
 
-              <div class="status-ribbon-item">
+              <div class="status-ribbon-item is-interactive" data-nav-target="containers" role="button" tabindex="0" title="Open Containers &amp; Stacks">
                 <div class="status-ribbon-badge-group">
                   <span class="status-ribbon-label">Containers</span>
                   <span id="overview-docker-badge" class="status-badge status-unknown">UNKNOWN</span>
@@ -700,7 +728,7 @@
 
               <div class="status-ribbon-divider" aria-hidden="true"></div>
 
-              <div class="status-ribbon-item">
+              <div class="status-ribbon-item is-interactive" data-nav-target="notifications" role="button" tabindex="0" title="Open Notifications &amp; Alerts">
                 <div class="status-ribbon-badge-group">
                   <span class="status-ribbon-label">Alerts</span>
                   <span id="overview-discord-badge" class="status-badge status-unknown">UNKNOWN</span>
@@ -714,7 +742,7 @@
 
               <div class="status-ribbon-divider" aria-hidden="true"></div>
 
-              <div class="status-ribbon-item">
+              <div class="status-ribbon-item is-interactive" data-nav-target="services" role="button" tabindex="0" title="Open System Services">
                 <div class="status-ribbon-badge-group">
                   <span class="status-ribbon-label">Services</span>
                   <span id="overview-services-badge" class="status-badge status-ok">OK</span>
@@ -728,7 +756,7 @@
 
               <div class="status-ribbon-divider" aria-hidden="true"></div>
 
-              <div class="status-ribbon-item">
+              <div class="status-ribbon-item is-interactive" data-nav-target="packages" role="button" tabindex="0" title="Open Packages &amp; Updates">
                 <div class="status-ribbon-badge-group">
                   <span class="status-ribbon-label">Packages</span>
                   <span id="overview-packages-badge" class="status-badge status-ok">CLEAN</span>
@@ -867,7 +895,7 @@
 
             <div class="metrics-grid overview-flow-grid">
               <!-- CPU Telemetry -->
-              <article class="metric-card" id="cpu-metric-card">
+              <article class="card metric-card" id="cpu-metric-card">
                 <!-- Per-Core Utilization Display: Top Chart, CPU Telemetry, Cores Grid -->
                 <div id="cpu-cores-drilldown" class="cpu-cores-drilldown" aria-label="Per-core CPU utilization">
                   <!-- 1. Unified Multi-Core Graph Spanning Full Width at Top -->
@@ -920,7 +948,7 @@
               <hr id="gpu-flow-divider" class="overview-flow-divider hidden" aria-hidden="true" />
 
               <!-- GPU Telemetry (Auto-hidden on GPU-less hosts) -->
-              <article class="metric-card hidden" id="gpu-metric-card" aria-label="GPU Telemetry">
+              <article class="card metric-card hidden" id="gpu-metric-card" aria-label="GPU Telemetry">
                 <div id="gpu-chart-container" class="cpu-unified-chart-container gpu-unified-chart-container">
                   <div class="cpu-chart-header-row">
                     <div class="cpu-chart-title-group">
@@ -965,7 +993,7 @@
               <hr class="overview-flow-divider" aria-hidden="true" />
 
               <!-- Memory Telemetry -->
-              <article class="metric-card" id="memory-metric-card">
+              <article class="card metric-card" id="memory-metric-card">
                 <div class="metric-header">
                   <div class="metric-title-group">
                     <span class="metric-title">Memory Telemetry</span>
@@ -1039,7 +1067,7 @@
               <hr class="overview-flow-divider" aria-hidden="true" />
 
               <!-- Host Platform & System Telemetry -->
-              <article class="metric-card" id="host-platform-card">
+              <article class="card metric-card" id="host-platform-card">
                 <div class="metric-header">
                   <span class="metric-title">Host Platform &amp; Telemetry</span>
                   <span id="uptime-value" class="metric-value metric-value-uptime">--</span>
@@ -4149,7 +4177,7 @@
         <div class="logs-toolbar-group">
           <label class="logs-checkbox-label">
             <input type="checkbox" id="logs-autorefresh-toggle" checked />
-            <span>Auto-refresh (3s)</span>
+            <span>Live stream</span>
           </label>
         </div>
         <div class="logs-toolbar-actions">
